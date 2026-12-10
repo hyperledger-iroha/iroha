@@ -38,8 +38,10 @@ const CONTENT_SECURITY_POLICY_HEADER: HeaderName =
 const CONTENT_SECURITY_POLICY_VALUE: HeaderValue =
     HeaderValue::from_static("sandbox; default-src 'none'");
 /// Exact `Vary` value for content whose manifest requires canonical authentication.
-pub const CANONICAL_CONTENT_AUTH_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+pub const CANONICAL_CONTENT_AUTH_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 impl IntoResponse for ContentError {
     fn into_response(self) -> Response {
         match self {

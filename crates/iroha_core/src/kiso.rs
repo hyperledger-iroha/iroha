@@ -727,8 +727,11 @@ mod tests {
         path::PathBuf,
         time::Duration,
     };
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Kiso fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Kiso fixture key generation should succeed")
     }
     fn checked_soranet_transport_keypair() -> KeyPair {
         KeyPair::try_from_seed(
@@ -741,8 +744,11 @@ mod tests {
         checked_keypair().public_key().clone()
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn pow_updates_reject_unbounded_costs_before_mutating_state() {

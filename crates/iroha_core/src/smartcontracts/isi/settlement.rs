@@ -982,8 +982,11 @@ impl Execute for FundFxCorridorEscrow {
             false,
         )?;
         let escrow = fx_corridor_escrow_account(stx, &policy);
-        // TODO(account-id cutover): the escrow account is a protocol account, which has no
-        // controller to check; delete this check.
+        // TODO(account-id cutover): delete this check in the same change that makes the
+        // controller lookup read `world.account_controllers`. The escrow account is a protocol
+        // account, which has no controller and never a record, so after the cutover this check
+        // would refuse it with "account controller is not recorded" and every FX escrow
+        // funding would fail.
         crate::smartcontracts::isi::domain::isi::ensure_account_controller_policy(
             &stx.world,
             &escrow,

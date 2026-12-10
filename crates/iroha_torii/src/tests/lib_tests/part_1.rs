@@ -2497,6 +2497,7 @@ fn onboarding_alias_test_app_with_role_permissions(
 fn onboarding_alias_signer_for_test(key_pair: &KeyPair) -> AccountOnboardingSigner {
     AccountOnboardingSigner {
         authority: AccountId::new(key_pair.public_key().clone()),
+        public_key: key_pair.public_key().clone(),
         private_key: ExposedPrivateKey(key_pair.private_key().clone()),
         api_token_hashes_by_domain: BTreeMap::new(),
         api_token_hashes_by_dataspace: BTreeMap::new(),

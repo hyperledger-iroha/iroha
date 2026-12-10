@@ -22071,7 +22071,8 @@
               "CANONICAL_REQUEST_MAX_ALIAS_LITERAL_BYTES_V1",
               "CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1",
               "CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1",
-              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1"
+              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1",
+              "CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1"
             ],
             "exprs": {
               "CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1": "64 * 1024",
@@ -22081,7 +22082,8 @@
               "CANONICAL_REQUEST_MAX_ALIAS_LITERAL_BYTES_V1": "3 * iroha_model_base::name::MAX_NAME_BYTES + 2",
               "CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1": "64",
               "CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1": "3 * 1024 * 1024 / 4",
-              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa87.signature_payload_len()"
+              "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa87.signature_payload_len()",
+              "CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1": "canonical_padded_base64_len(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES)"
             }
           },
           {
@@ -25029,7 +25031,7 @@
         ]
       },
       {
-        "reason": "Terms of excluded limits, defined in the configuration defaults, the shared API crate, the Kotodama front end and iroha_crypto: integer constants found only because the defining expressions of ceilings of Torii's attachment store, background prover, list filters, contract-source service and operator-key and fan-out helpers (excluded above) name them: the node-global attachment count; the prover's report, summary, aggregate-report and per-scan byte budgets and its scan time budget; the depth, node and membership limits of a list filter; the path length and the size of one contract source; and the protocol-wide payload ceiling of one public key. Each shares the reason of the limits `term_of` lists for it: a local serving limit. The public-key ceiling bounds one key inside signed bytes that transaction.max_tx_bytes and the frame bounds cover; transport.max_public_key_len is the listed bound of a consensus key on the transport path.",
+        "reason": "Terms of excluded limits, defined in the configuration defaults, the shared API crate, the Kotodama front end and iroha_crypto: integer constants found only because the defining expressions of ceilings of Torii's attachment store, background prover, list filters, contract-source service, canonical-request public-key header and operator-key and fan-out helpers (excluded above) name them: the node-global attachment count; the prover's report, summary, aggregate-report and per-scan byte budgets and its scan time budget; the depth, node and membership limits of a list filter; the path length and the size of one contract source; and the protocol-wide payload ceiling of one public key. Each shares the reason of the limits `term_of` lists for it: a local serving limit. The public-key ceiling bounds one key inside signed bytes that transaction.max_tx_bytes and the frame bounds cover, and one `X-Iroha-Public-Key` header value of a canonically authenticated request; transport.max_public_key_len is the listed bound of a consensus key on the transport path.",
         "files": [
           {
             "path": "crates/iroha_config/src/parameters/defaults.rs",
@@ -25137,6 +25139,7 @@
             },
             "term_of": {
               "MAX_PUBLIC_KEY_PAYLOAD_BYTES": [
+                "crates/iroha_torii/src/app_auth.rs: CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1",
                 "crates/iroha_torii/src/mcp.rs: OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES",
                 "crates/iroha_torii/src/torii_fanout_decode_helpers.rs: QUERY_FANOUT_PUBLIC_KEY_VALIDATION_SCRATCH_BYTES",
                 "crates/iroha_torii/src/torii_fanout_decode_helpers.rs: query_fanout_candidate_snapshot_overhead_bytes"

@@ -404,8 +404,11 @@ mod tests {
         KeyPair::try_from_seed(vec![seed; 32], algorithm)
             .expect("fixture seed must derive a valid keypair")
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("domain ISI fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("domain ISI fixture key generation should succeed")
     }
 
     #[test]
@@ -607,7 +610,10 @@ mod tests {
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithms() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
         for algorithm in [Algorithm::Secp256k1, Algorithm::BlsNormal] {
             assert_eq!(
                 checked_keypair_with_algorithm(algorithm).algorithm(),
@@ -1079,8 +1085,22 @@ mod tests {
             &allowed,
         )
         .expect("an Ed25519 single-key ID should be accepted");
-        // Each class gives the message `ensure_controller_policy` gives for its controller.
-        let single = AccountId::new(secp256k1.public_key().clone());
+        let refusal = |account: &AccountId| match super::isi::ensure_account_controller_policy(
+            &view, account, &allowed,
+        ) {
+            Err(InstructionExecutionError::InvariantViolation(message)) => message.to_string(),
+            other => panic!("expected an invariant violation, got {other:?}"),
+        };
+        let not_permitted = format!(
+            "account controller uses signing algorithm {} which is not permitted by the committed crypto admission policy",
+            Algorithm::Secp256k1
+        );
+        // A single-key ID names its algorithm.
+        assert_eq!(
+            refusal(&AccountId::new(secp256k1.public_key().clone())),
+            not_permitted
+        );
+        // A multisig ID is refused for its first offending member in policy order.
         let multisig = AccountId::new_multisig(
             MultisigPolicy::new(
                 1,
@@ -1091,16 +1111,15 @@ mod tests {
             )
             .expect("policy"),
         );
-        for account in [single, multisig] {
-            let err = super::isi::ensure_account_controller_policy(&view, &account, &allowed)
-                .expect_err("a Secp256k1 key should be rejected");
-            let expected = super::isi::ensure_controller_policy(
-                view.account_controller(&account).expect("embedded controller"),
-                &allowed,
-            )
-            .expect_err("the controller check rejects it too");
-            assert_eq!(err.to_string(), expected.to_string());
-        }
+        assert_eq!(refusal(&multisig), not_permitted);
+        // A wiped single-key ID names no algorithm: it falls through to its controller,
+        // which keeps the malformed-key error.
+        let mut wiped = AccountId::new(ed25519.public_key().clone());
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            refusal(&wiped),
+            "account controller public key is malformed: missing public key algorithm tag"
+        );
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {

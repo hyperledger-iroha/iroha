@@ -25,7 +25,7 @@ use iroha_crypto::Hash;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId},
+    account::{AccountClass, AccountController, AccountId},
     da::{
         commitment::{
             DaCommitmentBundle, DaCommitmentKey, DaCommitmentRecord, DaProofPolicyBundle,
@@ -1047,32 +1047,69 @@ fn witnesses_satisfy_controller<T>(
         }
     }
 }
-fn authorization_satisfies_controller(
+/// The rule a pin owner's signature witnesses satisfy (`specs/account_id_commitment.md`
+/// section 7.1).
+enum PinOwnerRule {
+    /// A single-key owner: exactly one witness, whose key is the owner's
+    /// (`AccountId::new(key) == owner`). No record is read.
+    SingleKey,
+    /// A multisig owner: the witnesses' weight under its recorded controller reaches the
+    /// threshold.
+    Recorded(AccountController),
+    /// A protocol owner, for which no key signs.
+    Protocol,
+}
+impl PinOwnerRule {
+    /// The rule for `owner`, reading the controller record only for a multisig owner; `None`
+    /// when a multisig owner has no record.
+    fn resolve(
+        owner: &AccountId,
+        owner_controller: impl Fn(&AccountId) -> Option<AccountController>,
+    ) -> Option<Self> {
+        match owner.class() {
+            AccountClass::SingleKey => Some(Self::SingleKey),
+            AccountClass::Multisig => owner_controller(owner).map(Self::Recorded),
+            AccountClass::Protocol => Some(Self::Protocol),
+        }
+    }
+    fn satisfied_by<T>(
+        &self,
+        owner: &AccountId,
+        witnesses: &[T],
+        signer: impl Fn(&T) -> &iroha_crypto::PublicKey,
+    ) -> bool {
+        match self {
+            Self::SingleKey => {
+                matches!(witnesses, [witness] if owner.bind_signer_key(signer(witness)).is_ok())
+            }
+            Self::Recorded(controller) => {
+                witnesses_satisfy_controller(witnesses, signer, controller)
+            }
+            Self::Protocol => false,
+        }
+    }
+}
+fn authorization_satisfies_owner(
     authorization: &iroha_data_model::da::ingest::DaIngestAuthorizationV1,
-    controller: &AccountController,
+    rule: &PinOwnerRule,
 ) -> bool {
     if !authorization.has_valid_canonical_signatures() {
         return false;
     }
-    witnesses_satisfy_controller(
-        &authorization.signatures,
-        |witness| &witness.signer,
-        controller,
-    )
+    rule.satisfied_by(&authorization.owner, &authorization.signatures, |witness| {
+        &witness.signer
+    })
 }
-fn pin_scope_authorization_satisfies_controller(
+fn pin_scope_authorization_satisfies_owner(
     authorization: &iroha_data_model::da::ingest::DaPinScopeAuthorizationV1,
     commitment_digest: &iroha_data_model::da::types::BlobDigest,
-    controller: &AccountController,
+    owner: &AccountId,
+    rule: &PinOwnerRule,
 ) -> bool {
     if !authorization.has_valid_canonical_signatures(commitment_digest) {
         return false;
     }
-    witnesses_satisfy_controller(
-        &authorization.signatures,
-        |witness| &witness.signer,
-        controller,
-    )
+    rule.satisfied_by(owner, &authorization.signatures, |witness| &witness.signer)
 }
 /// Verify every pin-intent authorization against the exact network, committed account state
 /// and the paired commitment records of the same block.
@@ -1084,6 +1121,12 @@ fn pin_scope_authorization_satisfies_controller(
 /// `proposal_queue::validate_pairs`, which refuses unpaired sections with
 /// [`DaPinIntentValidationError::CommitmentScopeMismatch`].
 ///
+/// The owner must be registered (`owner_registered`). A single-key owner is authorized by
+/// exactly one witness whose key is the owner's, without reading any record; a multisig owner by
+/// witness weight under its controller record (`owner_controller`), and a multisig owner without
+/// one is unknown; a protocol owner is never authorized (`specs/account_id_commitment.md`
+/// section 7.1).
+///
 /// # Errors
 ///
 /// Returns the first missing, cross-network, cryptographically invalid or
@@ -1092,7 +1135,8 @@ pub fn validate_pin_intent_authorizations(
     bundle: &iroha_data_model::da::pin_intent::DaPinIntentBundle,
     commitments: Option<&DaCommitmentBundle>,
     expected_network_id: NetworkId,
-    account_controller: impl Fn(&AccountId) -> Option<AccountController>,
+    owner_registered: impl Fn(&AccountId) -> bool,
+    owner_controller: impl Fn(&AccountId) -> Option<AccountController>,
 ) -> Result<(), DaPinIntentValidationError> {
     let records = commitments.map_or(&[][..], DaCommitmentBundle::commitments);
     for intent in bundle.intents() {
@@ -1144,7 +1188,12 @@ pub fn validate_pin_intent_authorizations(
                 sequence: intent.sequence,
             });
         }
-        let Some(controller) = account_controller(&authorization.owner) else {
+        let rule = if owner_registered(&authorization.owner) {
+            PinOwnerRule::resolve(&authorization.owner, &owner_controller)
+        } else {
+            None
+        };
+        let Some(rule) = rule else {
             return Err(DaPinIntentValidationError::UnknownOwner {
                 lane: intent.lane_id,
                 epoch: intent.epoch,
@@ -1152,7 +1201,7 @@ pub fn validate_pin_intent_authorizations(
                 owner: authorization.owner.clone(),
             });
         };
-        if !authorization_satisfies_controller(authorization, &controller) {
+        if !authorization_satisfies_owner(authorization, &rule) {
             return Err(DaPinIntentValidationError::UnauthorizedOwner {
                 owner: authorization.owner.clone(),
             });
@@ -1171,10 +1220,11 @@ pub fn validate_pin_intent_authorizations(
                 sequence: intent.sequence,
             });
         }
-        if !pin_scope_authorization_satisfies_controller(
+        if !pin_scope_authorization_satisfies_owner(
             &intent.pin_scope_authorization,
             &commitment_digest,
-            &controller,
+            &authorization.owner,
+            &rule,
         ) {
             return Err(DaPinIntentValidationError::UnauthorizedPinScopeOwner {
                 owner: authorization.owner.clone(),
@@ -2114,7 +2164,8 @@ mod proof_policy_tests {
             &bundle,
             Some(&commitments),
             expected,
-            |candidate| (candidate == &owner).then(|| owner.controller().clone()),
+            |candidate| candidate == &owner,
+            |_| unreachable!("a single-key owner reads no controller record"),
         )
         .expect_err("the same display label cannot bridge distinct genesis lineages");
         assert!(matches!(
@@ -2127,7 +2178,10 @@ mod proof_policy_tests {
         let original = intent(LaneId::SINGLE, 4, 6, [0xD1; 32], [0xD2; 32]);
         let network_id = original.authorization.network_id;
         let owner = original.authorization.owner.clone();
-        let controller = owner.controller().clone();
+        let registered = |candidate_owner: &AccountId| candidate_owner == &owner;
+        let no_record = |_: &AccountId| -> Option<AccountController> {
+            unreachable!("a single-key owner reads no controller record")
+        };
         // The block's paired record is fixed; only the pin section is mutated.
         let commitments = paired_test_commitments(&DaPinIntentBundle::new(vec![original.clone()]));
         let validate = |candidate: DaPinIntent| {
@@ -2135,7 +2189,8 @@ mod proof_policy_tests {
                 &DaPinIntentBundle::new(vec![candidate]),
                 Some(&commitments),
                 network_id,
-                |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+                registered,
+                no_record,
             )
         };
         validate(original.clone()).expect("the exact producer-approved scope must validate");
@@ -2144,7 +2199,8 @@ mod proof_policy_tests {
             &DaPinIntentBundle::new(vec![original.clone()]),
             None,
             network_id,
-            |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+            registered,
+            no_record,
         )
         .expect("pairing is owned by proposal_queue::validate_pairs");
         assert!(matches!(
@@ -2168,7 +2224,8 @@ mod proof_policy_tests {
                 &DaPinIntentBundle::new(vec![original.clone()]),
                 Some(&DaCommitmentBundle::new(vec![other_record])),
                 network_id,
-                |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+                registered,
+                no_record,
             ),
             Err(DaPinIntentValidationError::InvalidPinScopeSignatures { .. })
         ));
@@ -2240,6 +2297,7 @@ mod proof_policy_tests {
                 &bundle,
                 Some(&paired_test_commitments(&bundle)),
                 network_id,
+                |candidate| candidate == &owner,
                 |candidate| {
                     (candidate == &owner).then(|| AccountController::Multisig(policy.clone()))
                 },
@@ -2261,6 +2319,78 @@ mod proof_policy_tests {
         assert!(matches!(
             error,
             DaPinIntentValidationError::UnauthorizedPinScopeOwner { owner: rejected }
+                if rejected == owner
+        ));
+        // A registered multisig owner without a controller record is unknown.
+        let bundle = make_bundle(&[&member_a, &member_b], &[&member_a, &member_b]);
+        let error = validate_pin_intent_authorizations(
+            &bundle,
+            Some(&paired_test_commitments(&bundle)),
+            network_id,
+            |candidate| candidate == &owner,
+            |_| None,
+        )
+        .expect_err("a multisig owner needs its controller record");
+        assert!(matches!(
+            error,
+            DaPinIntentValidationError::UnknownOwner { owner: rejected, .. } if rejected == owner
+        ));
+    }
+    #[test]
+    fn single_key_pin_owner_is_bound_by_its_one_witness_without_a_record() {
+        let owner_key =
+            iroha_crypto::KeyPair::try_from_seed(vec![0xCD; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("valid owner key");
+        let other_key =
+            iroha_crypto::KeyPair::try_from_seed(vec![0xCE; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("valid other key");
+        let owner = AccountId::new(owner_key.public_key().clone());
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xCF; 32]),
+            ),
+        );
+        let make_bundle = |signers: &[&iroha_crypto::KeyPair]| {
+            let authorization = signed_authorization_for_controller(
+                network_id,
+                owner.clone(),
+                LaneId::SINGLE,
+                5,
+                7,
+                signers,
+            );
+            let scope_authorization = signed_scope_for_controller(
+                &authorization,
+                StorageTicketId::new([0xD5; 32]),
+                ManifestDigest::new([0xD6; 32]),
+                None,
+                signers,
+            );
+            DaPinIntentBundle::new(vec![DaPinIntent::new(authorization, scope_authorization)])
+        };
+        let validate = |bundle: &DaPinIntentBundle, registered: bool| {
+            validate_pin_intent_authorizations(
+                bundle,
+                Some(&paired_test_commitments(bundle)),
+                network_id,
+                |candidate| registered && candidate == &owner,
+                |_| unreachable!("a single-key owner reads no controller record"),
+            )
+        };
+        validate(&make_bundle(&[&owner_key]), true).expect("the owner's own key authorizes it");
+        assert!(matches!(
+            validate(&make_bundle(&[&owner_key]), false),
+            Err(DaPinIntentValidationError::UnknownOwner { owner: rejected, .. })
+                if rejected == owner
+        ));
+        assert!(matches!(
+            validate(&make_bundle(&[&other_key]), true),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { owner: rejected })
+                if rejected == owner
+        ));
+        assert!(matches!(
+            validate(&make_bundle(&[&owner_key, &other_key]), true),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { owner: rejected })
                 if rejected == owner
         ));
     }

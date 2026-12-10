@@ -669,7 +669,7 @@ fn write_single_key(
 
 /// The policy shape rules of `MultisigPolicy::validate_canonical_members`,
 /// without key decoding. Returns the member count.
-fn check_multisig(
+pub(super) fn check_multisig(
     version: u8,
     threshold: u16,
     members: &[CommitmentMember<'_>],

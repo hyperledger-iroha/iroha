@@ -81,10 +81,7 @@ pub fn valid_shape(payload: &TransactionPayload) -> bool {
         return is_standalone(&payload.instructions);
     }
     is_standalone(&payload.instructions)
-        && payload
-            .authority
-            .try_signatory()
-            .is_some_and(|key| key.algorithm() == Algorithm::Ed25519)
+        && payload.authority.single_key_algorithm() == Ok(Algorithm::Ed25519)
         && payload.fee_payment.sponsor_program().is_none()
         && payload.fee_payment.charge_limits().is_empty()
         && payload.fee_payment.gas_limit().is_none()

@@ -14,7 +14,6 @@ use crate::{
         PrivacyRuntimeProtocolLimitsV1, PrivateSettlementPolicyParameterErrorV1,
         PrivateSettlementPolicyV1, PrivateSettlementValidityLimitsV1,
         private_settlement_admission_deadline_v1, private_settlement_protocol_admission_open_v1,
-        validate_private_settlement_sponsor_v1,
     },
     sorafs::stream_token_custody::proof::borrowed,
     sumeragi_finality::{
@@ -537,7 +536,7 @@ impl<'a> VerifiedPrivateSettlementContextV1<'a> {
                 self.admission_deadline,
             )
             .map_err(|_| invalid())?;
-        validate_private_settlement_sponsor_v1(&intent.sponsor).map_err(|_| invalid())?;
+        intent.validate_sponsor().map_err(|_| invalid())?;
         let leg = intent.legs.get(usize::from(ordinal)).ok_or_else(invalid)?;
         let public = self.pool.governance();
         if intent.network_id != self.pool.network()

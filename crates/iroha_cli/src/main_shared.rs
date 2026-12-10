@@ -4401,6 +4401,9 @@ mod multisig {
             let account: Account = client
                 .query_single(FindAccountById::new(account_id.clone()))
                 .wrap_err_with(|| format!("account `{account_id}` not found"))?;
+            // TODO(account-id cutover): the policy comes from the account's
+            // controller record, which `FindAccountById` then returns; the ID no
+            // longer embeds it.
             let controller = account
                 .id()
                 .controller()

@@ -1801,8 +1801,11 @@ mod tests {
     use iroha_model_base::metadata::Metadata;
     use iroha_model_base::peer::PeerId;
     use std::num::{NonZeroU16, NonZeroU64};
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Soracloud runtime fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("Soracloud runtime fixture key generation should succeed")
     }
     fn checked_account_id() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
@@ -2594,8 +2597,8 @@ mod tests {
         }
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn ordered_mailbox_result_commitment_binds_effects_but_not_occ_preconditions() {

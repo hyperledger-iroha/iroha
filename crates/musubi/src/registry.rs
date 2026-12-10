@@ -414,8 +414,10 @@ impl RegistryReadClientV1 {
             || timeout == Duration::ZERO
             || timeout > MAX_REGISTRY_REQUEST_TIMEOUT
             || account_chain_discriminant == 0
-            || client.account().controller.single_signatory()
-                != Some(client.key_pair().public_key())
+            || client
+                .account()
+                .bind_signer_key(client.key_pair().public_key())
+                .is_err()
             || client
                 .headers()
                 .keys()

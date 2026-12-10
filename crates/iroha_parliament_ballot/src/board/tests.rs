@@ -188,93 +188,157 @@ fn freshly_generated_wallets_register_and_seal_their_own_seats() {
 }
 
 #[test]
-#[ignore = "mines a new full-difficulty admission stamp for a random wallet"]
-fn a_new_wallet_casts_one_vote_on_a_local_candidate_board() {
+#[ignore = "generates fresh wallet proofs and full-difficulty admission stamps"]
+fn a_fresh_local_jury_casts_and_closes_under_the_thirty_minute_policy() {
     use std::{num::NonZeroUsize, sync::atomic::AtomicBool};
-
-    use iroha_data_model::{governance::anonymous_ballot::BallotChoiceV1, prelude::KeyPair};
 
     use crate::wallet::{
         BallotDisclosureV1, BallotPreparationOptionsV1, DisclosureStatementV1, prepare_ballot_v1,
     };
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::{BallotChoiceV1, FrozenParliamentAttemptPolicyV1},
+            types::{ParliamentBody, RiskTierV1},
+        },
+        prelude::{Algorithm, KeyPair},
+    };
 
-    let account_key = KeyPair::random();
-    let voter = AccountId::new(account_key.public_key().clone());
-    let mut wallet = CredentialHandleV1::generate_v1(body_context()).expect("new wallet");
-    let credential = prepare_registration_v1(&wallet, &voter, &assignment(0)).expect("register");
-    let mut ledger = RegistrationLedgerV1::new(body_context()).expect("local body");
-    ledger.register(&voter, assignment(0), &credential).unwrap();
-    let mut roster = vec![ParliamentSeatAssignmentV1 {
-        assignment_id: assignment(0),
-        member: voter,
-    }];
-    for seat in 1..SEATS {
+    let mut ledger = RegistrationLedgerV1::new(body_context()).unwrap();
+    let mut roster = Vec::new();
+    let mut wallets = Vec::new();
+    for assignment_id in seated() {
+        let key = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let member = AccountId::new(key.public_key().clone());
+        let wallet = CredentialHandleV1::generate_v1(body_context()).unwrap();
+        let registration = prepare_registration_v1(&wallet, &member, &assignment_id).unwrap();
         ledger
-            .register(&account(), assignment(seat), &registration(seat))
+            .register(&member, assignment_id, &registration)
             .unwrap();
         roster.push(ParliamentSeatAssignmentV1 {
-            assignment_id: assignment(seat),
-            member: account(),
+            assignment_id,
+            member,
         });
+        wallets.push(wallet);
     }
     let seal = ledger.seal(&seated()).unwrap();
     let mut facts = seal_facts(&seal);
     facts.roster_root = seal.roster_root(&roster).unwrap();
-    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
-    board.schedule_opening(REFLECTION_MS).unwrap();
-    board.open(OPENING).unwrap();
-    let clock = board
-        .establish_casting_clock(OPENING_HEIGHT + 1, CLOCK_MS)
+    let ballot_parameters = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_ballot_v1.json"
+    ))
+    .unwrap();
+    let lifecycle = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
+    ))
+    .unwrap();
+    let frozen = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &crate::test_support::pipeline(),
+        &lifecycle,
+        Some(&ballot_parameters),
+        1_000,
+        3_600,
+    )
+    .unwrap();
+    facts.policy = frozen
+        .ballot_policy(RiskTierV1::Standard, ParliamentBody::PolicyJury)
         .unwrap();
-
-    let context = board.context();
-    let acknowledgement = BallotDisclosureV1::for_context_v1(context)
+    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
+    let opening_ms = board.schedule_opening(SEALED_MS).unwrap();
+    assert_eq!(opening_ms - SEALED_MS, 60_000);
+    board
+        .open(GovernanceAnchorV1 {
+            timestamp_ms: opening_ms,
+            ..OPENING
+        })
+        .unwrap();
+    let clock_ms = opening_ms + 1_000;
+    let clock = board
+        .establish_casting_clock(OPENING_HEIGHT + 1, clock_ms)
+        .unwrap();
+    assert_eq!(clock.closing_ms - clock_ms, 1_800_000);
+    let scope = *board.scope();
+    let context = board.context().clone();
+    let acknowledgement = BallotDisclosureV1::for_context_v1(&context)
         .acknowledge(&DisclosureStatementV1::ALL)
         .unwrap();
-    let intent = wallet
-        .lock_choice_v1(context, BallotChoiceV1::Aye, &acknowledgement)
-        .unwrap();
-    wallet
-        .confirm_choice_persisted_v1(&intent.record_bytes().unwrap())
-        .unwrap();
-    let ballot = prepare_ballot_v1(
-        &wallet,
-        context,
-        &acknowledgement,
-        BallotPreparationOptionsV1 {
-            stamp_threads: NonZeroUsize::new(2).unwrap(),
-        },
-        &AtomicBool::new(false),
-    )
-    .expect("prove and stamp a fresh local ballot");
-
-    let scope = *board.scope();
     let mut boards = boards(board);
-    let mut submit = |index| {
-        execute_block_ballot_v1(
+    let close_at = GovernanceAnchorV1 {
+        height: OPENING_HEIGHT + 5,
+        position: 0,
+        timestamp_ms: clock.closing_ms,
+    };
+
+    for (index, (wallet, choice)) in wallets
+        .iter_mut()
+        .zip([
+            BallotChoiceV1::Aye,
+            BallotChoiceV1::Nay,
+            BallotChoiceV1::Aye,
+        ])
+        .enumerate()
+    {
+        let intent = wallet
+            .lock_choice_v1(&context, choice, &acknowledgement)
+            .unwrap();
+        wallet
+            .confirm_choice_persisted_v1(&intent.record_bytes().unwrap())
+            .unwrap();
+        let ballot = prepare_ballot_v1(
+            wallet,
+            &context,
+            &acknowledgement,
+            BallotPreparationOptionsV1 {
+                stamp_threads: NonZeroUsize::new(2).unwrap(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let block = height(OPENING_HEIGHT + 2 + u64::try_from(index).unwrap());
+        let timestamp = if index == 2 {
+            clock.closing_ms - 1
+        } else {
+            clock_ms + u64::try_from(index).unwrap()
+        };
+        let decision = execute_block_ballot_v1(
             network_id(),
             &mut boards,
             ballot.as_bytes(),
-            height(OPENING_HEIGHT + 1),
-            CLOCK_MS,
-            index,
+            block,
+            timestamp,
+            0,
         )
-        .unwrap()
-    };
-    assert!(matches!(submit(0), BlockBallotDecisionV1::Accepted(_)));
-    assert_eq!(
-        rejected(&submit(1)),
-        Some(AnonymousBallotRejectionV1::DuplicateNullifier)
-    );
-    let closed = boards
-        .get_mut(&scope)
-        .unwrap()
-        .close(GovernanceAnchorV1 {
-            height: OPENING_HEIGHT + 2,
-            position: 0,
-            timestamp_ms: clock.closing_ms,
-        })
         .unwrap();
+        assert!(matches!(decision, BlockBallotDecisionV1::Accepted(_)));
+        let duplicate = execute_block_ballot_v1(
+            network_id(),
+            &mut boards,
+            ballot.as_bytes(),
+            block,
+            timestamp,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            rejected(&duplicate),
+            Some(AnonymousBallotRejectionV1::DuplicateNullifier)
+        );
+
+        if index == 0 {
+            let mut single_vote = boards[&scope].clone();
+            let closed = single_vote.close(close_at).unwrap();
+            assert_eq!(
+                (
+                    closed.accepted_ballots,
+                    closed.aye,
+                    closed.nay,
+                    closed.abstain
+                ),
+                (1, 1, 0, 0)
+            );
+            assert_eq!(closed.outcome, BallotOutcomeV1::NoQuorum);
+        }
+    }
+    let closed = boards.get_mut(&scope).unwrap().close(close_at).unwrap();
     assert_eq!(
         (
             closed.accepted_ballots,
@@ -282,9 +346,9 @@ fn a_new_wallet_casts_one_vote_on_a_local_candidate_board() {
             closed.nay,
             closed.abstain
         ),
-        (1, 1, 0, 0)
+        (3, 2, 1, 0)
     );
-    assert_eq!(closed.outcome, BallotOutcomeV1::NoQuorum);
+    assert_eq!(closed.outcome, BallotOutcomeV1::Approved);
 }
 
 #[test]

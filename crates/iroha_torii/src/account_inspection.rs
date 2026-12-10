@@ -141,6 +141,12 @@ fn inspect(
             let canonical_hex = address
                 .canonical_hex()
                 .map_err(|_| invalid("account_id cannot be rendered by the native codec"))?;
+            // TODO(account-id cutover): the response reports `account_id_hex`,
+            // `kind`, `curve_id` and `algorithm` from the ID header
+            // (`AccountId::class`, `curve_id`, `single_key_algorithm`) and a
+            // nullable `controller` read from the controller record
+            // (`specs/account_id_commitment.md` section 6.3); no key is read
+            // from the ID. Until then the ID embeds its key.
             let controller = match account.controller().single_signatory() {
                 Some(key) => {
                     let (algorithm, bytes) = key
@@ -247,13 +253,12 @@ mod tests {
         )))
     }
 
+    fn key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("native inspection key")
+    }
+
     fn account(seed: u8) -> AccountId {
-        AccountId::new(
-            KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-                .expect("native inspection key")
-                .public_key()
-                .clone(),
-        )
+        AccountId::new(key(seed).public_key().clone())
     }
 
     fn body(network: &NetworkId, account: &str) -> Vec<u8> {
@@ -291,12 +296,8 @@ mod tests {
         assert_eq!(json["nonce"].as_str(), Some("a1".repeat(32).as_str()));
         assert_eq!(json["controller"]["kind"].as_str(), Some("single"));
         assert_eq!(json["controller"]["algorithm"].as_str(), Some("ed25519"));
-        let (_, bytes) = account
-            .controller()
-            .single_signatory()
-            .unwrap()
-            .try_to_bytes()
-            .unwrap();
+        let signer = key(0xc1);
+        let (_, bytes) = signer.public_key().try_to_bytes().unwrap();
         assert_eq!(
             json["controller"]["public_key_hex"].as_str(),
             Some(hex::encode(bytes).as_str())
@@ -335,17 +336,7 @@ mod tests {
     fn account_inspection_marks_multisig_without_claiming_a_single_signer() {
         let policy = MultisigPolicy::new(
             1,
-            vec![
-                MultisigMember::new(
-                    account(0xc2)
-                        .controller()
-                        .single_signatory()
-                        .unwrap()
-                        .clone(),
-                    1,
-                )
-                .unwrap(),
-            ],
+            vec![MultisigMember::new(key(0xc2).public_key().clone(), 1).unwrap()],
         )
         .unwrap();
         let account = AccountId::new_multisig(policy);

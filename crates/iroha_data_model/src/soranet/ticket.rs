@@ -213,7 +213,9 @@ impl TicketEnvelopeV1 {
         private_key: &PrivateKey,
     ) -> Result<Self, iroha_crypto::Error> {
         let issuer_public_key = PublicKey::from(private_key.clone());
-        if body.issuer_id.try_signatory() != Some(&issuer_public_key) {
+        // TODO(account-id cutover): the envelope also carries the bound key as
+        // `issuer_key` (`specs/account_id_commitment.md` section 6.2).
+        if body.issuer_id.bind_signer_key(&issuer_public_key).is_err() {
             return Err(iroha_crypto::Error::Other(
                 "ticket issuer_id does not match signing private key".to_owned(),
             ));
@@ -286,11 +288,11 @@ impl TicketEnvelopeV1 {
     /// single-signatory, the signature payload is malformed, or signature verification fails.
     pub fn verify_signature(&self) -> Result<(), TicketSignatureError> {
         self.verify_commitment()?;
+        // TODO(account-id cutover): a key mismatch maps to `IssuerKeyMismatch`,
+        // which replaces `MissingIssuerSignatory`.
         let issuer_public_key = self
-            .body
-            .issuer_id
-            .try_signatory()
-            .ok_or(TicketSignatureError::MissingIssuerSignatory)?;
+            .issuer_key()
+            .map_err(|_| TicketSignatureError::MissingIssuerSignatory)?;
         let signature =
             super::signature_for_public_key_algorithm(issuer_public_key, &self.signature)?;
         SignatureOf::<TicketSignaturePayloadV1>::from_signature(signature)
@@ -563,7 +565,38 @@ mod tests {
             wrong_key.private_key(),
         )
         .expect_err("issuer mismatch must reject before signing");
-        assert!(matches!(err, iroha_crypto::Error::Other(_)));
+        assert!(matches!(
+            err,
+            iroha_crypto::Error::Other(ref message)
+                if message == "ticket issuer_id does not match signing private key"
+        ));
+        // A multisig issuer has no single signing key, even for a member's key.
+        let mut body = sample_body();
+        body.issuer_id = AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(
+                        sample_issuer_keypair().public_key().clone(),
+                        1,
+                    )
+                    .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let err = TicketEnvelopeV1::try_sign(
+            body,
+            Vec::new(),
+            [0u8; 32],
+            sample_issuer_keypair().private_key(),
+        )
+        .expect_err("a multisig issuer must reject before signing");
+        assert!(matches!(
+            err,
+            iroha_crypto::Error::Other(ref message)
+                if message == "ticket issuer_id does not match signing private key"
+        ));
     }
     #[test]
     fn ticket_signature_rejects_all_zero_signature_material() {

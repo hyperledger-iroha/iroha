@@ -730,6 +730,7 @@ fn assert_exact_operator_request(
         "x-iroha-account",
         "x-iroha-signature",
         "x-iroha-witness",
+        "x-iroha-public-key",
         "authorization",
     ] {
         assert!(!request.headers.iter().any(|(key, _)| key == name));

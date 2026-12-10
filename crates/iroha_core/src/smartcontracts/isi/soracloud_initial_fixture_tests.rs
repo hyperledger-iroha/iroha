@@ -75,14 +75,14 @@ fn checked_keypair() -> KeyPair {
     seed.update(caller.file().as_bytes());
     seed.update(caller.line().to_le_bytes());
     seed.update(caller.column().to_le_bytes());
-    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::default())
+    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::Ed25519)
         .expect("derive Soracloud fixture key from call site")
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
     assert_eq!(
         checked_keypair().algorithm(),
-        iroha_crypto::Algorithm::default()
+        iroha_crypto::Algorithm::Ed25519
     );
 }
 #[test]
@@ -102,7 +102,7 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
     let policy =
         iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("multisig policy");
     let authority = AccountId::new_multisig(policy);
-    let error = single_signatory_authority(&authority)
+    let error = provenance_signer_binds(&authority, member_key.public_key())
         .expect_err("multisig authority must fail provenance admission");
     assert!(
         matches!(
@@ -113,6 +113,10 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
         ),
         "unexpected multisig provenance rejection: {error:?}"
     );
+    let single = AccountId::new(member_key.public_key().clone());
+    assert!(provenance_signer_binds(&single, member_key.public_key()).unwrap());
+    let other = checked_keypair();
+    assert!(!provenance_signer_binds(&single, other.public_key()).unwrap());
 }
 fn seed_domain_name_lease_tx(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -487,7 +491,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::new(8),
             validator: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(9_000_u64),
             self_stake: Quantity::from(9_000_u64),
@@ -507,7 +511,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: ALICE_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(8_000_u64),
             self_stake: Quantity::from(8_000_u64),
@@ -912,7 +916,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             schema_version:
                 iroha_data_model::soracloud::SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
             validator_account_id: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string(),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string(),
             supported_guest_isas: BTreeSet::from([SoraInrouGuestIsaV1::Aarch64]),
             trusted_guest_artifact: sample_inrou_published_artifact(),
             max_hosted_replica_capacity: 1,
@@ -1269,7 +1273,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     falsely_attributed_receipt.execution_host = Some(SoraRuntimeDeterministicValidatorHostV1 {
         lane_id: LaneId::SINGLE,
         validator_account_id: ALICE_ID.clone(),
-        peer_id: PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string(),
+        peer_id: PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string(),
     });
     let attribution_error = execute_initial_soracloud(
         isi::RecordSoracloudRuntimeReceipt {

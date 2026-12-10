@@ -104,8 +104,18 @@ fn sealed_transaction_commitment_authority_key_is_the_single_key_of_the_authorit
     );
     assert!(witness.binds(single.authority()));
     assert_eq!(witness.single_public_key(), Ok(public_key.clone()));
+    assert!(single.verify_signature().is_ok());
 
     let other = iroha_crypto::KeyPair::from_seed(vec![0x5C; 32], Algorithm::Ed25519);
+    let signed_by_other = SignedSealedTransactionCommitment::sign(
+        payload(AccountId::new(public_key.clone())),
+        other.private_key(),
+    );
+    assert!(matches!(
+        signed_by_other.verify_signature(),
+        Err(TransactionSignatureError::CryptoError(_))
+    ));
+
     let policy = MultisigPolicy::new(
         1,
         vec![

@@ -73,7 +73,7 @@ use iroha_crypto::{
 use iroha_data_model::{
     HasMetadata, NetworkId,
     account::{
-        AccountId,
+        AccountAlgorithmError, AccountId, AuthorityWitnessRef,
         address::{AccountAddress, AccountAddressError, ChainDiscriminantGuard},
     },
     asset::id::{AssetDefinitionId, AssetId},
@@ -1084,10 +1084,12 @@ fn transaction_signing_algorithm(
     authority: &AccountId,
     requested: Option<&str>,
 ) -> napi::Result<Algorithm> {
-    if requested.is_none()
-        && let Some(key) = authority.try_signatory()
-    {
-        return key.try_algorithm().map_err(norito_to_napi);
+    if requested.is_none() {
+        match authority.single_key_algorithm() {
+            Ok(algorithm) => return Ok(algorithm),
+            Err(AccountAlgorithmError::NotSingleKey) => {}
+            Err(error) => return Err(norito_to_napi(error)),
+        }
     }
     parse_crypto_algorithm(requested)
 }
@@ -7048,17 +7050,17 @@ pub fn build_transfer_asset_payload(
     }
     let _chain_guard = ChainDiscriminantGuard::enter(authority_discriminant);
     let authority = parse_account_id(&authority, "authority account id")?;
-    let authority_signatory = authority.try_signatory().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "transparent browser transfer requires a single-key authority",
-        )
-    })?;
-    if authority_signatory
-        .try_algorithm()
-        .map_err(norito_to_napi)?
-        != Algorithm::Ed25519
-    {
+    let authority_algorithm = match authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "transparent browser transfer requires a single-key authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    if authority_algorithm != Algorithm::Ed25519 {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "transparent browser transfer supports only Ed25519 authorities",
@@ -7185,14 +7187,24 @@ pub fn finalize_signed_transaction(
             ));
         }
     }
-    let public_key = expected_authority.try_signatory().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "expected a single-key transaction authority",
-        )
-    })?;
-    let (algorithm, controller_bytes) = public_key.try_to_bytes().map_err(norito_to_napi)?;
-    if controller_bytes != input.public_key.as_ref() {
+    let algorithm = match expected_authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a single-key transaction authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    // The carried key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); its bytes are checked before any key is decoded.
+    let witness = AuthorityWitnessRef::Single {
+        algorithm,
+        key: input.public_key.as_ref(),
+    };
+    if expected_authority.bind_signer_witness(witness).is_err() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "publicKey does not control the transaction authority",
@@ -7200,16 +7212,26 @@ pub fn finalize_signed_transaction(
     }
     let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
         .map_err(norito_to_napi)?;
-    let tx = builder.build_with_signature(signature);
-    if tx.authority() != &expected_authority {
+    if builder.payload().authority != expected_authority {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "asserted authority does not match payloadBytes",
         ));
     }
+    let public_key = witness.single_public_key().map_err(norito_to_napi)?;
+    // The key controls the authority (checked above), so the transaction
+    // carries it as its witness (`specs/account_id_commitment.md` section 5.2).
+    let tx = builder
+        .try_build_with_signature(signature, &public_key)
+        .map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "publicKey does not control the transaction authority",
+            )
+        })?;
     tx.signature()
         .payload()
-        .verify(public_key, &payload_hash)
+        .verify(&public_key, &payload_hash)
         .map_err(norito_to_napi)?;
     transaction_codec::signed_result(&tx, codec_options)
 }
@@ -9313,6 +9335,26 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             );
             assert!(transaction_signing_algorithm(&authority, Some("invalid")).is_err());
         }
+        // A multisig authority names no algorithm; the request or the default selects it.
+        let member = iroha_data_model::account::MultisigMember::new(
+            KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+            1,
+        )
+        .unwrap();
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, vec![member]).unwrap(),
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, None).unwrap(),
+            Algorithm::default()
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, Some("secp256k1")).unwrap(),
+            Algorithm::Secp256k1
+        );
     }
     #[test]
     fn crypto_keypair_exports_checked_public_key_payload() {
@@ -12962,6 +13004,95 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref());
     }
     #[test]
+    fn external_transfer_and_finalizer_require_a_single_key_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
+        let destination = AccountId::new(
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+                .expect("destination key")
+                .public_key()
+                .clone(),
+        );
+        let i105 = |account: &AccountId| {
+            AccountAddress::from_account_id(account)
+                .expect("account address")
+                .to_i105_for_discriminant(0x02F1)
+                .expect("account I105")
+        };
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let network_id = test_network_id(b"browser-native-authority-class");
+        let build = |authority: &AccountId| {
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                i105(authority),
+                AssetId::new(definition.clone(), authority.clone()).canonical_literal(),
+                "1".to_owned(),
+                i105(&destination),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+        };
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(authority_key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = AccountId::new(
+            KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Secp256k1)
+                .expect("secp256k1 key")
+                .public_key()
+                .clone(),
+        );
+        for (authority, reason) in [
+            (
+                &multisig,
+                "transparent browser transfer requires a single-key authority",
+            ),
+            (
+                &secp256k1,
+                "transparent browser transfer supports only Ed25519 authorities",
+            ),
+        ] {
+            let error = build(authority)
+                .err()
+                .expect("the authority class must reject");
+            assert_eq!(error.reason, reason);
+        }
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let built = build(&authority).expect("single-key Ed25519 baseline payload");
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("baseline signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("authority public key bytes");
+        let error = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: i105(&multisig),
+            },
+            None,
+            None,
+        )
+        .err()
+        .expect("a multisig asserted authority must reject");
+        assert_eq!(error.reason, "expected a single-key transaction authority");
+    }
+    #[test]
     fn external_transfer_builder_and_finalizer_reject_adversarial_inputs() {
         let authority_key =
             KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
@@ -13135,7 +13266,17 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert!(finalize_signed_transaction(mismatched_hash, None, None).is_err());
         let mut wrong_public_key = valid_input();
         wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec());
-        assert!(finalize_signed_transaction(wrong_public_key, None, None).is_err());
+        let mut short_public_key = valid_input();
+        short_public_key.public_key = Buffer::from(public_key_bytes[..31].to_vec());
+        for input in [wrong_public_key, short_public_key] {
+            let error = finalize_signed_transaction(input, None, None)
+                .err()
+                .expect("a key that does not bind the authority must reject");
+            assert_eq!(
+                error.reason,
+                "publicKey does not control the transaction authority"
+            );
+        }
         let mut bad_signature = valid_input();
         bad_signature.signature[0] ^= 0x80;
         assert!(finalize_signed_transaction(bad_signature, None, None).is_err());

@@ -97,11 +97,18 @@ pub fn verify_alias_attestation(
     if attestation.context != ALIAS_ATTESTATION_SIGNATURE_DOMAIN {
         return Err(AliasError::InvalidAttestation("unsupported context"));
     }
-    let Some(public_key) = attestation.attester.try_signatory() else {
-        return Err(AliasError::InvalidAttestation(
-            "attester must use a single signatory",
-        ));
-    };
+    // The attester key is read through its section 6.2 accessor.
+    let public_key = attestation.attester_key().map_err(|error| match error {
+        iroha_data_model::account::SignerKeyError::NotSingleKey(_) => {
+            AliasError::InvalidAttestation("attester must use a single signatory")
+        }
+        // TODO(account-id cutover): a carried `attester_key` can mismatch from then on; until
+        // then the key is the attester's embedded key, so this does not occur.
+        iroha_data_model::account::SignerKeyError::MalformedKey
+        | iroha_data_model::account::SignerKeyError::KeyMismatch => {
+            AliasError::InvalidAttestation("attester key does not match the attester")
+        }
+    })?;
     let preimage = alias_attestation_signature_preimage(record, &attestation.attester);
     attestation
         .signature
@@ -1024,6 +1031,45 @@ mod tests {
         assert!(matches!(
             err,
             AliasError::InvalidAttestation("signature verification failed")
+        ));
+    }
+    #[test]
+    fn verify_alias_attestation_reads_the_attester_key_and_refuses_a_multisig_attester() {
+        let storage = alias_storage();
+        let alias = Name::from_str("multisigattester").expect("valid");
+        let record = AliasRecord::new(
+            alias,
+            owner(),
+            AliasTarget::Custom(vec![4, 5, 6]),
+            AliasIndex(3),
+        );
+        let AliasEvent::Recorded(event) = storage.put(record).expect("put signs") else {
+            panic!("unexpected event");
+        };
+        let attester_key = event
+            .attestation
+            .attester_key()
+            .expect("a single-key attester has a key");
+        assert_eq!(
+            AccountId::new(attester_key.clone()),
+            event.attestation.attester
+        );
+        let mut forged = event.attestation.clone();
+        forged.attester = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(attester_key.clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let err = verify_alias_attestation(&event.record, &forged)
+            .expect_err("a multisig attester has no single key");
+        assert!(matches!(
+            err,
+            AliasError::InvalidAttestation("attester must use a single signatory")
         ));
     }
 }

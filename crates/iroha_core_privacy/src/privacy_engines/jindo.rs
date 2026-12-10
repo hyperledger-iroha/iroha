@@ -648,14 +648,18 @@ fn validate_signing_authority_v1(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), JindoPrivacyActionBuildErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or(JindoPrivacyActionBuildErrorV1::UnsupportedAuthority)?;
+    use iroha_data_model::account::SignerKeyError;
+
     let derived = PublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(JindoPrivacyActionBuildErrorV1::AuthorityKeyMismatch);
+    match authority.bind_signer_key(&derived) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => {
+            Err(JindoPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        }
+        Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+            Err(JindoPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        }
     }
-    Ok(())
 }
 fn transaction_payload_v1(
     context: &JindoPrivacyActionTransactionContextV1,
@@ -1072,6 +1076,28 @@ mod tests {
         "802620AF3F96DEEF44348FEB516C057558972CEC4C75C4DB9C5B3AAC843668854BF828"
             .parse()
             .expect("fixed foreign private key")
+    }
+    #[test]
+    fn signing_authority_binds_the_derived_key_and_refuses_multisig_first() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+        assert_eq!(
+            validate_signing_authority_v1(&authority(), &private_key()),
+            Ok(())
+        );
+        assert_eq!(
+            validate_signing_authority_v1(&authority(), &foreign_private_key()),
+            Err(JindoPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        );
+        let member = PublicKey::from(private_key());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(1, vec![MultisigMember::new(member, 1).expect("member")])
+                .expect("policy"),
+        );
+        assert_eq!(
+            validate_signing_authority_v1(&multisig, &private_key()),
+            Err(JindoPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        );
     }
     fn action_context() -> JindoPrivacyActionTransactionContextV1 {
         JindoPrivacyActionTransactionContextV1 {

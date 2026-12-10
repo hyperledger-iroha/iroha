@@ -3281,8 +3281,11 @@ mod tests {
     ) -> MultisigProposalId {
         MultisigProposalId::derive(network, account, &test_nonce(hash))
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but not
+    /// the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("multisig ISI fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("multisig ISI fixture key generation should succeed")
     }
     include!("multisig/core_execution_tests.rs");
     include!("multisig/tests/occurrence.rs");

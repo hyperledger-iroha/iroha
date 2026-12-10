@@ -131,10 +131,9 @@ impl RequestBodyV1 {
             .map_err(|_| "challenge policy bindings")?;
         self.asset.validate().map_err(|_| "asset scope")?;
         self.marker.validate().map_err(|_| "enrollment marker")?;
-        self.account
-            .try_signatory()
-            .filter(|key| key.algorithm() == Algorithm::Ed25519)
-            .ok_or("existing account")?;
+        if self.account.single_key_algorithm() != Ok(Algorithm::Ed25519) {
+            return Err("existing account");
+        }
         let expected =
             KagemushaWalletMarkerV1::enrollment(&self.challenge, self.marker.payment_key)
                 .map_err(|_| "enrollment marker derivation")?;
@@ -189,6 +188,10 @@ impl RequestV1 {
     /// or an account signature that does not authenticate the exact account challenge.
     pub fn validate(&self) -> Result<(), &'static str> {
         let message = self.body.account_challenge()?;
+        // TODO(account-id cutover): verify under the carried
+        // `RequestBodyV1::account_public_key` once it is bound to `account`
+        // (`specs/account_id_commitment.md` section 6.5); an ID no longer
+        // yields its key.
         let key = self
             .body
             .account

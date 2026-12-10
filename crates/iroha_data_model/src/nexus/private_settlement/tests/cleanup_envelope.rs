@@ -130,22 +130,21 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
             .unwrap()
         })
         .collect();
-    let sponsor = |additional: usize| {
-        AccountId::new_multisig(
-            MultisigPolicy::new(
-                u16::try_from(count).unwrap(),
-                signing_members
-                    .iter()
-                    .cloned()
-                    .chain(extra[..additional].iter().cloned())
-                    .collect(),
-            )
-            .unwrap(),
+    let policy = |additional: usize| {
+        MultisigPolicy::new(
+            u16::try_from(count).unwrap(),
+            signing_members
+                .iter()
+                .cloned()
+                .chain(extra[..additional].iter().cloned())
+                .collect(),
         )
+        .unwrap()
     };
+    let sponsor = |additional: usize| AccountId::new_multisig(policy(additional));
     let initial = original_barrier(sponsor(0), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
     let signed = builder(&initial, false)
-        .try_sign_multisig(signers.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&policy(0), signers.iter().map(KeyPair::private_key))
         .unwrap();
     signed.verify_signature().unwrap();
     let limit = usize::try_from(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1).unwrap();
@@ -176,11 +175,12 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         fitting > count,
         "the account retains many original non-signing members"
     );
+    let fitting_policy = policy(fitting);
     let register = builder(&barrier, false)
-        .try_sign_multisig(signers.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&fitting_policy, signers.iter().map(KeyPair::private_key))
         .unwrap();
     let abort = builder(&barrier, true)
-        .try_sign_multisig(signers.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&fitting_policy, signers.iter().map(KeyPair::private_key))
         .unwrap();
     register.verify_signature().unwrap();
     abort.verify_signature().unwrap();

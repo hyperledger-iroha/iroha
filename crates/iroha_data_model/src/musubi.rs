@@ -3115,18 +3115,23 @@ impl MusubiNamespaceDelegationV1 {
             MUSUBI_NAMESPACE_DELEGATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match authoritative_owner.controller() {
-            AccountController::Single(public_key) => {
+        // TODO(account-id cutover): the policy is the record's carried
+        // `signer_policy`, and a binding failure is reachable.
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key namespace owner requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi namespace delegation approval is not an owner key",
-                    ));
-                }
+                let public_key = authoritative_owner
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new("Musubi namespace delegation approval is not an owner key")
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -3134,7 +3139,7 @@ impl MusubiNamespaceDelegationV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi namespace delegation signature failed"))
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy
@@ -3763,6 +3768,8 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     else {
         return false;
     };
+    // TODO(account-id cutover): an ID carries no policy to normalize; the
+    // check reduces to the exact decode of the fixed-size ID.
     if let AccountController::Multisig(policy) = account_id.controller() {
         let Ok(members) = policy
             .members()

@@ -13,8 +13,8 @@
 //! `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
 //! (`AccountId::protocol`), and changing a string would change a live ID.
 //!
-//! TODO(account-id cutover): the owners in this crate derive through
-//! `AccountId::protocol`; the owners in `iroha_config`, `iroha_deploy`,
+//! TODO(account-id cutover): the owners in this crate and in `iroha_config`
+//! derive through `AccountId::protocol`; the owners in `iroha_deploy`,
 //! `iroha_core` and the client still define their own copies of these strings,
 //! and each consumer package replaces its copy with the registry constant.
 

@@ -150,6 +150,16 @@ fn standard_security_requirements(authentication: AuthenticationPolicy) -> Optio
         "IrohaCanonicalTimestampMs": []
     });
     let canonical_witness = norito::json!({ "IrohaCanonicalWitness": [] });
+    // TODO(account-id cutover): `X-Iroha-Public-Key` becomes a required member of the
+    // single-signature mode (`specs/account_id_commitment.md` section 6.3). Until then it
+    // is optional, so the mode with it is a separate alternative.
+    let canonical_single_signature_with_public_key = norito::json!({
+        "IrohaCanonicalAccount": [],
+        "IrohaCanonicalNonce": [],
+        "IrohaCanonicalPublicKey": [],
+        "IrohaCanonicalSignature": [],
+        "IrohaCanonicalTimestampMs": []
+    });
     let operator_signature = norito::json!({
         "IrohaOperatorPublicKey": [],
         "IrohaOperatorTimestampMs": [],
@@ -170,12 +180,14 @@ fn standard_security_requirements(authentication: AuthenticationPolicy) -> Optio
         AuthenticationPolicy::CanonicalAccountSignature => Some(Value::Array(vec![
             canonical_single_signature,
             canonical_witness,
+            canonical_single_signature_with_public_key,
         ])),
         AuthenticationPolicy::OptionalCanonicalAccountSignature
         | AuthenticationPolicy::ManifestConditionalContent => Some(Value::Array(vec![
             Value::Object(Map::new()),
             canonical_single_signature,
             canonical_witness,
+            canonical_single_signature_with_public_key,
         ])),
         AuthenticationPolicy::OperatorSignature => Some(Value::Array(vec![operator_signature])),
         AuthenticationPolicy::Unauthenticated => Some(Value::Array(Vec::new())),

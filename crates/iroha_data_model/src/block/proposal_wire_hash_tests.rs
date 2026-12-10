@@ -166,7 +166,9 @@ fn comparison_transaction(key: &KeyPair) -> crate::transaction::SignedTransactio
     // the original authority and signed payload for the wire-identity check.
     let signature =
         iroha_crypto::Signature::try_new(key.private_key(), &builder.payload_hash_bytes()).unwrap();
-    builder.build_with_signature(signature)
+    builder
+        .try_build_with_signature(signature, authority_key.public_key())
+        .unwrap()
 }
 
 fn complete_comparison_proposal() -> SignedBlock {
@@ -517,11 +519,15 @@ fn checked_resultless_comparison_binds_registration_metadata_beyond_entity_ident
     let signature =
         iroha_crypto::Signature::try_new(key.private_key(), &first_builder.payload_hash_bytes())
             .unwrap();
-    let first_transaction = first_builder.build_with_signature(signature.clone());
+    let first_transaction = first_builder
+        .try_build_with_signature(signature.clone(), key.public_key())
+        .unwrap();
     // Keep authorization identical to isolate payload equality. The changed
     // instruction is deliberately not re-signed: this is a codec adversary,
     // not evidence that the changed transaction would pass admission.
-    let second_transaction = build(second_instruction).build_with_signature(signature);
+    let second_transaction = build(second_instruction)
+        .try_build_with_signature(signature, key.public_key())
+        .unwrap();
     assert!(first_transaction.verify_signature().is_ok());
     assert!(second_transaction.verify_signature().is_err());
     assert_eq!(

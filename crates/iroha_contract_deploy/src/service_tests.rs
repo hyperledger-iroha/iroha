@@ -704,6 +704,31 @@ fn completed_receipt_fixture(
 }
 
 #[test]
+fn retained_deployment_authority_must_be_the_single_key_of_the_configured_signer() -> Result<()> {
+    use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+    let (config, record) = fixture()?;
+    validate_plan(&record, &config)?;
+    let mut other_key = config.clone();
+    other_key.key_pair = KeyPair::try_from_seed(vec![0x78; 32], iroha_crypto::Algorithm::Ed25519)?;
+    assert_eq!(
+        validate_plan(&record, &other_key).unwrap_err().to_string(),
+        "invalid deployment request: writing or resuming a deployment requires its exact retained authority and signing key"
+    );
+    // A multisig authority is refused even when the configured key is its only member.
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    let mut multisig = record.clone();
+    multisig.preflight.authority =
+        AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(
+        validate_read_plan(&multisig, &DeploymentReadContext::from(&config))
+            .unwrap_err()
+            .to_string(),
+        "invalid deployment request: retained native deployment authority must be a single-signatory account"
+    );
+    Ok(())
+}
+
+#[test]
 fn historical_inspection_accepts_a_new_reader_but_never_a_new_deployment_signer() -> Result<()> {
     for disposition in ["Completed", "Rejected", "Pending"] {
         let (mut reader_config, record) = fixture()?;

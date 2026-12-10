@@ -41,6 +41,23 @@ pub fn load_bound_software_key_v1(
     path: &Path,
     expected: &iroha_crypto::PublicKey,
 ) -> Result<iroha_crypto::KeyPair, RuntimeCredentialErrorV1> {
+    load_software_key_v1(path, |public_key| public_key == expected)
+}
+/// Decode the sole canonical newline-terminated software key and require it to bind the
+/// single-key `account` (`AccountId::new(key) == account`).
+/// This grants key custody only; every consumer retains its native role/permission checks.
+pub fn load_account_bound_software_key_v1(
+    path: &Path,
+    account: &iroha_data_model::account::AccountId,
+) -> Result<iroha_crypto::KeyPair, RuntimeCredentialErrorV1> {
+    load_software_key_v1(path, |public_key| {
+        account.bind_signer_key(public_key).is_ok()
+    })
+}
+fn load_software_key_v1(
+    path: &Path,
+    accept: impl FnOnce(&iroha_crypto::PublicKey) -> bool,
+) -> Result<iroha_crypto::KeyPair, RuntimeCredentialErrorV1> {
     let invalid = RuntimeCredentialErrorV1::InvalidSource;
     let bytes = load_bounded_runtime_credential_v1(path, 2, 16 * 1024 + 256)?;
     let text = bytes
@@ -53,7 +70,7 @@ pub fn load_bound_software_key_v1(
         return Err(invalid);
     }
     let key = iroha_crypto::KeyPair::from_private_key(private.0).map_err(|_| invalid)?;
-    if key.public_key() != expected {
+    if !accept(key.public_key()) {
         return Err(invalid);
     }
     Ok(key)
@@ -119,6 +136,48 @@ mod tests {
         assert!(load_bound_software_key_v1(&missing_newline, key.public_key()).is_err());
         let (_root, extra) = fixture(format!("{text}\n").as_bytes());
         assert!(load_bound_software_key_v1(&extra, key.public_key()).is_err());
+    }
+
+    #[test]
+    fn account_bound_software_key_requires_the_key_that_binds_the_account() {
+        use iroha_data_model::account::{AccountId, MultisigMember, MultisigPolicy};
+        let key =
+            iroha_crypto::KeyPair::from_seed(vec![0x95; 32], iroha_crypto::Algorithm::Ed25519);
+        let text = format!(
+            "{}\n",
+            iroha_crypto::ExposedPrivateKey(key.private_key().clone())
+                .try_to_multihash_string()
+                .unwrap()
+        );
+        let (_root, path) = fixture(text.as_bytes());
+        let account = AccountId::new(key.public_key().clone());
+        assert_eq!(
+            load_account_bound_software_key_v1(&path, &account)
+                .unwrap()
+                .public_key(),
+            key.public_key()
+        );
+        let foreign =
+            iroha_crypto::KeyPair::from_seed(vec![0x96; 32], iroha_crypto::Algorithm::Ed25519);
+        assert_eq!(
+            load_account_bound_software_key_v1(
+                &path,
+                &AccountId::new(foreign.public_key().clone())
+            )
+            .unwrap_err(),
+            RuntimeCredentialErrorV1::InvalidSource
+        );
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            load_account_bound_software_key_v1(&path, &multisig).unwrap_err(),
+            RuntimeCredentialErrorV1::InvalidSource
+        );
     }
 
     #[test]

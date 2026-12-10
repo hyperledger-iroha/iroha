@@ -484,8 +484,8 @@ fn recipient_original_rejects_bounds_noncanonical_and_unsupported_accounts() {
     let members = [0x55, 0x56]
         .into_iter()
         .map(|seed| {
-            let (account, _) = account_original(seed, Algorithm::Ed25519);
-            MultisigMember::new(account.try_signatory().unwrap().clone(), 1).unwrap()
+            let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            MultisigMember::new(key.public_key().clone(), 1).unwrap()
         })
         .collect();
     let multisig = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());

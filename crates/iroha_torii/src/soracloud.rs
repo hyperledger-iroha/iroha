@@ -10136,7 +10136,7 @@ mod tests {
                 )
                 .expect("encode bundle payload");
                 ManifestProvenance {
-                    signer: ALICE_ID.expect_single_signatory().clone(),
+                    signer: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
                     signature: checked_test_signature(
                         iroha_test_samples::ALICE_KEYPAIR.private_key(),
                         &payload,
@@ -10163,7 +10163,7 @@ mod tests {
                     .as_ref()
                     .expect("latest revision")
                     .signed_by,
-                ALICE_ID.expect_single_signatory().to_string()
+                iroha_test_samples::ALICE_KEYPAIR.public_key().to_string()
             );
             assert_eq!(
                 snapshot.services[0]

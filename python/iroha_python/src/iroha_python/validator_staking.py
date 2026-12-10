@@ -280,20 +280,23 @@ _PRECONDITIONS = (
     StakingMonetarySlashV1,
 )
 _DECISIONS = ("genesis", "activate", "retain", "retain_and_cancel")
+# A position here is the `iroha_crypto::Algorithm` wire tag
+# (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it, `_key_decode`
+# reads it and `_account_order` sorts by it, so new algorithms are appended.
 _ALGORITHMS = (
     "ed25519",
     "secp256k1",
     "bls_normal",
     "bls_small",
     "ml-dsa",
-    "ml-dsa-87",
-    "aigis-sig2-sm3",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",
     "gost3410-2012-512-paramset-a",
     "gost3410-2012-512-paramset-b",
     "sm2",
+    "ml-dsa-87",
+    "aigis-sig2-sm3",
 )
 _CURVES = tuple(CurveId.from_algorithm(name) for name in _ALGORITHMS)
 _SCHEMAS = {

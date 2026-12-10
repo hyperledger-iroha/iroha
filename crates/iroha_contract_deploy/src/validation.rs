@@ -31,7 +31,11 @@ pub fn validate_plan_with_manifest_budget(
     manifest_budget: &mut ManifestEncodingBudget,
 ) -> DeploymentResult<()> {
     if record.preflight.authority != config.account
-        || record.preflight.authority.try_signatory() != Some(config.key_pair.public_key())
+        || record
+            .preflight
+            .authority
+            .bind_signer_key(config.key_pair.public_key())
+            .is_err()
     {
         return Err(DeploymentError::InvalidRequest(
             "writing or resuming a deployment requires its exact retained authority and signing key"
@@ -71,9 +75,11 @@ fn validate_contents(
             "retained deployment belongs to a different version, network, chain, or address discriminant"
         ));
     }
-    let signer = context.authority.try_signatory().ok_or_else(|| {
-        eyre!("retained native deployment authority must be a single-signatory account")
-    })?;
+    if context.authority.class() != iroha::data_model::account::AccountClass::SingleKey {
+        return Err(eyre!(
+            "retained native deployment authority must be a single-signatory account"
+        ));
+    }
     if record.artifact_hex.is_empty()
         || record.artifact_hex.len() > MAX_DEPLOYMENT_ARTIFACT_BYTES * 2
     {
@@ -136,7 +142,7 @@ fn validate_contents(
         };
         let (name, expected) = match index.cmp(&chunks) {
             Ordering::Less => upload_stage(context, &artifact, index, chunks)?,
-            Ordering::Equal => manifest_stage(context, actual, &verified, signer, manifest_budget)?,
+            Ordering::Equal => manifest_stage(context, actual, &verified, manifest_budget)?,
             Ordering::Greater => commit_stage(context),
         };
         if step.name != name || actual.as_ref() != expected.as_slice() {
@@ -220,12 +226,12 @@ fn upload_stage(
     Ok((name, instructions))
 }
 
-/// Expected manifest-registration stage, bound to the verified artifact and retained signer.
+/// Expected manifest-registration stage, bound to the verified artifact and retained signer:
+/// the provenance key must be the single key of the retained authority.
 fn manifest_stage(
     context: &DeploymentPreflight,
     actual: &[InstructionBox],
     verified: &ivm_artifact_admission::VerifiedContractArtifact,
-    signer: &iroha_crypto::PublicKey,
     manifest_budget: &mut ManifestEncodingBudget,
 ) -> Result<(String, Vec<InstructionBox>)> {
     if actual.len() != 1 {
@@ -248,7 +254,12 @@ fn manifest_stage(
         .provenance
         .as_ref()
         .ok_or_else(|| eyre!("retained manifest has no signed provenance"))?;
-    if !manifest.same_signed_content(&verified.manifest) || provenance.signer != *signer {
+    if !manifest.same_signed_content(&verified.manifest)
+        || context
+            .authority
+            .bind_signer_key(&provenance.signer)
+            .is_err()
+    {
         return Err(eyre!(
             "retained manifest or signer differs from the verified artifact and retained authority"
         ));

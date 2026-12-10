@@ -3789,8 +3789,22 @@ pub mod nexus {
         use iroha_data_model::account::AccountId;
         use iroha_primitives::numeric::Quantity;
         /// Account that receives collected fees (string form).
+        ///
+        /// TODO(account-id cutover): the retired-layout literal of
+        /// [`fee_sink_account`]; only tests read it, and it goes with the
+        /// pinned literals of `specs/account_id_commitment.md` section 9.1.
         pub const FEE_SINK_ACCOUNT_ID: &str = super::pipeline::GAS_TECH_ACCOUNT_ID;
+        /// Account that receives collected fees (string form): the gas
+        /// technical account, built from its key.
+        pub fn fee_sink_account() -> String {
+            super::pipeline::gas_tech_account()
+        }
         /// Protocol account that physically custodies isolated sponsor-program vault assets.
+        ///
+        /// TODO(account-id cutover): the retired-layout literal of
+        /// [`sponsor_vault_custody_account_id`], which every default uses; only
+        /// tests read it, and it goes with the pinned literals of
+        /// `specs/account_id_commitment.md` section 9.1.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
             "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
         /// Base fee charged per transaction.
@@ -4069,7 +4083,21 @@ pub mod pipeline {
     /// BLS-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_BLS: usize = 16;
     /// Default gas-collection technical account identifier (encoded-only literal).
+    ///
+    /// TODO(account-id cutover): a retired-layout literal, equal to
+    /// [`gas_tech_account`] today. It stays for its readers in other crates
+    /// (`iroha_core`: `kiso.rs`, `state.rs`, `state/deserialize_world.rs`,
+    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`) until
+    /// they read [`gas_tech_account`], and then goes.
     pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    /// Default gas-collection technical account: the I105 literal, under the
+    /// default chain discriminant, of the single-key account of
+    /// [`super::governance::BOND_ESCROW_PUBLIC_KEY`] (the published sample key
+    /// `ALICE`), built from the key so that it takes the account ID layout of
+    /// the build.
+    pub fn gas_tech_account() -> String {
+        super::governance::bond_escrow_account()
+    }
     /// Admission-time upper bound for the ZK trace bound `max_cycles` of ZK-mode IVM headers.
     pub const IVM_MAX_CYCLES_UPPER_BOUND: NonZeroU64 = nonzero!(1_000_000_u64);
     /// Maximum decoded Kotodama instructions accepted during admission (0 = unlimited).
@@ -4653,7 +4681,7 @@ pub mod governance {
         }
         /// Treasury account that receives public pin fees.
         pub fn treasury_account() -> String {
-            super::super::nexus::fees::FEE_SINK_ACCOUNT_ID.to_string()
+            super::super::nexus::fees::fee_sink_account()
         }
         /// Treasury account parsed under the default Sora chain discriminant.
         pub fn treasury_account_id() -> AccountId {

@@ -74,7 +74,7 @@ impl SlotRequest {
             "native pin slot identity is invalid"
         );
         ensure!(
-            self.authority.try_signatory().is_some(),
+            self.authority.class() == iroha_data_model::account::AccountClass::SingleKey,
             "native pin slot requires direct authority"
         );
         ensure!(
@@ -587,12 +587,16 @@ impl Slot {
         );
         // Preserve original canonical hashing/resource refusal before classifying a completed
         // signature rejection. The ordinary facade formats this failure and is not used here.
+        // The transaction carries its authority's witness; a direct authority's
+        // witness is the key that binds it (`AccountId::new(key) == authority`).
         let signatory = payload
             .authority
-            .try_signatory()
+            .bind_signer_witness(signed.authority_witness())
+            .ok()
+            .and_then(|witness| witness.single_public_key().ok())
             .ok_or_else(|| eyre::eyre!("native original authority is not direct"))?;
         let hash = iroha_crypto::HashOf::try_new(payload)?;
-        iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, hash.as_ref())
+        iroha_crypto::verify_signature_borrowed(&signed.signature().0, &signatory, hash.as_ref())
             .map_err(|_| eyre::eyre!("native original signature differs"))?;
         Ok(())
     }

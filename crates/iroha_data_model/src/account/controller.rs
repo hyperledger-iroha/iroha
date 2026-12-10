@@ -84,9 +84,7 @@ impl AccountController {
     /// controller, as `AccountId::new` and `AccountId::new_multisig` build it.
     #[must_use]
     pub fn account_id(&self) -> AccountId {
-        AccountId {
-            controller: self.clone(),
-        }
+        AccountId::from_embedded_controller(self.clone())
     }
     /// The 50-byte commitment ID of this controller
     /// (`specs/account_id_commitment.md` sections 2 and 3), computed over its

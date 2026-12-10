@@ -56,7 +56,7 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
     };
     let mut wrong_peer = advert.clone();
     wrong_peer.capability.peer_id =
-        PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     wrong_peer.provenance = inrou_host_advertise_provenance(&wrong_peer.capability);
     assert_initial_soracloud_core_denial(
         execute_initial_soracloud(wrong_peer, &ALICE_ID, &mut stx).unwrap_err(),

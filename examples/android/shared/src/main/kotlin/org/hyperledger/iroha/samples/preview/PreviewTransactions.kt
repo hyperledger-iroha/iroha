@@ -14,16 +14,13 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 /** Offline sample previews use a synthetic network identity and are never submitted to Torii. */
 object PreviewTransactions {
     private val network = NetworkId.fromBytes(ByteArray(32).also { it[31] = 1 })
-    private val publicKeyPrefix = byteArrayOf(0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00)
 
     /** Bind the preview authority to the actual software signer and retain the explicit fee intent. */
     fun sign(signer: Signer, alias: String, message: String): SignedTransaction {
         require(signer.algorithm() == "Ed25519") { "sample preview requires Ed25519" }
         val publicKey = signer.publicKey()
-        require(publicKey.size == 44 && publicKey.copyOfRange(0, 12).contentEquals(publicKeyPrefix)) {
-            "sample signer must provide canonical Ed25519 SPKI"
-        }
-        val authority = AccountAddress.fromAccount(publicKey.copyOfRange(12, 44), "ed25519").toI105Default()
+        require(publicKey.size == 32) { "sample signer must provide the raw 32-byte Ed25519 public key" }
+        val authority = AccountAddress.fromAccount(publicKey, "ed25519").toI105Default()
         val payload = TransactionPayload(
             networkId = network,
             authority = authority,

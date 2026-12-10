@@ -235,10 +235,17 @@ pub(super) fn validate_signed_pin_intent(
     {
         return Err(Invalid);
     }
-    let signer = transaction.authority().try_signatory().ok_or(Invalid)?;
+    // The transaction carries its authority's witness; a direct authority's
+    // witness is the key that binds it (`AccountId::new(key) == authority`).
+    let signer = transaction
+        .authority()
+        .bind_signer_witness(transaction.authority_witness())
+        .ok()
+        .and_then(|witness| witness.single_public_key().ok())
+        .ok_or(Invalid)?;
     let hash = iroha_crypto::HashOf::try_new(transaction.payload())
         .map_err(|error| codec_refusal(&error))?;
-    iroha_crypto::verify_signature_borrowed(&transaction.signature().0, signer, hash.as_ref())
+    iroha_crypto::verify_signature_borrowed(&transaction.signature().0, &signer, hash.as_ref())
         .map_err(|_| Invalid)?;
     let Executable::Instructions(instructions) = transaction.instructions() else {
         return Err(Invalid);
@@ -625,6 +632,29 @@ mod tests {
                 &foreign_authority,
                 &archive,
                 &wrong_signature,
+                digest,
+            ),
+            Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Invalid)
+        ));
+        let multisig_authority = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let multisig_signed = transaction
+            .clone()
+            .with_authority(multisig_authority.clone());
+        assert!(matches!(
+            validate_signed_pin_intent(
+                &network,
+                &multisig_authority,
+                &archive,
+                &multisig_signed,
                 digest,
             ),
             Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Invalid)

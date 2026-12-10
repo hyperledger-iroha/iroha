@@ -25,9 +25,8 @@ fn checked_router_proposer_fixture() -> iroha_data_model::account::AccountId {
 fn gov_router_proposer_fixture_uses_checked_ed25519_key_generation() {
     let proposer = checked_router_proposer_fixture();
     let algorithm = proposer
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture governance router proposer public key has a valid algorithm");
+        .single_key_algorithm()
+        .expect("fixture governance router proposer is a single-key account");
     assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
 }
 #[tokio::test]

@@ -922,12 +922,14 @@ impl Selection {
         }
         let public =
             PublicKey::from_str(text(consensus, "genesisPublicKey")?).map_err(|_| invalid())?;
+        // The pinned key must be the single key of the genesis authority
+        // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+        // section 6.2).
         if public.algorithm() != Algorithm::Ed25519
             || genesis
                 .external_transactions()
                 .next()
-                .and_then(|t| t.authority().try_signatory())
-                != Some(&public)
+                .is_none_or(|t| t.authority().bind_signer_key(&public).is_err())
         {
             return Err(invalid());
         }

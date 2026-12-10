@@ -991,6 +991,7 @@ fn content_route_documents_conditional_cache_and_auth_contract() {
         BTreeSet::from([
             ("X-Iroha-Account", Some(false)),
             ("X-Iroha-Nonce", Some(false)),
+            ("X-Iroha-Public-Key", Some(false)),
             ("X-Iroha-Signature", Some(false)),
             ("X-Iroha-Timestamp-Ms", Some(false)),
             ("X-Iroha-Witness", Some(false)),

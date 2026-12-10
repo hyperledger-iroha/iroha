@@ -563,12 +563,9 @@ blocks; it never creates empty blocks.
 Public validator client settings can reference the native-generated
 `runtime/taira-runtime-signers/peerN.private_key` sidecar through
 `account.private_key_file`. Use the exact checked `network_id_file`, account
-`chain_discriminant = 369`, and each validator's Torii origin. Extract the
-canonical public key from its generated public manifest account with the native
-`iroha tools address convert ACCOUNT --profile taira --format public-key`.
-This representation requires a single-signatory account and rejects multisig
-controllers. No private configuration parsing is needed to construct these
-public fields and file references; native loading validates the key pair.
+`chain_discriminant = 369`, and each validator's Torii origin. No private
+configuration parsing is needed to construct these public fields and file
+references; native loading validates the key pair.
 
 Each candidate validator includes eight exact artifact roles, including same-release
 Kagami and the `validator_unit` artifact at

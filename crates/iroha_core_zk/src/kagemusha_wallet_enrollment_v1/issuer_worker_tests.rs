@@ -44,8 +44,13 @@ fn retained_evidence_rechecks_original_configuration_and_time() {
     }
 }
 
+/// The key pair of the fixture's enrolling account.
+fn fixture_account_key() -> KeyPair {
+    KeyPair::from_seed(vec![43; 32], Algorithm::Ed25519)
+}
+
 fn fixture(apple: bool) -> VerifierRequestV1 {
-    let key = KeyPair::from_seed(vec![43; 32], Algorithm::Ed25519);
+    let key = fixture_account_key();
     let account = AccountId::new(key.public_key().clone());
     let asset = KagemushaWalletAssetScopeV1::new(
         AssetDefinitionId::from_uuid_bytes([

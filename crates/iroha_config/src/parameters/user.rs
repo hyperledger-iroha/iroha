@@ -7224,14 +7224,20 @@ impl SoranetVpn {
             ) {
                 panic!("network.soranet_vpn.operator_private_key must use Ed25519");
             }
-            let account_signatory = operator_account_id.try_signatory().unwrap_or_else(|| {
-                panic!(
+            // The key signs VPN quotes for the operator account
+            // (`specs/account_id_commitment.md` section 6.2).
+            match operator_account_id.bind_signer_key(key_pair.public_key()) {
+                Ok(_) => {}
+                Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => panic!(
                     "network.soranet_vpn.operator_account_id must use a single-key controller"
-                )
-            });
-            assert!(account_signatory == key_pair.public_key(),
-                "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
-            );
+                ),
+                Err(
+                    iroha_data_model::account::SignerKeyError::MalformedKey
+                    | iroha_data_model::account::SignerKeyError::KeyMismatch,
+                ) => panic!(
+                    "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
+                ),
+            }
             key_pair
         });
         assert!(
@@ -7401,8 +7407,10 @@ mod soranet_vpn_tests {
             .operator_key_pair
             .expect("enabled VPN must retain its dedicated signer");
         assert_eq!(
-            parsed.operator_account_id.try_signatory(),
-            Some(signer.public_key())
+            parsed
+                .operator_account_id
+                .bind_signer_key(signer.public_key()),
+            Ok(signer.public_key())
         );
         assert_eq!(signer.algorithm(), Algorithm::Ed25519);
     }
@@ -17323,7 +17331,7 @@ impl AccountOnboarding {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.account_onboarding.authority must be a single-signature AccountId",
@@ -17404,6 +17412,10 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),
@@ -17984,7 +17996,7 @@ impl ToriiFaucet {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.faucet.authority must be a single-signature AccountId",
@@ -18059,6 +18071,10 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),

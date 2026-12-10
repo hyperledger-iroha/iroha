@@ -92,9 +92,7 @@ impl PreparedTransferDigests {
             // Bound speculative packing to short key identities. Other accounts
             // and instruction shapes compute the hash during movement preparation.
             let ed25519 = |account: &iroha_data_model::account::AccountId| {
-                account
-                    .try_signatory()
-                    .is_some_and(|key| key.algorithm() == iroha_crypto::Algorithm::Ed25519)
+                account.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
             };
             (payment.source.account() == signed.authority()
                 && ed25519(signed.authority())
@@ -271,6 +269,44 @@ mod tests {
             prepared.lookup(&call, words),
             Some(poseidon_preimage_digest(&delta, &call))
         );
+    }
+
+    #[test]
+    fn only_single_key_ed25519_payments_are_packed() {
+        let (payment, _) = payment();
+        let call = Hash::new(b"packed accounts");
+        let plan = |destination: iroha_data_model::account::AccountId| {
+            let transfer = TransferAsset::asset_quantity(
+                payment.source.clone(),
+                payment.object.clone(),
+                destination,
+            );
+            let signed = signed(vec![transfer]);
+            PreparedTransferDigests::from_signed(std::iter::once((call, &signed)), None)
+                .0
+                .is_some()
+        };
+        assert!(plan(BOB_ID.clone()));
+        let secp256k1 =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Secp256k1)
+                .unwrap();
+        assert!(!plan(iroha_data_model::account::AccountId::new(
+            secp256k1.public_key().clone()
+        )));
+        let policy = iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    ALICE_KEYPAIR.public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(!plan(iroha_data_model::account::AccountId::new_multisig(
+            policy
+        )));
     }
 
     #[test]

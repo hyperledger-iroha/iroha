@@ -213,8 +213,7 @@ impl Generated {
         let manifest = self.prepared.stream_token_authorities().unwrap().unwrap();
         let provider = &manifest.providers[usize::from(slot)];
         let account = &provider.authority(role).unwrap().account;
-        let public = account.try_signatory().unwrap();
-        load_bound_software_key_v1(
+        load_account_bound_software_key_v1(
             &self
                 .prepared
                 .context
@@ -226,7 +225,7 @@ impl Generated {
                 .join("providers")
                 .join(slot.to_string())
                 .join(role.credential_filename()),
-            public,
+            account,
         )
         .unwrap()
     }

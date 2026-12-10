@@ -205,7 +205,11 @@ pub(super) fn quote_and_sign(
         &request_message(network, &url, &bytes, timestamp, &nonce)?,
     )
     .map_err(|_| "publication fee quote signing failed".to_owned())?;
-    let response = client
+    let public_key_header = canonical_request_public_key_header(
+        payload.authority(),
+        &PublicKey::from(private_key.clone()),
+    )?;
+    let mut request = client
         .post(url)
         .header(CONTENT_TYPE, "application/json")
         .header("Accept", "application/json")
@@ -222,7 +226,11 @@ pub(super) fn quote_and_sign(
             BASE64_STANDARD.encode(signature.payload()),
         )
         .header(REPUTATION_HEADER_TIMESTAMP_MS, timestamp.to_string())
-        .header(REPUTATION_HEADER_NONCE, nonce)
+        .header(REPUTATION_HEADER_NONCE, nonce);
+    if let Some(public_key) = public_key_header {
+        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
+    }
+    let response = request
         .body(bytes)
         .send()
         .map_err(|_| "publication fee quote unavailable".to_owned())?;
@@ -273,7 +281,8 @@ fn signed_request(
     let message = request_message(&config.network_id, &url, &bytes, timestamp, &nonce)?;
     let signature = Signature::try_new(&config.private_key, &message)
         .map_err(|_| "failed to authenticate publication request".to_owned())?;
-    Ok(client
+    let public_key_header = canonical_request_public_key_header(&authority, &config.public_key)?;
+    let mut request = client
         .post(url)
         .header(CONTENT_TYPE, "application/x-norito")
         .header("Accept", "application/x-norito")
@@ -289,8 +298,11 @@ fn signed_request(
             BASE64_STANDARD.encode(signature.payload()),
         )
         .header(REPUTATION_HEADER_TIMESTAMP_MS, timestamp.to_string())
-        .header(REPUTATION_HEADER_NONCE, nonce)
-        .body(bytes))
+        .header(REPUTATION_HEADER_NONCE, nonce);
+    if let Some(public_key) = public_key_header {
+        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
+    }
+    Ok(request.body(bytes))
 }
 
 fn read_response(
@@ -1569,6 +1581,78 @@ mod tests {
             );
             assert_eq!(server.join().unwrap().len(), 1);
         }
+    }
+
+    fn sent_public_keys(request_head: &str) -> Vec<String> {
+        request_head
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(REPUTATION_HEADER_PUBLIC_KEY)
+                    .then(|| value.trim().to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn publication_requests_name_the_signing_key() {
+        let config = publication_test_config();
+        let expected = canonical_request_public_key_header(
+            &AccountId::new(config.public_key.clone()),
+            &config.public_key,
+        )
+        .unwrap()
+        .expect("a single-key publisher names its key");
+        let (client, base, server) = status_server(vec![(500, "", Vec::new())]);
+        assert!(
+            post(
+                &client,
+                &config,
+                endpoint(&base, "v1/test").unwrap(),
+                vec![1]
+            )
+            .is_ok()
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(sent_public_keys(&requests[0]), [expected]);
+    }
+
+    #[test]
+    fn fee_quote_names_the_signing_key_only_for_a_single_key_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let config = publication_test_config();
+        let payload = |authority: AccountId| {
+            TransactionBuilder::new(
+                config.network_id,
+                authority,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions(Vec::<iroha_data_model::isi::InstructionBox>::new())
+            .into_payload()
+            .unwrap()
+        };
+        let member = MultisigMember::new(config.public_key.clone(), 1).unwrap();
+        let multisig = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+        let (client, base, server) =
+            status_server(vec![(500, "", Vec::new()), (500, "", Vec::new())]);
+        for authority in [AccountId::new(config.public_key.clone()), multisig] {
+            assert!(
+                quote_and_sign(&client, &base, &config.private_key, payload(authority)).is_err(),
+                "the test server refuses every quote"
+            );
+        }
+        let requests = server.join().unwrap();
+        let expected = canonical_request_public_key_header(
+            &AccountId::new(config.public_key.clone()),
+            &config.public_key,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sent_public_keys(&requests[0]), [expected]);
+        assert!(
+            sent_public_keys(&requests[1]).is_empty(),
+            "a multisig authority names no single signing key"
+        );
     }
 
     fn publication_test_config() -> DeployClientConfig {

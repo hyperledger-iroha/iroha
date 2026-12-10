@@ -628,8 +628,11 @@ fn executor_byte_array_rejects_byte_overflow() {
         other => panic!("unexpected error: {other}"),
     }
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("executor fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("executor fixture key generation should succeed")
 }
 fn executor_test_network_id(seed: &[u8]) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -7244,7 +7247,10 @@ fn make_peer_id() -> iroha_model_base::peer::PeerId {
 }
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(
+        checked_keypair().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519
@@ -12976,6 +12982,28 @@ fn bench_profile_runs_without_logger() {
             InstructionExecutionProfile::Bench,
         )
         .expect("bench profile should execute without logger");
+}
+#[test]
+fn stream_token_reputation_exemption_reads_a_single_key_ed25519_authority() {
+    let ed25519 = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    assert!(super::Executor::is_single_ed25519_authority(
+        &AccountId::new(ed25519.public_key().clone())
+    ));
+    let secp256k1 = checked_keypair_with_algorithm(Algorithm::Secp256k1);
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new(secp256k1.public_key().clone())
+    ));
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(ed25519.public_key().clone(), 1)
+                .expect("member"),
+        ],
+    )
+    .expect("1-of-1 policy");
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new_multisig(policy)
+    ));
 }
 #[test]
 fn multisig_account_direct_signing_is_rejected() {

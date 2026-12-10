@@ -225,7 +225,13 @@ impl AccountDataAvailability<'_> {
                 operation: route.stable_route_id(),
                 details: error.to_string(),
             })?;
-        if client.account.controller.single_signatory() != Some(client.key_pair.public_key())
+        // The context key must be the single key of the account itself
+        // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if client
+            .account
+            .bind_signer_key(client.key_pair.public_key())
+            .is_err()
             || client
                 .headers
                 .keys()

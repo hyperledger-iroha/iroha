@@ -1108,10 +1108,11 @@ mod tests {
         file.write_all(toml::to_string(&config_sample()).unwrap().as_bytes())
             .unwrap();
         let config = Config::load(LoadPath::Default(file.path())).unwrap();
-        assert_eq!(
-            config.account.expect_single_signatory().to_string(),
+        let expected: iroha_crypto::PublicKey =
             "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-        );
+                .parse()
+                .unwrap();
+        assert_eq!(config.account, AccountId::new(expected));
     }
     #[test]
     fn load_file_requires_and_parses_the_selected_file() {

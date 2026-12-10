@@ -185,8 +185,8 @@ type SorafsPotrFinalizedReaderInputs = (
     Arc<sorafs::AdmissionRegistry>,
 );
 pub use crate::app_auth::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, Method,
-    Uri, canonical_network_request_hash, canonical_network_request_message,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    HEADER_WITNESS, Method, Uri, canonical_network_request_hash, canonical_network_request_message,
     canonical_network_request_signature_message, canonical_request_message,
     canonical_request_witness_message, signature_header_value,
 };
@@ -15857,6 +15857,7 @@ fn torii_signed_visibility_headers_present(headers: &HeaderMap) -> bool {
         || headers.get(HEADER_TIMESTAMP_MS).is_some()
         || headers.get(HEADER_NONCE).is_some()
         || headers.get(HEADER_WITNESS).is_some()
+        || headers.get(HEADER_PUBLIC_KEY).is_some()
 }
 #[cfg(feature = "app_api")]
 async fn torii_visibility_account_from_headers(
@@ -35061,6 +35062,8 @@ impl FeePolicy {
 #[derive(Clone)]
 struct AccountOnboardingSigner {
     authority: AccountId,
+    /// Public key of `private_key`; the configuration binds it to `authority`.
+    public_key: PublicKey,
     private_key: ExposedPrivateKey,
     api_token_hashes_by_domain: BTreeMap<DomainId, Vec<[u8; 32]>>,
     api_token_hashes_by_dataspace: BTreeMap<Name, Vec<[u8; 32]>>,
@@ -41458,6 +41461,7 @@ ingress,
             }
             let signer = AccountOnboardingSigner {
                 authority: cfg.authority.clone(),
+                public_key: cfg.signer.public_key().clone(),
                 private_key: ExposedPrivateKey(cfg.signer.private_key().clone()),
                 api_token_hashes_by_domain,
                 api_token_hashes_by_dataspace,

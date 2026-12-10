@@ -1018,7 +1018,7 @@ mod tests {
                     lane_id: lane,
                     validator: ALICE_ID.clone(),
                     peer_id: iroha_model_base::peer::PeerId::new(
-                        ALICE_ID.expect_single_signatory().clone(),
+                        iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
                     ),
                     stake_account: ALICE_ID.clone(),
                     total_stake: Quantity::from(50u32),

@@ -227,8 +227,11 @@ const NONCANONICAL_ED25519_R: [u8; 32] = [
     0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 ];
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("SoraFS fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("SoraFS fixture key generation should succeed")
 }
 fn checked_ed25519_keypair() -> KeyPair {
     KeyPair::try_random_with_algorithm(Algorithm::Ed25519)

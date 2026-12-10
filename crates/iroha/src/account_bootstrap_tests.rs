@@ -260,7 +260,11 @@ async fn public_capabilities_use_one_bounded_unsigned_request() {
 #[tokio::test]
 async fn faucet_discovery_requires_pinned_network_and_valid_issuance() {
     let _profile = ChainDiscriminantGuard::enter(369);
-    let key = KeyPair::random();
+    // An Ed25519 faucet authority: until the account ID cutover the ID embeds
+    // its key, and the default ML-DSA key (1,952 bytes) puts the advertisement
+    // above the 4,096-byte response bound.
+    let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("faucet authority fixture key generation should succeed");
     let policy = AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: network(),

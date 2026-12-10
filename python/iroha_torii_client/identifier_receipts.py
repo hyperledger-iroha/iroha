@@ -35,6 +35,7 @@ _IDENTIFIER_COMPACT_ALGORITHM_TAGS = {
     0x0E: 9,  # GOST R 34.10-2012 512 B
     0x0F: 10,  # SM2
     0x10: 11,  # ML-DSA-87
+    0x11: 12,  # AIGIS-sig2-SM3
 }
 
 _IDENTIFIER_PUBLIC_KEY_MULTICODEC = {
@@ -395,14 +396,25 @@ def _identifier_account_id_payload(
     canonical = decode_i105(literal)
     if len(canonical) < 4:
         raise ValueError("payload.account_id contains an invalid account address payload")
+    # Controller tags of the account address (`account/address.rs`): 0 is a single
+    # key with a u8 length, 2 a single key longer than 255 bytes with a big-endian
+    # u16 length (ML-DSA, ML-DSA-87, AIGIS-sig2-SM3), 1 a multisig policy.
     controller_tag = canonical[1]
-    if controller_tag != 0:
+    if controller_tag == 1:
         raise ValueError(
             "payload.account_id multisig controllers are not supported by this verifier"
         )
     curve_id = canonical[2]
-    key_len = canonical[3]
-    public_key = canonical[4:]
+    if controller_tag == 0:
+        key_len = canonical[3]
+        public_key = canonical[4:]
+    elif controller_tag == 2 and len(canonical) >= 5:
+        key_len = int.from_bytes(canonical[3:5], "big")
+        public_key = canonical[5:]
+        if key_len <= 0xFF:
+            raise ValueError("payload.account_id contains an invalid single-key controller")
+    else:
+        raise ValueError("payload.account_id contains an invalid account address payload")
     if len(public_key) != key_len:
         raise ValueError("payload.account_id contains an invalid single-key controller")
     try:

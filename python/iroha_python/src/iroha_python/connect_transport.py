@@ -16,6 +16,7 @@ _FORBIDDEN_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
         "x-iroha-operator-public-key",
         "x-iroha-operator-timestamp-ms",

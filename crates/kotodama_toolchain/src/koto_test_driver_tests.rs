@@ -7,6 +7,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// The default caller's I105 literal under the SORA discriminant, which the
+/// tests write into Kotodama sources and parse back;
+/// `default_caller_is_the_retired_literal_account` ties it to
+/// `default_caller_account`.
+///
+/// TODO(account-id cutover): the literal is in the retired layout; the pin
+/// regenerates with the fixtures of section 9.1.
+const DEFAULT_CALLER: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 
 #[test]
 fn hex_lower_preserves_empty_all_bytes_and_large_payloads() {
@@ -5011,5 +5019,28 @@ fn numeric_conversion_modes_preserve_faults_and_recoverable_results() {
     assert_eq!(
         fault.site.code_hash,
         compiled.runtime.as_ref().unwrap().report.artifact_hash
+    );
+}
+
+/// The default caller is the account the driver parsed from the literal
+/// [`DEFAULT_CALLER`] before it was built from its key, whatever chain
+/// discriminant the request runs under.
+#[test]
+fn default_caller_is_the_retired_literal_account() {
+    assert_eq!(
+        DEFAULT_CALLER,
+        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    );
+    let expected = {
+        let _sora = ChainDiscriminantGuard::enter(753);
+        AccountId::parse_encoded(DEFAULT_CALLER).unwrap()
+    };
+    for discriminant in [753, 0x0171] {
+        let _chain = ChainDiscriminantGuard::enter(discriminant);
+        assert_eq!(default_caller_account().unwrap(), expected);
+    }
+    assert_eq!(
+        expected.to_i105_for_discriminant(753).unwrap(),
+        DEFAULT_CALLER
     );
 }

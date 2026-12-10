@@ -313,6 +313,95 @@ fn software_publisher_authorizer_requires_one_matching_controller_key() {
     );
 }
 #[test]
+fn software_publisher_authorizer_binds_its_key_to_the_single_key_publisher() {
+    let key = KeyPair::try_from_seed(vec![0xe4; 32], Algorithm::Ed25519).expect("publisher key");
+    let foreign = KeyPair::try_from_seed(vec![0xe5; 32], Algorithm::Ed25519).expect("foreign key");
+    let publisher = AccountId::new(key.public_key().clone());
+    SoftwareMusubiPublicationRuntimeAuthorizationSignerV1::new(publisher.clone(), key)
+        .expect("the publisher's own key binds");
+    let error = SoftwareMusubiPublicationRuntimeAuthorizationSignerV1::new(publisher, foreign)
+        .expect_err("a foreign key does not bind the publisher");
+    assert_eq!(error.code(), "MUSUBI_RUNTIME_SIGNER_MISMATCH");
+}
+#[test]
+fn publisher_authorization_reads_the_bound_policy_and_binds_a_single_key() {
+    let operation = MusubiPublicationRuntimeOperationV1::StorageCoordination;
+    let operation_id = [0x49; 32];
+    let digest = [0x5a; 32];
+    let keys: Vec<_> = (0_u8..3)
+        .map(|index| {
+            KeyPair::try_from_seed(vec![0xe8 + index; 32], Algorithm::Ed25519)
+                .expect("derive publisher key")
+        })
+        .collect();
+    let authorization = |publisher: AccountId, signers: &[usize]| {
+        let payload = MusubiPublicationRuntimeAuthorizationPayloadV1 {
+            domain: AUTH_DOMAIN_V1,
+            version: 1,
+            operation,
+            operation_id,
+            network_id: test_network_id(0x21),
+            publisher,
+            request_digest: digest,
+            issued_at_ms: 1_000,
+            expires_at_ms: 2_000,
+        };
+        let mut approvals: Vec<_> = signers
+            .iter()
+            .map(|index| MusubiPublicationRuntimeAuthorizationApprovalV1 {
+                public_key: keys[*index].public_key().clone(),
+                signature: SignatureOf::try_new(keys[*index].private_key(), &payload)
+                    .expect("publisher signature"),
+            })
+            .collect();
+        approvals.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        MusubiPublicationRuntimeAuthorizationV1 { payload, approvals }
+    };
+    let single = AccountId::new(keys[0].public_key().clone());
+    let accepted = authorization(single.clone(), &[0]);
+    assert_eq!(accepted.signer_policy(), Ok(None));
+    assert!(policy_fits_publication_approval_bound(&single, None));
+    assert!(controller_fits_publication_approval_bound(&single));
+    accepted
+        .verify(operation, operation_id, digest, 1_001)
+        .expect("the publisher's own key binds");
+    for (signers, code) in [
+        (&[1][..], "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH"),
+        (
+            &[0, 1][..],
+            "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
+        ),
+    ] {
+        let error = authorization(single.clone(), signers)
+            .verify(operation, operation_id, digest, 1_001)
+            .expect_err("a single-key publisher takes exactly its own approval");
+        assert_eq!(error.code(), code);
+    }
+    let policy = MultisigPolicy::new(
+        2,
+        keys[..2]
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+            .collect(),
+    )
+    .expect("publisher policy");
+    let multisig = AccountId::new_multisig(policy.clone());
+    let accepted = authorization(multisig.clone(), &[0, 1]);
+    assert_eq!(accepted.signer_policy(), Ok(Some(&policy)));
+    assert!(policy_fits_publication_approval_bound(
+        &multisig,
+        Some(&policy)
+    ));
+    assert!(controller_fits_publication_approval_bound(&multisig));
+    accepted
+        .verify(operation, operation_id, digest, 1_001)
+        .expect("a quorum of members binds");
+    let error = authorization(multisig, &[0, 2])
+        .verify(operation, operation_id, digest, 1_001)
+        .expect_err("a non-member approval does not bind");
+    assert_eq!(error.code(), "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH");
+}
+#[test]
 fn private_service_urls_reject_credentials_redirect_primitives_and_retired_upload() {
     for valid in [
         "https://seed.example/",
@@ -2593,4 +2682,37 @@ fn only_an_exact_native_readback_wait_is_reported_as_readback_progress() {
     ] {
         assert!(!remote(code, failure).is_operation_busy());
     }
+}
+
+#[test]
+fn seed_ingress_receipt_signer_holds_the_bound_key_of_its_broker() {
+    let key = |seed: &[u8]| {
+        KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519).expect("derive broker key")
+    };
+    let broker_key = key(b"musubi-seed-ingress-signer-broker");
+    let broker = AccountId::new(broker_key.public_key().clone());
+    let signer = SoftwareMusubiSeedIngressReceiptSignerV1::new(broker.clone(), broker_key.clone())
+        .expect("the broker's own key");
+    assert_eq!(signer.broker(), &broker);
+    assert!(matches!(
+        SoftwareMusubiSeedIngressReceiptSignerV1::new(
+            broker,
+            key(b"musubi-seed-ingress-signer-other")
+        ),
+        Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
+    ));
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(broker_key.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy"),
+    );
+    assert!(matches!(
+        SoftwareMusubiSeedIngressReceiptSignerV1::new(multisig, broker_key),
+        Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
+    ));
 }

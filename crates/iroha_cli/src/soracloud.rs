@@ -23,8 +23,9 @@ use iroha::{
     client::{
         CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1, FeeQuoteRequest,
         canonical_network_request_hash, canonical_network_request_signature_message,
-        canonical_request_account_header_value, canonical_request_signature_header_value,
-        canonical_request_timestamp_header_value, canonical_request_witness_header_value,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+        canonical_request_witness_header_value,
     },
     config::Config as ClientConfig,
     data_model::{
@@ -564,6 +565,7 @@ const HEADER_IROHA_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const HEADER_IROHA_NONCE: &str = "X-Iroha-Nonce";
 const HEADER_IROHA_SIGNATURE: &str = "X-Iroha-Signature";
 const HEADER_IROHA_WITNESS: &str = "X-Iroha-Witness";
+const HEADER_IROHA_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 const SORACLOUD_HTTP_WITNESS_FILE_MAX_BYTES_V1: u64 =
     (CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1 * 2) as u64;
 #[derive(Clone)]
@@ -10660,6 +10662,49 @@ impl TairaInrouCanaryPreparedOperationV1 {
     }
 }
 
+/// The 32-byte Ed25519 key of a prepared Inrou transaction's single-key
+/// authority, read from the transaction's authority witness bound to it.
+fn prepared_inrou_authority_ed25519_key(transaction: &SignedTransaction) -> Result<[u8; 32]> {
+    use iroha::data_model::account::{AuthorityWitnessRef, SignerKeyError};
+    let (authority_algorithm, authority_bytes) = match transaction
+        .authority()
+        .bind_signer_witness(transaction.authority_witness())
+    {
+        Ok(AuthorityWitnessRef::Single { algorithm, key }) => (algorithm, key),
+        Ok(AuthorityWitnessRef::Multisig(_)) | Err(SignerKeyError::NotSingleKey(_)) => {
+            return Err(eyre!("prepared Inrou authority must be single-signatory"));
+        }
+        Err(SignerKeyError::MalformedKey | SignerKeyError::KeyMismatch) => {
+            return Err(eyre!("prepared Inrou authority public key is malformed"));
+        }
+    };
+    if authority_algorithm != iroha_crypto::Algorithm::Ed25519 {
+        return Err(eyre!("prepared Inrou authority must use an Ed25519 key"));
+    }
+    authority_bytes.try_into().map_err(|_| {
+        eyre!(
+            "prepared Inrou authority must use a 32-byte Ed25519 key, found {} bytes",
+            authority_bytes.len()
+        )
+    })
+}
+/// Require the prepared Inrou deployment's provenance signer to be the key that
+/// binds the transaction's single-key authority.
+fn ensure_prepared_inrou_deployment_signer(
+    transaction: &SignedTransaction,
+    signer: &iroha_crypto::PublicKey,
+) -> Result<()> {
+    use iroha::data_model::account::SignerKeyError;
+    match transaction.authority().bind_signer_key(signer) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => {
+            Err(eyre!("prepared Inrou authority must be single-signatory"))
+        }
+        Err(SignerKeyError::MalformedKey | SignerKeyError::KeyMismatch) => Err(eyre!(
+            "prepared Inrou deployment signer differs from the transaction authority"
+        )),
+    }
+}
 /// Authenticate the executable identity of one prepared public-reset Inrou transaction.
 ///
 /// This closes the retained stage identity over the actual signed instruction instead of
@@ -10711,22 +10756,7 @@ pub fn verify_taira_inrou_prepared_transaction_identity_v1(
                 },
             )
             .wrap_err("prepared Inrou pin manifest failed exact policy validation")?;
-            let authority = transaction
-                .authority()
-                .try_signatory()
-                .ok_or_else(|| eyre!("prepared Inrou authority must be single-signatory"))?;
-            let (authority_algorithm, authority_bytes) = authority
-                .try_to_bytes()
-                .wrap_err("prepared Inrou authority public key is malformed")?;
-            if authority_algorithm != iroha_crypto::Algorithm::Ed25519 {
-                return Err(eyre!("prepared Inrou authority must use an Ed25519 key"));
-            }
-            let authority_bytes: [u8; 32] = authority_bytes.try_into().map_err(|_| {
-                eyre!(
-                    "prepared Inrou authority must use a 32-byte Ed25519 key, found {} bytes",
-                    authority_bytes.len()
-                )
-            })?;
+            let authority_bytes = prepared_inrou_authority_ed25519_key(transaction)?;
             if manifest.governance.council_signatures.len() != 1
                 || manifest.governance.council_signatures[0].signer != authority_bytes
             {
@@ -10802,15 +10832,7 @@ pub fn verify_taira_inrou_prepared_transaction_identity_v1(
                 &deployment.precondition,
             )
             .wrap_err("failed to encode prepared Inrou deployment provenance")?;
-            let authority = transaction
-                .authority()
-                .try_signatory()
-                .ok_or_else(|| eyre!("prepared Inrou authority must be single-signatory"))?;
-            if &deployment.provenance.signer != authority {
-                return Err(eyre!(
-                    "prepared Inrou deployment signer differs from the transaction authority"
-                ));
-            }
+            ensure_prepared_inrou_deployment_signer(transaction, &deployment.provenance.signer)?;
             deployment
                 .provenance
                 .signature
@@ -19070,14 +19092,28 @@ fn build_soracloud_signature_auth_headers_with_rng<R: TryCryptoRng>(
     let account = canonical_request_account_header_value(&submission_config.account)?;
     let signature = canonical_request_signature_header_value(&signature)?;
     let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
+    // A single-key account names its signing key (`specs/account_id_commitment.md`
+    // section 6.3), as the Rust client does; Torii treats it as optional until the cutover.
+    let public_key = if submission_config.account.class()
+        == iroha::data_model::account::AccountClass::SingleKey
+    {
+        Some(canonical_request_public_key_header_value(
+            submission_config.key_pair.public_key(),
+        )?)
+    } else {
+        None
+    };
     let mut headers = Vec::new();
     headers
-        .try_reserve_exact(4)
+        .try_reserve_exact(5)
         .wrap_err("failed to reserve Soracloud canonical auth headers")?;
     headers.push((HEADER_IROHA_ACCOUNT, account));
     headers.push((HEADER_IROHA_SIGNATURE, signature));
     headers.push((HEADER_IROHA_TIMESTAMP_MS, timestamp));
     headers.push((HEADER_IROHA_NONCE, nonce));
+    if let Some(public_key) = public_key {
+        headers.push((HEADER_IROHA_PUBLIC_KEY, public_key));
+    }
     Ok(headers)
 }
 const SORACLOUD_MUTATION_SUBMISSION_RECEIPT_VERSION_V1: u16 = 1;

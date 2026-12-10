@@ -18,7 +18,9 @@ use super::{
     MusubiPublicationPrivateTlsSettingsV1, NativeMusubiStorageBuilderV1,
     NativeMusubiStorageLimitsV1,
 };
-use crate::runtime_credential::{load_bound_software_key_v1, load_bounded_runtime_credential_v1};
+use crate::runtime_credential::{
+    load_account_bound_software_key_v1, load_bounded_runtime_credential_v1,
+};
 use iroha_config::parameters::actual::MusubiPublication;
 use iroha_core::{
     query::provider_admission::{
@@ -27,7 +29,7 @@ use iroha_core::{
     },
     state::StateReadOnly,
 };
-use iroha_data_model::{account::AccountController, sorafs::capacity::ProviderId};
+use iroha_data_model::{account::AccountClass, sorafs::capacity::ProviderId};
 use iroha_musubi_service::SoftwareMusubiSeedIngressReceiptSignerV1;
 use iroha_storage_client::musubi_archive_fetch::PreparedMusubiArchiveFetchConfigV1;
 use sorafs_car::gateway::GeneratedLocalProviderTransportV1;
@@ -153,18 +155,23 @@ fn select(
         installation.ingress_broker.clone(),
         installation.seed_provider,
     )?;
-    let AccountController::Single(broker_public) = installation.ingress_broker.controller() else {
+    // Both roles are single-key accounts; each key file holds the key that binds
+    // its account (`AccountId::new(key) == account`).
+    if installation.ingress_broker.class() != AccountClass::SingleKey
+        || settings.paid_pin.transaction_authority.class() != AccountClass::SingleKey
+    {
         return Err(Error::Unqualified);
-    };
-    let AccountController::Single(pin_public) =
-        settings.paid_pin.transaction_authority.controller()
-    else {
-        return Err(Error::Unqualified);
-    };
-    let broker = load_bound_software_key_v1(&installation.broker_key_file, broker_public)
-        .map_err(|_| Error::Unqualified)?;
-    let pin = load_bound_software_key_v1(&installation.pin_key_file, pin_public)
-        .map_err(|_| Error::Unqualified)?;
+    }
+    let broker = load_account_bound_software_key_v1(
+        &installation.broker_key_file,
+        &installation.ingress_broker,
+    )
+    .map_err(|_| Error::Unqualified)?;
+    let pin = load_account_bound_software_key_v1(
+        &installation.pin_key_file,
+        &settings.paid_pin.transaction_authority,
+    )
+    .map_err(|_| Error::Unqualified)?;
     let state = context.state();
     let budget = state.ivm_execution_budget();
     let view = state.view();

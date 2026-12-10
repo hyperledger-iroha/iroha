@@ -866,16 +866,53 @@ pub mod multisig {
                 transaction_ttl_ms,
             }
         }
-        /// The canonical identity of the multisig account this specification describes.
+        /// The specification of the multisig account `policy` controls, with the
+        /// transaction TTL `transaction_ttl_ms` (`specs/account_id_commitment.md`
+        /// section 7.3).
         ///
-        /// The identity commits to the signatories, their weights and the quorum; the transaction
-        /// TTL is not part of it.
+        /// TODO(account-id cutover): the specification is `{ policy,
+        /// transaction_ttl_ms }`, this stores `policy` as it is and cannot fail,
+        /// and callers drop the `?`, as for [`Self::account_id`]. Until then each
+        /// member becomes the signatory `AccountId::new(key)` with its weight,
+        /// which the signatory map holds only up to `u8::MAX`.
+        ///
+        /// # Errors
+        ///
+        /// [`MultisigSpecPolicyError::WeightAboveSpecLimit`] for a member whose
+        /// weight exceeds `u8::MAX`.
+        ///
+        /// # Panics
+        ///
+        /// For a policy wiped by `MultisigPolicy::zeroize_for_confidential_discard`,
+        /// whose threshold is zero; a validated policy never has one.
+        pub fn from_policy(
+            policy: MultisigPolicy,
+            transaction_ttl_ms: NonZeroU64,
+        ) -> Result<Self, MultisigSpecPolicyError> {
+            let mut signatories = BTreeMap::new();
+            for member in policy.members() {
+                let weight = Weight::try_from(member.weight())
+                    .map_err(|_| MultisigSpecPolicyError::WeightAboveSpecLimit(member.weight()))?;
+                signatories.insert(AccountId::new(member.public_key().clone()), weight);
+            }
+            let quorum = NonZeroU16::new(policy.threshold())
+                .expect("a validated multisig policy has a non-zero threshold");
+            Ok(Self::new(signatories, quorum, transaction_ttl_ms))
+        }
+        /// The multisig policy this specification describes: one member per
+        /// signatory, with its key and weight, and the quorum as threshold. The
+        /// transaction TTL is not part of it.
+        ///
+        /// TODO(account-id cutover): returns the stored `&MultisigPolicy` and
+        /// cannot fail, and callers drop the `?`, as for [`Self::account_id`].
+        /// Until then the policy is built from the keys embedded in the
+        /// signatory IDs.
         ///
         /// # Errors
         ///
         /// Returns an error if a signatory is not controlled by a single key, or if the members
         /// and the quorum do not form a multisig policy.
-        pub fn account_id(&self) -> Result<AccountId, MultisigSpecAccountError> {
+        pub fn policy(&self) -> Result<MultisigPolicy, MultisigSpecAccountError> {
             let mut members = Vec::with_capacity(self.signatories.len());
             for (account, weight) in &self.signatories {
                 let signatory = account.try_signatory().ok_or_else(|| {
@@ -883,12 +920,45 @@ pub mod multisig {
                 })?;
                 members.push(MultisigMember::new(signatory.clone(), u16::from(*weight))?);
             }
-            Ok(AccountId::new_multisig(MultisigPolicy::new(
-                self.quorum.get(),
-                members,
-            )?))
+            Ok(MultisigPolicy::new(self.quorum.get(), members)?)
+        }
+        /// The canonical identity of the multisig account this specification describes.
+        ///
+        /// The identity commits to the signatories, their weights and the quorum; the transaction
+        /// TTL is not part of it. It is `AccountId::new_multisig` of [`Self::policy`].
+        ///
+        /// TODO(account-id cutover): cannot fail (`specs/account_id_commitment.md`
+        /// section 7.3).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if a signatory is not controlled by a single key, or if the members
+        /// and the quorum do not form a multisig policy.
+        pub fn account_id(&self) -> Result<AccountId, MultisigSpecAccountError> {
+            self.policy().map(AccountId::new_multisig)
         }
     }
+    /// Why a multisig policy has no [`MultisigSpec`] until the account-ID cutover.
+    ///
+    /// TODO(account-id cutover): deleted with the signatory map, when
+    /// [`MultisigSpec::from_policy`] stores any policy.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MultisigSpecPolicyError {
+        /// This member weight exceeds `u8::MAX`, the largest signatory weight.
+        WeightAboveSpecLimit(u16),
+    }
+    impl core::fmt::Display for MultisigSpecPolicyError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::WeightAboveSpecLimit(weight) => write!(
+                    f,
+                    "multisig member weight {weight} exceeds the signatory weight limit {}",
+                    u8::MAX
+                ),
+            }
+        }
+    }
+    impl core::error::Error for MultisigSpecPolicyError {}
     /// Why a specification derives no multisig identity.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum MultisigSpecAccountError {
@@ -1543,10 +1613,10 @@ pub mod multisig {
                 .expect("the sample specification derives an identity");
             assert_eq!(register.home_domain.as_ref(), Some(&domain));
             assert_eq!(register.account, spec.account_id().expect("identity"));
-            let policy = register
-                .account
-                .multisig_policy()
-                .expect("multisig controller");
+            let policy = spec
+                .policy()
+                .expect("the sample specification forms a policy");
+            assert_eq!(register.account, AccountId::new_multisig(policy.clone()));
             assert_eq!(policy.threshold(), spec.quorum.get());
             assert_eq!(policy.members().len(), spec.signatories.len());
             // The TTL is not part of the identity; a signatory weight is.

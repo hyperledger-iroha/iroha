@@ -2041,9 +2041,8 @@ impl IVMHost for CoreHost {
             syscalls::SYSCALL_GET_AUTHORITY | syscalls::SYSCALL_SYSVAR_AUTHORITY => {
                 // Return the domainless account subject so contracts can compare
                 // authority() against AccountId literals and stored AccountId state.
-                const ACCOUNT: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
-                let authority = AccountId::parse_encoded(ACCOUNT)
-                    .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+                let authority =
+                    authority_account().map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
                 let payload = encode_canonical_norito(&authority)?;
                 let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
                 tlv.extend_from_slice(&(PointerType::AccountId as u16).to_be_bytes());
@@ -2136,10 +2135,52 @@ impl IVMHost for CoreHost {
         Ok(self.access_log.clone())
     }
 }
+/// Public key of the account the authority syscalls report: the published
+/// sample key `ALICE` (`iroha_test_samples::ALICE_KEYPAIR`).
+const AUTHORITY_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
+
+/// The account the authority syscalls report: the single-key account of
+/// [`AUTHORITY_PUBLIC_KEY`], built from the key so that it takes the account ID
+/// layout of the build.
+fn authority_account() -> Result<AccountId, iroha_crypto::error::ParseError> {
+    AUTHORITY_PUBLIC_KEY
+        .parse::<iroha_crypto::PublicKey>()
+        .map(AccountId::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::{VmErrorRef, VmTrap};
+
+    /// The authority account is the one this host reported as the literal
+    /// `sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV` before it was
+    /// built from its key.
+    ///
+    /// TODO(account-id cutover): the literal is in the retired layout; the
+    /// pin regenerates with the fixtures of section 9.1.
+    #[test]
+    fn authority_account_is_the_retired_literal_account() {
+        const RETIRED_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let _sora = iroha_data_model::account::address::ChainDiscriminantGuard::enter(0x02F1);
+        let authority = authority_account().expect("sample key parses");
+        assert_eq!(
+            authority,
+            AccountId::parse_encoded(RETIRED_LITERAL).expect("retired literal parses")
+        );
+        assert_eq!(
+            authority
+                .to_i105_for_discriminant(0x02F1)
+                .expect("SORA literal"),
+            RETIRED_LITERAL
+        );
+        assert_eq!(
+            encode_canonical_norito(&authority).expect("encode"),
+            encode_canonical_norito(&AccountId::parse_encoded(RETIRED_LITERAL).unwrap())
+                .expect("encode")
+        );
+    }
     use crate::{IVM, encoding, instruction, syscalls};
     use ivm_abi::metadata::{
         EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,

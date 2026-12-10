@@ -246,6 +246,72 @@ def test_staking_exact_fields_and_shared_account_owner_reject_alternate_layouts(
         replace(plan.source_asset, account=plan.source_asset.account + "@example")
 
 
+# `iroha_crypto::Algorithm` wire tags (crates/iroha_crypto/src/algorithm.rs).
+_RUST_KEY_WIRE_TAGS = {
+    "ed25519": 0,
+    "secp256k1": 1,
+    "bls_normal": 2,
+    "bls_small": 3,
+    "ml-dsa": 4,
+    "gost3410-2012-256-paramset-a": 5,
+    "gost3410-2012-256-paramset-b": 6,
+    "gost3410-2012-256-paramset-c": 7,
+    "gost3410-2012-512-paramset-a": 8,
+    "gost3410-2012-512-paramset-b": 9,
+    "sm2": 10,
+    "ml-dsa-87": 11,
+    "aigis-sig2-sm3": 12,
+}
+
+
+def _staking_with_literal_multihash(monkeypatch):
+    """Replace native key admission so the tag mapping is observed for every algorithm."""
+
+    from iroha_python import validator_staking as staking
+
+    def parse(literal):
+        algorithm, _, key = literal.partition(":")
+        return algorithm, bytes.fromhex(key)
+
+    monkeypatch.setattr(staking, "public_key_multihash", lambda alg, key: f"{alg}:{key.hex()}")
+    monkeypatch.setattr(staking, "parse_public_key_multihash", parse)
+    return staking
+
+
+def test_public_key_wire_tag_is_the_rust_algorithm_discriminant(monkeypatch):
+    staking = _staking_with_literal_multihash(monkeypatch)
+    key = bytes(range(1, 33))
+    for algorithm, tag in _RUST_KEY_WIRE_TAGS.items():
+        encoded = staking._key_encode(algorithm, key)
+        assert staking._vector(encoded, 8259) == [bytes((tag,)), *(bytes((b,)) for b in key)]
+        raw = bytes((tag,)) + key
+        rust_encoded = staking._uint(len(raw), 64) + staking._record(bytes((b,)) for b in raw)
+        assert staking._key_decode(rust_encoded) == f"{algorithm}:{key.hex()}"
+
+
+def test_account_order_sorts_single_keys_by_rust_algorithm_discriminant(monkeypatch):
+    staking = _staking_with_literal_multihash(monkeypatch)
+
+    class Single:
+        def __init__(self, curve, public_key):
+            self.curve, self.public_key = curve, public_key
+
+    controllers = {
+        name: Single(staking.CurveId.from_algorithm(name), bytes(32))
+        for name in _RUST_KEY_WIRE_TAGS
+    }
+
+    class Address:
+        @staticmethod
+        def from_i105(text):
+            return type("Parsed", (), {"controller": controllers[text]})()
+
+    monkeypatch.setattr(staking, "ControllerPayload", Single)
+    monkeypatch.setattr(staking, "AccountAddress", Address)
+    ordered = sorted(reversed(list(_RUST_KEY_WIRE_TAGS)), key=staking._account_order)
+    assert ordered == sorted(_RUST_KEY_WIRE_TAGS, key=_RUST_KEY_WIRE_TAGS.__getitem__)
+
+
 def test_asset_definition_uuid_adapters_share_existing_canonical_address_validation():
     address = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
     raw = asset_definition_id_to_bytes(address)

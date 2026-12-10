@@ -89,7 +89,7 @@ pub fn inline_refund_budget(state_transaction: &StateTransaction<'_, '_>) -> u32
 /// therefore stays pending for `SettleSccpV1::Refund`, which releases it alone (§4.16).
 #[must_use]
 pub fn releases_inline(sender: &AccountId) -> bool {
-    sender.multisig_policy().is_none()
+    sender.class() != iroha_data_model::account::AccountClass::Multisig
 }
 
 /// Execute `SubmitSccpOutboundVoidV1` (§4.16).

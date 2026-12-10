@@ -225,7 +225,7 @@ fn strict_startup_rejects_retired_rollback_intents_after_fast_defers_the_audit()
 
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::BlsNormal).algorithm(),
         Algorithm::BlsNormal

@@ -2767,11 +2767,10 @@ fn inspect_detached_transaction_scaffold(
     if tx.encode_versioned() != bytes {
         return Err(BridgeError::DetachedTransactionScaffold);
     }
-    let signatory = tx
-        .authority()
-        .try_signatory()
-        .ok_or(BridgeError::DetachedTransactionScaffold)?;
-    if signatory.try_algorithm().ok() != Some(Algorithm::Ed25519)
+    // The authority must be a single-key Ed25519 account; its algorithm is
+    // read from its curve, not from a key in the ID
+    // (`specs/account_id_commitment.md` section 6.2).
+    if tx.authority().single_key_algorithm().ok() != Some(Algorithm::Ed25519)
         || tx.signature_count() != 1
         || tx.multisig_signatures().is_some()
         || tx.attachments().is_some()
@@ -2922,16 +2921,23 @@ pub unsafe extern "C" fn connect_norito_detached_transaction_scaffold_finalize_e
         let public_key_bytes = unsafe { slice::from_raw_parts(public_key_ptr, 32) };
         let public_key = PublicKey::from_bytes(Algorithm::Ed25519, public_key_bytes)
             .map_err(|_| BridgeError::DetachedTransactionSignature)?;
-        if tx.authority().try_signatory() != Some(&public_key) {
+        // The carried key must be the authority's single key
+        // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if tx.authority().bind_signer_key(&public_key).is_err() {
             return Err(BridgeError::DetachedTransactionSignature);
         }
         let signature_bytes = unsafe { slice::from_raw_parts(signature_ptr, 64) };
         let signature = iroha_crypto::ed25519_parse_signature(signature_bytes)
             .map_err(|_| BridgeError::DetachedTransactionSignature)?;
         let payload = norito::codec::encode_adaptive(tx.payload());
+        // The bound key is the witness the transaction carries from the
+        // cutover on (`specs/account_id_commitment.md` section 5.2); it was
+        // bound above, so this refuses nothing new.
         let signed = TransactionBuilder::decode_payload(&payload)
             .map_err(|_| BridgeError::DetachedTransactionScaffold)?
-            .build_with_signature(signature);
+            .try_build_with_signature(signature, &public_key)
+            .map_err(|_| BridgeError::DetachedTransactionSignature)?;
         signed
             .verify_signature()
             .map_err(|_| BridgeError::DetachedTransactionSignature)?;
@@ -4925,7 +4931,8 @@ mod detached_transaction_scaffold_tests {
         .expect("placeholder scaffold signature");
         TransactionBuilder::from_payload(payload)
             .expect("valid detached scaffold payload")
-            .build_with_signature(placeholder_signature)
+            .try_build_with_signature(placeholder_signature, authority_keypair.public_key())
+            .expect("the scaffold authority is the account of its own key")
     }
     fn contract_scaffold(authority_keypair: &KeyPair) -> SignedTransaction {
         let authority = AccountId::new(authority_keypair.public_key().clone());
@@ -5975,6 +5982,26 @@ mod detached_transaction_scaffold_tests {
         );
     }
     #[test]
+    fn inspector_requires_a_single_key_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let secp256k1 = KeyPair::try_from_seed(vec![0x36; 32], Algorithm::Secp256k1)
+            .expect("valid deterministic secp256k1 fixture");
+        let foreign_curve = contract_scaffold(&secp256k1);
+        assert!(inspect_detached_transaction_scaffold(&foreign_curve.encode_versioned()).is_err());
+
+        let keypair = fixture_keypair(0x37);
+        let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("valid policy");
+        let multisig = TransactionBuilder::new(
+            detached_test_network_id(),
+            AccountId::new_multisig(policy.clone()),
+            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(9_000_000)),
+        )
+        .with_executable(contract_scaffold(&keypair).instructions().clone())
+        .sign_multisig_with_policy(&policy, [keypair.private_key()]);
+        assert!(inspect_detached_transaction_scaffold(&multisig.encode_versioned()).is_err());
+    }
+    #[test]
     fn inspector_rejects_unsupported_executables_and_instruction_cardinality() {
         let keypair = fixture_keypair(0x35);
         let ivm = scaffold_transaction(
@@ -6762,6 +6789,10 @@ fn account_read_permission_multisig_builder(
     if creation_time_ms == 0 || reporting == authority {
         return Err(BridgeError::Authority);
     }
+    // TODO(account-id cutover): an ID no longer carries its policy, so the
+    // exports take the multisig policy and bind it with
+    // `authority.bind_signer_policy(Some(&policy))`
+    // (`specs/account_id_commitment.md` section 6.7, bridge ABI 34).
     let policy = authority.multisig_policy().ok_or(BridgeError::Authority)?;
     if policy.threshold() != 1 || policy.members().len() != 1 {
         return Err(BridgeError::Authority);
@@ -6902,6 +6933,8 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_finaliz
                 fee_payment_json_len,
             )
         }?;
+        // TODO(account-id cutover): the member key comes from the policy the
+        // export then takes (see `account_read_permission_multisig_builder`).
         let signer = builder
             .payload()
             .authority
@@ -6983,12 +7016,19 @@ define_ed25519_signed_transaction_wrapper! {
             creation_time_ms,
             fee_payment,
         )?;
-        let policy = builder.payload().authority.multisig_policy().ok_or(BridgeError::Authority)?;
+        // TODO(account-id cutover): the member key comes from the policy the
+        // export then takes (see `account_read_permission_multisig_builder`).
+        let policy = builder
+            .payload()
+            .authority
+            .multisig_policy()
+            .ok_or(BridgeError::Authority)?
+            .clone();
         if policy.members()[0].public_key() != &PublicKey::from(private_key.clone()) {
             return Err(BridgeError::Authority);
         }
         let signed = builder
-            .try_sign_multisig([&private_key])
+            .try_sign_multisig_with_policy(&policy, [&private_key])
             .map_err(|_| BridgeError::TransactionSign)?;
         let signed_bytes = signed.encode_versioned();
         let mut hash_bytes = [0u8; 32];

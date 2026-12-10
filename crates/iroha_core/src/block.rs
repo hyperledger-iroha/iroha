@@ -43,7 +43,7 @@ use iroha_crypto::{Hash, HashOf, KeyPair, MerkleTree, PublicKey};
 use iroha_data_model::block::consensus::ValidatorIndex;
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId, rekey::AccountAlias},
+    account::{AccountId, rekey::AccountAlias},
     asset::{AssetDefinitionAlias, AssetDefinitionId},
     block::*,
     confidential::ConfidentialFeatureDigest,
@@ -149,9 +149,12 @@ fn bls_small_pop_from_metadata(
 ) -> Option<Vec<u8>> {
     bls_pop_from_metadata(metadata, key)
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(test)]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("block fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("block fixture key generation should succeed")
 }
 #[cfg(test)]
 fn deterministic_test_network_id(seed: u8) -> NetworkId {
@@ -170,7 +173,7 @@ mod checked_keypair_tests {
     fn checked_keypair_helpers_preserve_requested_algorithms() {
         assert_eq!(
             super::checked_keypair().algorithm(),
-            iroha_crypto::Algorithm::default()
+            iroha_crypto::Algorithm::Ed25519
         );
         for algorithm in [
             iroha_crypto::Algorithm::Ed25519,
@@ -2372,6 +2375,14 @@ impl AuthenticatedGenesisTransaction {
     }
 }
 
+/// Authenticate a genesis block's single signature and its ordered intents against the configured
+/// genesis account.
+///
+/// The genesis account must be single key. The block signature is verified under the first
+/// transaction's single-key authority witness once that witness binds `genesis_account`; no key
+/// is read from the account ID. A block whose first witness does not bind it is refused by the
+/// structural and authority checks (`BadTransactionsAmount`, `UnexpectedAuthority` and the rest),
+/// which then precede `InvalidSignature` for a block that is also badly signed.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn authenticate_genesis_block_intents(
     block: &SignedBlock,
@@ -2385,13 +2396,32 @@ pub(crate) fn authenticate_genesis_block_intents(
     if signature.index() != 0 {
         return Err(InvalidGenesisError::InvalidSignature);
     }
-    let genesis_signatory = genesis_account
-        .try_signatory()
-        .ok_or(InvalidGenesisError::GenesisAuthorityNotSingleKey)?;
-    signature
-        .signature()
-        .verify_hash(genesis_signatory, block.hash())
-        .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+    if genesis_account.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(InvalidGenesisError::GenesisAuthorityNotSingleKey);
+    }
+    // The genesis key is the first transaction's single-key authority witness once that witness
+    // binds the configured genesis account (`specs/account_id_commitment.md` section 6.10). The
+    // account ID commits to its key, so this is the configured key. A block whose first witness
+    // does not bind it (an empty genesis, or a first transaction with another authority) cannot
+    // be authenticated, and the checks below refuse it with their own errors; the last check
+    // refuses anything that would remain.
+    let genesis_key = block
+        .external_transactions()
+        .next()
+        .map(|transaction| transaction.authority_witness())
+        .filter(|witness| witness.binds(genesis_account))
+        .map(|witness| witness.single_public_key());
+    let block_signature_verified = match genesis_key {
+        Some(Ok(genesis_key)) => {
+            signature
+                .signature()
+                .verify_hash(&genesis_key, block.hash())
+                .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+            true
+        }
+        Some(Err(_)) => return Err(InvalidGenesisError::InvalidSignature),
+        None => false,
+    };
     if block.header().height().get() != 1 || block.header().prev_block_hash().is_some() {
         return Err(InvalidGenesisError::InvalidHeader);
     }
@@ -2461,6 +2491,11 @@ pub(crate) fn authenticate_genesis_block_intents(
         else {
             return Err(InvalidGenesisError::NotInstructions);
         };
+    }
+    if !block_signature_verified {
+        // Unreachable before the account-ID cutover: a first witness that does not bind the
+        // genesis account belongs to another authority, refused above as `UnexpectedAuthority`.
+        return Err(InvalidGenesisError::InvalidSignature);
     }
     Ok(AuthenticatedGenesisOutputSource {
         header: block.header(),
@@ -5656,12 +5691,8 @@ pub(crate) mod valid {
                 bundle,
                 commitments,
                 *state.network_id(),
-                |account| {
-                    world
-                        .accounts()
-                        .get(account)
-                        .map(|_| account.controller().clone())
-                },
+                |account| world.accounts().get(account).is_some(),
+                |account| world.account_controller(account).cloned(),
             )?;
             let admission_policy = world
                 .parameters()
@@ -6268,16 +6299,26 @@ pub(crate) mod valid {
             let mut items_normal: Vec<BlsItem> = Vec::new();
             let mut items_small: Vec<BlsItem> = Vec::new();
             for (idx, (tx, prepared)) in signed_txs.iter().zip(prepared_txs.iter()).enumerate() {
-                let AccountController::Single(signatory) = tx.authority().controller() else {
-                    continue;
-                };
-                let Ok((algorithm, pk_bytes)) = signatory.try_to_bytes() else {
+                // The signer key is the authority's bound single-key witness
+                // (`specs/account_id_commitment.md` section 5.2). Only a BLS witness is
+                // decoded, which costs one key decode per BLS transaction that reading the
+                // key embedded in the authority did not; a key that does not decode leaves
+                // the transaction to ordinary verification, as a malformed key did.
+                let witness = tx.authority_witness();
+                let iroha_data_model::account::AuthorityWitnessRef::Single {
+                    algorithm,
+                    key: pk_bytes,
+                } = witness
+                else {
                     continue;
                 };
                 let small = match algorithm {
                     iroha_crypto::Algorithm::BlsNormal => false,
                     iroha_crypto::Algorithm::BlsSmall => true,
                     _ => continue,
+                };
+                let Ok(signatory) = witness.single_public_key() else {
+                    continue;
                 };
                 let h = prepared.metadata.payload_hash;
                 let mut msg = [0_u8; 32];
@@ -6288,7 +6329,7 @@ pub(crate) mod valid {
                     if let Some(pop_bytes) =
                         bls_small_pop_from_metadata(tx.metadata(), &BLS_POP_SMALL_KEY)
                     {
-                        if iroha_crypto::bls_small_pop_verify(signatory, &pop_bytes).is_ok() {
+                        if iroha_crypto::bls_small_pop_verify(&signatory, &pop_bytes).is_ok() {
                             pop = Some(pop_bytes);
                         } else {
                             all_small_have_pop = false;
@@ -6297,7 +6338,7 @@ pub(crate) mod valid {
                         all_small_have_pop = false;
                     }
                 } else if let Some(pop_bytes) = bls_pop_from_metadata(tx.metadata(), &BLS_POP_KEY) {
-                    if iroha_crypto::bls_normal_pop_verify(signatory, &pop_bytes).is_ok() {
+                    if iroha_crypto::bls_normal_pop_verify(&signatory, &pop_bytes).is_ok() {
                         pop = Some(pop_bytes);
                     } else {
                         all_normal_have_pop = false;
@@ -6307,7 +6348,7 @@ pub(crate) mod valid {
                 }
                 let item = BlsItem {
                     idx,
-                    pk: signatory.clone(),
+                    pk: signatory,
                     pk_bytes: pk_bytes.to_vec(),
                     pop,
                     msg,
@@ -7878,15 +7919,11 @@ pub(crate) mod valid {
                 .collect::<Vec<_>>();
             let validator_bindings = validators
                 .iter()
+                .zip(keypairs)
                 .map(
-                    |validator| crate::governance::manifest::ManifestValidatorBinding {
+                    |(validator, keypair)| crate::governance::manifest::ManifestValidatorBinding {
                         validator: validator.clone(),
-                        peer_id: PeerId::from(
-                            validator
-                                .try_signatory()
-                                .expect("manifest test validators must be single-signatory")
-                                .clone(),
-                        ),
+                        peer_id: PeerId::from(keypair.public_key().clone()),
                         torii_url: None,
                     },
                 )

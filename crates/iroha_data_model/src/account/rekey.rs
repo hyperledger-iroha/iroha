@@ -334,6 +334,10 @@ pub struct AccountRekeyRecord {
     pub previous_account_ids: Vec<AccountId>,
     /// Current single-key signatory when the active account is directly key-controlled.
     ///
+    /// TODO(account-id cutover): dropped with `previous_signatories`
+    /// (`specs/account_id_commitment.md` section 6.10); the active and
+    /// previous IDs remain and their records resolve the controllers.
+    ///
     /// Multisig-controlled accounts do not expose a single signatory, so this remains `None`
     /// for alias-backed multisig identities.
     #[norito(required)]

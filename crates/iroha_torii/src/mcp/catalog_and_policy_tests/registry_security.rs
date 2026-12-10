@@ -148,6 +148,7 @@ fn apply_extra_headers_blocks_reserved_internal_headers() {
         "x-iroha-timestamp-ms": "injected",
         "x-iroha-nonce": "injected",
         "x-iroha-witness": "injected",
+        "x-iroha-public-key": "injected",
         "x-iroha-internal-route": "injected"
     });
     apply_extra_headers(&mut out, Some(&headers)).expect("headers accepted");
@@ -166,6 +167,7 @@ fn apply_extra_headers_blocks_reserved_internal_headers() {
     assert!(!out.contains_key("x-iroha-timestamp-ms"));
     assert!(!out.contains_key("x-iroha-nonce"));
     assert!(!out.contains_key("x-iroha-witness"));
+    assert!(!out.contains_key("x-iroha-public-key"));
     assert!(!out.contains_key("x-iroha-internal-route"));
 }
 #[test]
@@ -1608,4 +1610,260 @@ fn streaming_response_contracts_are_not_ordinary_mcp_tools() {
         &spec,
         ordinary.as_object().expect("operation object")
     ));
+}
+#[test]
+fn vpn_canonical_auth_forwards_an_optional_public_key_beside_the_signature_tuple() {
+    let arguments = norito::json!({
+        "canonical_auth": {
+            "account": TEST_ACCOUNT_I105,
+            "signature": "AQ==",
+            "timestamp_ms": 1_725_000_000_123_u64,
+            "nonce": "inner-target-nonce",
+            "public_key": "AAAA"
+        }
+    });
+    let canonical_headers = vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+        .expect("signature tuple with a public key");
+    let mut dispatched = HeaderMap::new();
+    dispatched.insert(
+        crate::HEADER_PUBLIC_KEY,
+        HeaderValue::from_static("stale-outer-public-key"),
+    );
+    apply_extra_headers_with_policy(
+        &mut dispatched,
+        Some(&canonical_headers),
+        ExtraHeaderPolicy::CanonicalAccountAuthentication,
+    )
+    .expect("exact inner-target proof installed");
+    let public_key = dispatched
+        .get(crate::HEADER_PUBLIC_KEY)
+        .expect("public key header installed");
+    assert_eq!(public_key.to_str().expect("text header"), "AAAA");
+    assert!(public_key.is_sensitive());
+
+    let without = norito::json!({
+        "canonical_auth": {
+            "account": TEST_ACCOUNT_I105,
+            "signature": "AQ==",
+            "timestamp_ms": 1_725_000_000_123_u64,
+            "nonce": "inner-target-nonce"
+        }
+    });
+    let canonical_headers = vpn_canonical_auth_headers(without.as_object().expect("arguments"))
+        .expect("signature tuple without a public key");
+    let mut dispatched = HeaderMap::new();
+    dispatched.insert(
+        crate::HEADER_PUBLIC_KEY,
+        HeaderValue::from_static("stale-outer-public-key"),
+    );
+    apply_extra_headers_with_policy(
+        &mut dispatched,
+        Some(&canonical_headers),
+        ExtraHeaderPolicy::CanonicalAccountAuthentication,
+    )
+    .expect("exact inner-target proof installed");
+    assert!(
+        !dispatched.contains_key(crate::HEADER_PUBLIC_KEY),
+        "a stale outer public key never reaches the inner target"
+    );
+
+    for invalid in [
+        norito::json!({
+            "canonical_auth": {
+                "witness": "witness",
+                "public_key": "AAAA"
+            }
+        }),
+        norito::json!({
+            "canonical_auth": {
+                "account": TEST_ACCOUNT_I105,
+                "signature": "AQ==",
+                "timestamp_ms": 1_725_000_000_123_u64,
+                "nonce": "inner-target-nonce",
+                "public_key": "not base64!"
+            }
+        }),
+        norito::json!({
+            "canonical_auth": {
+                "account": TEST_ACCOUNT_I105,
+                "signature": "AQ==",
+                "timestamp_ms": 1_725_000_000_123_u64,
+                "nonce": "inner-target-nonce",
+                "public_key": ("A".repeat(
+                    crate::app_auth::CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1 + 4
+                ))
+            }
+        }),
+    ] {
+        vpn_canonical_auth_headers(invalid.as_object().expect("arguments"))
+            .expect_err("a witness public key or malformed public key must fail closed");
+    }
+}
+#[test]
+fn canonical_target_headers_accept_a_public_key_only_beside_the_signature_tuple() {
+    let tuple = |public_key: Option<&str>, witness: Option<&str>| {
+        let mut headers = Map::new();
+        headers.insert(
+            crate::HEADER_ACCOUNT.to_owned(),
+            Value::String(test_account_header_hex()),
+        );
+        headers.insert(
+            crate::HEADER_SIGNATURE.to_owned(),
+            Value::String("AQ==".to_owned()),
+        );
+        headers.insert(
+            crate::HEADER_TIMESTAMP_MS.to_owned(),
+            Value::String("1725000000123".to_owned()),
+        );
+        headers.insert(
+            crate::HEADER_NONCE.to_owned(),
+            Value::String("inner-target-nonce".to_owned()),
+        );
+        if let Some(public_key) = public_key {
+            headers.insert(
+                crate::HEADER_PUBLIC_KEY.to_owned(),
+                Value::String(public_key.to_owned()),
+            );
+        }
+        if let Some(witness) = witness {
+            headers.insert(
+                crate::HEADER_WITNESS.to_owned(),
+                Value::String(witness.to_owned()),
+            );
+        }
+        Value::Object(headers)
+    };
+    let mut dispatched = HeaderMap::new();
+    apply_extra_headers_with_policy(
+        &mut dispatched,
+        Some(&tuple(Some("AAAA"), None)),
+        ExtraHeaderPolicy::CanonicalAccountAuthentication,
+    )
+    .expect("a public key beside the signature tuple is forwarded");
+    assert_eq!(
+        dispatched
+            .get(crate::HEADER_PUBLIC_KEY)
+            .and_then(|value| value.to_str().ok()),
+        Some("AAAA")
+    );
+    // The key stays optional until the series makes it required.
+    let mut dispatched = HeaderMap::new();
+    apply_extra_headers_with_policy(
+        &mut dispatched,
+        Some(&tuple(None, None)),
+        ExtraHeaderPolicy::CanonicalAccountAuthentication,
+    )
+    .expect("the signature tuple without a public key is still admitted");
+    assert!(dispatched.contains_key(crate::HEADER_SIGNATURE));
+    assert!(!dispatched.contains_key(crate::HEADER_PUBLIC_KEY));
+    for (headers, why) in [
+        (
+            tuple(Some("not base64!"), None),
+            "a malformed public key fails the wire preflight",
+        ),
+        (
+            tuple(Some(""), None),
+            "an empty public key fails the wire preflight",
+        ),
+    ] {
+        assert!(
+            apply_extra_headers_with_policy(
+                &mut HeaderMap::new(),
+                Some(&headers),
+                ExtraHeaderPolicy::CanonicalAccountAuthentication,
+            )
+            .is_err(),
+            "{why}"
+        );
+    }
+    let mut witness_headers = Map::new();
+    witness_headers.insert(
+        crate::HEADER_WITNESS.to_owned(),
+        Value::String(canonical_test_witness_header()),
+    );
+    witness_headers.insert(
+        crate::HEADER_PUBLIC_KEY.to_owned(),
+        Value::String("AAAA".to_owned()),
+    );
+    assert!(
+        apply_extra_headers_with_policy(
+            &mut HeaderMap::new(),
+            Some(&Value::Object(witness_headers)),
+            ExtraHeaderPolicy::CanonicalAccountAuthentication,
+        )
+        .is_err(),
+        "a witness is never combined with a public key"
+    );
+}
+#[test]
+fn vpn_canonical_auth_public_key_is_bound_by_the_authoritative_verifier() {
+    use base64::Engine as _;
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key_pair =
+        checked_torii_test_ed25519_keypair(0x6c, "generate MCP inner VPN public-key fixture");
+    let foreign =
+        checked_torii_test_ed25519_keypair(0x6d, "generate MCP inner VPN foreign-key fixture");
+    let account = iroha_data_model::account::AccountId::new(key_pair.public_key().clone());
+    let app = mk_app_state_for_tests_with_world(world_with_account(&account));
+    let method = Method::POST;
+    let uri: crate::Uri = "/v1/vpn/quotes".parse().expect("VPN quote URI");
+    let body = json::to_vec(&norito::json!({
+        "exit_class": "standard",
+        "metering_public_key_hex": "00"
+    }))
+    .expect("canonical VPN body");
+    let dispatch = |public_key: &iroha_crypto::PublicKey| {
+        let signed = signed_app_headers(&account, &key_pair, &method, &uri, &body);
+        let text = |name: &str| {
+            signed
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .expect("signed header")
+                .to_owned()
+        };
+        let arguments = norito::json!({
+            "canonical_auth": {
+                "account": (text(crate::HEADER_ACCOUNT)),
+                "signature": (text(crate::HEADER_SIGNATURE)),
+                "timestamp_ms": (text(crate::HEADER_TIMESTAMP_MS)
+                    .parse::<u64>()
+                    .expect("signed timestamp")),
+                "nonce": (text(crate::HEADER_NONCE)),
+                "public_key": (base64::engine::general_purpose::STANDARD
+                    .encode(public_key.to_bytes().1))
+            }
+        });
+        let canonical_headers =
+            vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect("typed canonical authentication");
+        let mut dispatched = HeaderMap::new();
+        apply_extra_headers_with_policy(
+            &mut dispatched,
+            Some(&canonical_headers),
+            ExtraHeaderPolicy::CanonicalAccountAuthentication,
+        )
+        .expect("install exact inner proof");
+        crate::app_auth::verify_canonical_request(
+            &app.state,
+            &dispatched,
+            &method,
+            &uri,
+            &body,
+            None,
+            crate::history_producer::HistoryProducerOwner::for_test().allocation_context(),
+        )
+    };
+    let verified = dispatch(key_pair.public_key())
+        .expect("the bound key is accepted")
+        .expect("canonical identity");
+    assert_eq!(verified.account, account);
+    match dispatch(foreign.public_key()) {
+        Err(crate::Error::Query(iroha_data_model::ValidationFail::NotPermitted(message))) => {
+            assert!(
+                message.starts_with("invalid signature material"),
+                "{message}"
+            );
+        }
+        other => panic!("a foreign public key must be refused, got {other:?}"),
+    }
 }

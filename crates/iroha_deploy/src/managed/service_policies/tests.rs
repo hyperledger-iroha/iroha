@@ -107,22 +107,20 @@ fn generated_policies_bind_exact_roles_native_policies_and_purpose_separated_com
         }
     );
     assert_eq!(
-        &policies.providers[0].custody.binding.public_key,
+        Ok(&policies.providers[0].custody.binding.public_key),
         authority.manifest.providers[0]
             .authority(Role::TokenSigner)
             .map(|v| &v.account)
             .unwrap()
-            .try_signatory()
-            .unwrap()
+            .bind_signer_key(&policies.providers[0].custody.binding.public_key)
     );
     assert_eq!(
-        &policies.providers[0].custody.attester_public_key,
+        Ok(&policies.providers[0].custody.attester_public_key),
         authority.manifest.providers[0]
             .authority(Role::CustodyAttester)
             .map(|v| &v.account)
             .unwrap()
-            .try_signatory()
-            .unwrap()
+            .bind_signer_key(&policies.providers[0].custody.attester_public_key)
     );
     assert_ne!(
         policies.providers[0].custody.binding.public_key,

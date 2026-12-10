@@ -712,30 +712,44 @@ pub(crate) fn resolve_streaming_metadata<R: StateReadOnly>(
         Some(handle) => handle,
         None => return metadata,
     };
-    let mut candidate_keys: Vec<iroha_crypto::PublicKey> = Vec::new();
-    if let Some(single) = authority.controller().single_signatory() {
-        candidate_keys.push(single.clone());
-    } else if let Some(policy) = authority.controller().multisig_policy() {
-        candidate_keys.extend(
-            policy
-                .members()
-                .iter()
-                .map(|member| member.public_key().clone()),
-        );
-    }
-    if candidate_keys.is_empty() {
-        return metadata;
-    }
-    let peers = state_ro.world().peers();
-    for key in candidate_keys {
-        if let Some(peer) = peers.iter().find(|peer| peer.public_key() == &key).cloned() {
-            metadata.transport = handle
-                .transport_capabilities(&peer)
-                .map(|resolution| TransportCapabilityResolutionSnapshot::from(&resolution));
-            metadata.negotiated = handle.negotiated_capabilities(&peer);
-            if metadata.transport.is_some() || metadata.negotiated.is_some() {
-                break;
-            }
+    let world = state_ro.world();
+    let peers = world.peers();
+    // A single-key authority's peer binds it as `AccountId::new(peer key) == authority`, with no
+    // record read. A multisig authority's members come from the controller lookup, in member
+    // order. A protocol authority, or a multisig one without a record, has no candidate
+    // (`specs/account_id_commitment.md` section 7.1).
+    let candidate_peers: Vec<_> = match authority.class() {
+        iroha_data_model::account::AccountClass::SingleKey => peers
+            .iter()
+            .find(|peer| authority.bind_signer_key(peer.public_key()).is_ok())
+            .cloned()
+            .into_iter()
+            .collect(),
+        iroha_data_model::account::AccountClass::Multisig => world
+            .account_controller(authority)
+            .and_then(iroha_data_model::account::AccountController::multisig_policy)
+            .map(|policy| {
+                policy
+                    .members()
+                    .iter()
+                    .filter_map(|member| {
+                        peers
+                            .iter()
+                            .find(|peer| peer.public_key() == member.public_key())
+                            .cloned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        iroha_data_model::account::AccountClass::Protocol => Vec::new(),
+    };
+    for peer in candidate_peers {
+        metadata.transport = handle
+            .transport_capabilities(&peer)
+            .map(|resolution| TransportCapabilityResolutionSnapshot::from(&resolution));
+        metadata.negotiated = handle.negotiated_capabilities(&peer);
+        if metadata.transport.is_some() || metadata.negotiated.is_some() {
+            break;
         }
     }
     metadata
@@ -7398,8 +7412,11 @@ mod tests {
     fn build_wonderland_account(authority: &AccountId) -> iroha_data_model::account::Account {
         iroha_data_model::account::Account::new(authority.clone()).build(authority)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("overlay fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("overlay fixture key generation should succeed")
     }
     #[test]
     fn zk_lane_trace_collection_requires_trace_and_zk_mode() {

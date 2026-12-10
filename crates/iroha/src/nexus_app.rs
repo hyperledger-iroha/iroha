@@ -10,6 +10,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, PublicKey};
 use iroha_data_model::{
+    account::SignerKeyError,
     prelude::{AccountId, AssetId, NetworkId, Quantity, Transfer},
     transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionPayload},
 };
@@ -526,7 +527,10 @@ where
                 .or(self.config.signing_public_key.as_ref()),
         )?;
         let signature = verify_wallet_signature(&signable, &key, algorithm, &signature_bytes)?;
-        let signed = signable.builder.build_with_signature(signature);
+        let signed = signable
+            .builder
+            .try_build_with_signature(signature, &key)
+            .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
         signed
             .verify_signature()
             .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
@@ -688,6 +692,9 @@ fn resolve_signing_public_key(
     account_id: &AccountId,
     explicit: Option<&PublicKey>,
 ) -> Result<PublicKey, NexusAppError> {
+    // TODO(account-id cutover): an ID no longer yields a key, so the fallback
+    // to the authority's own key goes and a missing explicit key is
+    // `MissingSigningPublicKey`.
     let public_key = explicit
         .cloned()
         .or_else(|| account_id.try_signatory().cloned())
@@ -702,10 +709,14 @@ fn ensure_authority_matches_public_key(
     account_id: &AccountId,
     public_key: &PublicKey,
 ) -> Result<(), NexusAppError> {
-    match account_id.try_signatory() {
-        Some(signatory) if signatory == public_key => Ok(()),
-        Some(_) => Err(NexusAppError::SigningPublicKeyMismatch),
-        None => Err(NexusAppError::MissingSigningPublicKey),
+    // `AccountId::new(key) == authority` (`specs/account_id_commitment.md`
+    // section 6.2).
+    match account_id.bind_signer_key(public_key) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => Err(NexusAppError::MissingSigningPublicKey),
+        Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+            Err(NexusAppError::SigningPublicKeyMismatch)
+        }
     }
 }
 #[cfg(test)]
@@ -749,6 +760,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct FakeConnect {
         account: AccountId,
+        signing_public_key: PublicKey,
         signature: Vec<u8>,
         requested_payloads: Rc<RefCell<Vec<Vec<u8>>>>,
     }
@@ -777,7 +789,7 @@ mod tests {
         ) -> Result<NexusApprovedAccount, NexusAppError> {
             Ok(NexusApprovedAccount {
                 account_id: self.account.clone(),
-                signing_public_key: self.account.expect_single_signatory().clone(),
+                signing_public_key: self.signing_public_key.clone(),
             })
         }
         fn request_signature(
@@ -1091,6 +1103,7 @@ mod tests {
         let signature = wallet_signature_for(&key_pair, &draft.signable).signature;
         let connect = FakeConnect {
             account: account.clone(),
+            signing_public_key: key_pair.public_key().clone(),
             signature,
             requested_payloads: Rc::new(RefCell::new(Vec::new())),
         };
@@ -1233,7 +1246,14 @@ mod tests {
     fn nexus_app_rejects_shared_fixture_approval_key_substitution() {
         let _fixture_context = fixture_address_context();
         let account = fixture_account("authority");
-        let configured_public_key = account.expect_single_signatory().clone();
+        // The fixture's approval frame carries the authority's own key.
+        let configured_public_key = PublicKey::from_bytes(
+            Algorithm::Ed25519,
+            &hex::decode(fixture_string("signing_public_key_hex"))
+                .expect("decode fixture approval key hex"),
+        )
+        .expect("fixture approval key");
+        assert_eq!(AccountId::new(configured_public_key.clone()), account);
         let error_case = fixture_error_case("approval signing key mismatch");
         let approval_frame = error_case
             .get("approval_frame")
@@ -1340,6 +1360,7 @@ mod tests {
         let other = AccountId::new(checked_ed25519_keypair().public_key().clone());
         let connect = FakeConnect {
             account: account.clone(),
+            signing_public_key: key_pair.public_key().clone(),
             signature: vec![7; 64],
             requested_payloads: Rc::new(RefCell::new(Vec::new())),
         };
@@ -1529,5 +1550,40 @@ mod tests {
                 .expect_err("submitter failure");
             assert_eq!(error.code(), expected_code);
         }
+    }
+    #[test]
+    fn signing_key_must_be_the_single_key_of_the_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let other = checked_ed25519_keypair();
+        assert!(ensure_authority_matches_public_key(&account, key_pair.public_key()).is_ok());
+        assert_eq!(
+            ensure_authority_matches_public_key(&account, other.public_key())
+                .expect_err("another key does not control the authority")
+                .code(),
+            "approval_account_mismatch"
+        );
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key_pair.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        // A member key never signs for a multisig authority directly.
+        for explicit in [Some(key_pair.public_key()), None] {
+            assert_eq!(
+                resolve_signing_public_key(&multisig, explicit)
+                    .expect_err("a multisig authority has no signing key")
+                    .code(),
+                "missing_signing_public_key"
+            );
+        }
+        assert_eq!(
+            resolve_signing_public_key(&account, Some(key_pair.public_key()))
+                .expect("the authority's own key"),
+            *key_pair.public_key()
+        );
     }
 }

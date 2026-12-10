@@ -828,11 +828,17 @@ struct LocalnetTxGossipOverrides {
 }
 /// Protocol-owned custody has no signing scalar, including when genesis is public.
 pub(crate) fn localnet_gas_account_id(genesis_public_key: &iroha_crypto::PublicKey) -> AccountId {
+    AccountId::new(localnet_gas_account_key(genesis_public_key))
+}
+/// The derived non-signing key of the localnet gas custody account.
+pub(crate) fn localnet_gas_account_key(
+    genesis_public_key: &iroha_crypto::PublicKey,
+) -> iroha_crypto::PublicKey {
     let genesis_identity = genesis_public_key.to_string();
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+    iroha_crypto::derive_non_signing_ed25519_public_key(
         LOCALNET_GAS_ACCOUNT_DOMAIN,
         &[genesis_identity.as_bytes()],
-    ))
+    )
 }
 fn account_id_raw_string(account_id: &AccountId) -> String {
     account_id.to_string()

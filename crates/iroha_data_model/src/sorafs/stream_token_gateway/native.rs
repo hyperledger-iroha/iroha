@@ -140,7 +140,9 @@ impl StreamTokenGatewayPolicyV1 {
         }
         // Different account controllers can still share keys (for example, a single-key
         // operator and a threshold-one observer). Check the underlying bounded key sets too.
-        if !controller_keys(&self.operators).is_disjoint(&controller_keys(&self.observers)) {
+        if !controller_keys(self.operator_controllers())
+            .is_disjoint(&controller_keys(self.observer_controllers()))
+        {
             return Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch);
         }
         Ok(())
@@ -212,10 +214,14 @@ impl StreamTokenGatewayPolicyV1 {
     }
 }
 
-fn controller_keys(accounts: &BTreeSet<AccountId>) -> BTreeSet<&PublicKey> {
+/// Every key of the given controllers: the single key, or each member key of a
+/// multisig policy.
+fn controller_keys<'a>(
+    controllers: impl Iterator<Item = (&'a AccountId, &'a AccountController)>,
+) -> BTreeSet<&'a PublicKey> {
     let mut keys = BTreeSet::new();
-    for account in accounts {
-        match account.controller() {
+    for (_, controller) in controllers {
+        match controller {
             AccountController::Single(key) => {
                 keys.insert(key);
             }

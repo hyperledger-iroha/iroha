@@ -13257,8 +13257,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             "a contract runtime context must never fall back to untyped durable state"
         );
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("IVM host fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("IVM host fixture key generation should succeed")
     }
     fn checked_public_key() -> PublicKey {
         checked_keypair().public_key().clone()
@@ -13267,8 +13270,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         PeerId::new(checked_public_key())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn strict_policy_accepts_domain_in_abi_current() {

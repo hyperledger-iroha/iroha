@@ -563,6 +563,7 @@ def _validate_retail_fee_openapi(document: dict) -> None:
         require(operation["security"] == [
             {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [], "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
             {"IrohaCanonicalWitness": []},
+            {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [], "IrohaCanonicalPublicKey": [], "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
         ], "authentication alternatives")
         require(operation["x-iroha-canonical-auth-v1"]["body_hash_bound"] is True, "signed body")
         require(operation["x-iroha-canonical-auth-v1"]["exact_request_target"] is True, "signed target")

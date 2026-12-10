@@ -1,6 +1,5 @@
 //! Bounded assignment-authorized native source fallback; one verified chunk is buffered at a time.
 use super::*;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroha_core::query::provider_ingest_source::authorize_provider_source_v1;
 use iroha_crypto::Signature;
 use iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1;
@@ -269,24 +268,23 @@ fn fetch_response(
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(rejected)?;
-    let mut response = client
+    let headers = crate::sorafs_repair_source::canonical_node_request_headers(
+        &resolver.completion_signer,
+        &resolver.key,
+        &signature,
+        timestamp,
+        nonce,
+    )
+    .ok_or_else(rejected)?;
+    let mut http = client
         .post(url)
         .timeout(remaining)
         .header("Content-Type", "application/x-norito")
-        .header("Accept-Encoding", "identity")
-        .header(
-            "X-Iroha-Account",
-            resolver
-                .completion_signer
-                .to_canonical_hex()
-                .map_err(|_| rejected())?,
-        )
-        .header("X-Iroha-Signature", STANDARD.encode(signature.payload()))
-        .header("X-Iroha-Timestamp-Ms", timestamp.to_string())
-        .header("X-Iroha-Nonce", nonce)
-        .body(bytes)
-        .send()
-        .map_err(|_| rejected())?;
+        .header("Accept-Encoding", "identity");
+    for (name, value) in headers {
+        http = http.header(name, value);
+    }
+    let mut response = http.body(bytes).send().map_err(|_| rejected())?;
     // A source whose signed-request replay window or query admission is full can serve the same
     // request shortly; report it as temporarily unavailable rather than as a rejection.
     if source_busy(response.status()) {

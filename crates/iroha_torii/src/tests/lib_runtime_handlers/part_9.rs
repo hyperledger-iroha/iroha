@@ -427,7 +427,7 @@ fn soracloud_status_app_for_test(nexus: iroha_config::parameters::actual::Nexus)
             audit.action,
             iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Deploy
         );
-        assert_eq!(audit.signer, *authority.expect_single_signatory());
+        assert!(authority.bind_signer_key(&audit.signer).is_ok());
         assert_eq!(audit.to_version, "2026.02.0");
     }
     app
@@ -662,7 +662,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
     let service_name: iroha_model_base::name::Name =
         "web_portal".parse().expect("hosted topology service");
     let service_version = "2026.02.0";
-    let alice_peer_id = PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string();
+    let alice_peer_id =
+        PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string();
     let (validator_two, validator_two_peer_id) = checked_torii_test_inrou_host_identity(
         0x7d,
         "derive canonical hosted HTTP topology second validator host fixture key",

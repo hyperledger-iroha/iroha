@@ -1854,9 +1854,9 @@ impl SignedTransaction {
     /// admission can enforce bundle size limits.
     #[inline]
     pub fn signature_count(&self) -> usize {
-        match self.payload.authority.controller() {
-            AccountController::Single(_) => 1,
-            AccountController::Multisig(_) => self
+        match self.payload.authority.class() {
+            AccountClass::SingleKey | AccountClass::Protocol => 1,
+            AccountClass::Multisig => self
                 .multisig_signatures
                 .as_ref()
                 .map_or(0, |bundle| bundle.signatures.len()),
@@ -2072,6 +2072,10 @@ impl SignedTransaction {
             .validate_fee_payment_intent()
             .map_err(|err| TransactionSignatureError::InvalidFeePaymentIntent(err.to_string()))?;
         let TransactionSignature(signature) = &self.signature;
+        // TODO(account-id cutover): verify against the bound witness in the
+        // order of `specs/account_id_commitment.md` section 5.3 (class,
+        // witness variant, bundle presence, structure, binding, algorithm,
+        // signature); an ID no longer yields its key or policy.
         match self.payload.authority.controller() {
             AccountController::Single(signatory) => {
                 if self.multisig_signatures.is_some() {
@@ -2187,17 +2191,16 @@ impl SignedSealedTransactionCommitment {
     /// Returns an error if the authority is multisig or signature verification fails.
     #[inline]
     pub fn verify_signature(&self) -> Result<(), TransactionSignatureError> {
-        match self.payload.authority.controller() {
-            AccountController::Single(signatory) => verify_typed_signature_for_signer(
-                &self.signature,
-                signatory,
-                &HashOf::new(&self.payload),
-            )
-            .map_err(TransactionSignatureError::from),
-            AccountController::Multisig(_) => {
-                Err(TransactionSignatureError::UnsupportedMultisigAuthority)
-            }
-        }
+        // TODO(account-id cutover): verify the carried `authority_key`, read
+        // through `Self::authority_key`, in the section 5.6 order (class,
+        // variant, structure, binding, admission, decoding, signature).
+        let signatory = self
+            .payload
+            .authority
+            .embedded_signer_key()
+            .map_err(|_| TransactionSignatureError::UnsupportedMultisigAuthority)?;
+        verify_typed_signature_for_signer(&self.signature, signatory, &HashOf::new(&self.payload))
+            .map_err(TransactionSignatureError::from)
     }
 }
 impl core::fmt::Display for SignedSealedTransactionCommitment {
@@ -3090,13 +3093,15 @@ impl TransactionBuilder {
         use iroha_crypto::PublicKey;
         self.validate_payload_state()?;
         let payload = self.payload;
-        let expected = payload
-            .authority
-            .try_signatory()
-            .ok_or(TransactionSignatureError::UnsupportedMultisigAuthority)?;
         let derived = PublicKey::from(private_key.clone());
-        if expected != &derived {
-            return Err(TransactionSignatureError::AuthorityKeyMismatch);
+        match payload.authority.bind_signer_key(&derived) {
+            Ok(_) => {}
+            Err(SignerKeyError::NotSingleKey(_)) => {
+                return Err(TransactionSignatureError::UnsupportedMultisigAuthority);
+            }
+            Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+                return Err(TransactionSignatureError::AuthorityKeyMismatch);
+            }
         }
         let signature =
             TransactionSignature(sign(&payload).map_err(TransactionSignatureError::from)?);

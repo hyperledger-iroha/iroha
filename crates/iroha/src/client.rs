@@ -348,6 +348,9 @@ const HEADER_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_NONCE: &str = "x-iroha-nonce";
 const HEADER_WITNESS: &str = "x-iroha-witness";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const HEADER_PUBLIC_KEY: &str = "x-iroha-public-key";
 const HEADER_SORA_CLIENT: &str = "x-sorafs-client";
 const HEADER_SORA_NONCE: &str = "x-sorafs-nonce";
 const HEADER_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
@@ -1480,6 +1483,11 @@ impl AccountOnboardingPlanReceiptV1 {
     /// Verify the body hash and configured-authority signature.
     #[must_use]
     pub fn verify(&self) -> bool {
+        // TODO(account-id cutover): the receipt carries no key, so the
+        // authority's key is read from its ID. The receipt then gains
+        // `authority_public_key` (`specs/account_id_commitment.md` section
+        // 6.2), bound with `body.authority.bind_signer_key` before the
+        // signature is checked.
         self.plan_hash == self.body.canonical_hash()
             && self
                 .body
@@ -2109,7 +2117,7 @@ impl AccountFaucetPolicyV1 {
         asset_definition_id: AssetDefinitionId,
         amount: Quantity,
     ) -> Result<Self> {
-        if faucet_authority.try_signatory().is_none() {
+        if faucet_authority.class() != iroha_data_model::account::AccountClass::SingleKey {
             return Err(eyre!(
                 "faucet policy authority must be a single-signatory account"
             ));
@@ -3922,6 +3930,12 @@ fn verify_prepared_payload_signature(
     signature: &Signature,
     authority: &AccountId,
 ) -> Result<()> {
+    // TODO(account-id cutover): the prepared envelopes carry no key, so the
+    // server authority's key is read from its ID. They then carry
+    // `authority_public_key` next to the server signature, and the faucet
+    // policy the faucet authority's key (`specs/account_id_commitment.md`
+    // section 6.2); this takes that key and binds it with
+    // `authority.bind_signer_key` before verifying.
     let key = authority
         .try_signatory()
         .ok_or_else(|| eyre!("prepared transaction authority is not a single-signatory account"))?;
@@ -14967,6 +14981,7 @@ impl Client {
                 HEADER_TIMESTAMP_MS,
                 HEADER_NONCE,
                 HEADER_WITNESS,
+                HEADER_PUBLIC_KEY,
             ]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -15152,11 +15167,27 @@ impl Client {
         let account = canonical_request_account_header_value(&self.account)?;
         let signature_b64 = canonical_request_signature_header_value(&signature)?;
         let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
+        // A single-key account names its signing key, which Torii verifies
+        // the signature with instead of deriving a key from the account
+        // (`specs/account_id_commitment.md` section 6.3). Torii treats the
+        // header as optional until the cutover. A multisig account
+        // authenticates with `X-Iroha-Witness` and sends no key.
+        let public_key =
+            if self.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+                Some(canonical_request_public_key_header_value(
+                    self.key_pair.public_key(),
+                )?)
+            } else {
+                None
+            };
         let mut headers = self.headers_without_canonical_account_auth();
         headers.insert(HEADER_ACCOUNT.to_owned(), account);
         headers.insert(HEADER_SIGNATURE.to_owned(), signature_b64);
         headers.insert(HEADER_TIMESTAMP_MS.to_owned(), timestamp);
         headers.insert(HEADER_NONCE.to_owned(), nonce);
+        if let Some(public_key) = public_key {
+            headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
+        }
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
@@ -15477,16 +15508,27 @@ impl AccountClient {
         self.ensure_transaction_signing_domain(&payload)
             .map_err(SdkError::from)?;
         let client = self.client();
-        let signatory = payload
+        // The context key must be the authority's single key
+        // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if let Err(error) = payload
             .authority
-            .try_signatory()
-            .ok_or_else(|| TransactionSigningError::AuthorityNotDirect {
+            .bind_signer_key(client.key_pair.public_key())
+        {
+            let not_direct = || TransactionSigningError::AuthorityNotDirect {
                 authority: payload.authority.clone(),
-            })
-            .map_err(SdkError::from)?;
-        if signatory != client.key_pair.public_key() {
+            };
+            if let iroha_data_model::account::SignerKeyError::NotSingleKey(_) = error {
+                return Err(not_direct().into());
+            }
+            // TODO(account-id cutover): an ID no longer yields a key, so
+            // `KeyMismatch` then names the expected authority instead of its
+            // key.
+            let Some(expected) = payload.authority.try_signatory() else {
+                return Err(not_direct().into());
+            };
             return Err(TransactionSigningError::KeyMismatch {
-                expected: signatory.clone(),
+                expected: expected.clone(),
                 actual: client.key_pair.public_key().clone(),
             }
             .into());
@@ -15530,6 +15572,11 @@ impl AccountClient {
                 "fee-quote witness subject differs from the payload authority"
             ));
         }
+        // TODO(account-id cutover): an ID no longer carries its policy. The
+        // witness then carries `policy` (`CanonicalRequestWitnessV1`,
+        // `specs/account_id_commitment.md` section 6.3), bound here with
+        // `payload.authority().bind_signer_policy(Some(&witness.policy))`, and
+        // its entries name members by index.
         let AccountController::Multisig(policy) = payload.authority().controller() else {
             return Err(eyre!(
                 "multisig-witness fee quoting requires a multisig payload authority"
@@ -24257,10 +24304,10 @@ mod tests {
         FeeQuoteResponse, FeeQuoteWireRequest, FeeSponsorProgram, FeeSponsorProgramId,
         GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES, GovernanceProposalInstructionDraftV1,
         HEADER_ACCOUNT, HEADER_NONCE, HEADER_OPERATOR_NONCE, HEADER_OPERATOR_PUBLIC_KEY,
-        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_SIGNATURE,
-        HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json, JsonDeserialize, JsonSerialize,
-        JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1, Level, Log, Metadata,
-        MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
+        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_PUBLIC_KEY,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json,
+        JsonDeserialize, JsonSerialize, JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1,
+        Level, Log, Metadata, MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
         NORITO_V1_WEBSOCKET_SUBPROTOCOL, NetworkId, NonZeroU64,
         PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES, PinStatusKindV1,
         PipelineTransactionStatusResponse, PreparedOperationBindingV1,
@@ -24298,10 +24345,10 @@ mod tests {
         WireFormatPreference, account_onboarding_test_fixture, apply_fee_quote_intent,
         attach_client_fixture_outputs, blocks_api, canonical_network_request_hash,
         canonical_network_request_message, canonical_network_request_signature_message,
-        canonical_norito_websocket_headers, canonical_request_signature_header_value,
-        canonical_request_witness_header_value, canonical_request_witness_message,
-        canonicalize_uaid_literal, capabilities_body_with, checked_random_keypair,
-        client_fixture_network_output, compatible_capabilities_body,
+        canonical_norito_websocket_headers, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_witness_header_value,
+        canonical_request_witness_message, canonicalize_uaid_literal, capabilities_body_with,
+        checked_random_keypair, client_fixture_network_output, compatible_capabilities_body,
         decode_account_alias_index_resolution, decode_account_alias_resolution,
         decode_account_aliases_by_account, decode_and_verify_account_onboarding_plan_for_request,
         decode_canonical_prepared_transaction, decode_from_bytes, decode_parameters_for_test,
@@ -25178,8 +25225,17 @@ mod tests {
     #[test]
     fn account_onboarding_receipt_with_multisig_authority_fails_closed() {
         let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let authority_signer = KeyPair::try_from_seed(
+            vec![account_onboarding_test_fixture::ONBOARDING_AUTHORITY_KEY_SEED_V1; 32],
+            Algorithm::Ed25519,
+        )
+        .expect("derive deterministic onboarding authority");
+        assert_eq!(
+            receipt.body.authority,
+            AccountId::new(authority_signer.public_key().clone())
+        );
         let member = iroha_data_model::account::MultisigMember::new(
-            receipt.body.authority.expect_single_signatory().clone(),
+            authority_signer.public_key().clone(),
             1,
         )
         .expect("valid multisig member");
@@ -25402,9 +25458,12 @@ mod tests {
     fn prepared_fee_payment_fixture() -> FeePaymentIntent {
         FeePaymentIntent::authority(Vec::new(), None)
     }
+    fn faucet_signer_fixture() -> KeyPair {
+        KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+            .expect("derive trusted faucet fixture signer")
+    }
     fn faucet_policy_fixture() -> AccountFaucetPolicyV1 {
-        let signer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
-            .expect("derive trusted faucet fixture signer");
+        let signer = faucet_signer_fixture();
         AccountFaucetPolicyV1::try_new(
             AccountId::new(signer.public_key().clone()),
             "4rPeAP6jAjiLVZThZYwwPRBuQagt"
@@ -25749,6 +25808,26 @@ mod tests {
                     .count(),
                 1,
                 "canonical authentication header {header} must be sent exactly once",
+            );
+        }
+        let public_key_headers: Vec<&str> = snapshot
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if client.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+            let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+                .expect("client signing key has a canonical header value");
+            assert_eq!(
+                public_key_headers,
+                [expected.as_str()],
+                "a single-key request names its signing key exactly once",
+            );
+        } else {
+            assert!(
+                public_key_headers.is_empty(),
+                "a multisig request sends no signing key",
             );
         }
         assert_eq!(
@@ -27301,11 +27380,13 @@ mod tests {
             "a zero issuance amount must not form a trusted faucet policy"
         );
 
-        let member = iroha_data_model::account::MultisigMember::new(
-            policy.faucet_authority().expect_single_signatory().clone(),
-            1,
-        )
-        .expect("valid multisig member");
+        let signer = faucet_signer_fixture();
+        assert_eq!(
+            policy.faucet_authority(),
+            &AccountId::new(signer.public_key().clone())
+        );
+        let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+            .expect("valid multisig member");
         let multisig = iroha_data_model::account::MultisigPolicy::new(1, vec![member])
             .expect("valid multisig policy");
         assert!(
@@ -32801,9 +32882,8 @@ mod tests {
             let mut config = config_factory();
             let member = MultisigMember::new(config.key_pair.public_key().clone(), 1)
                 .expect("valid multisig member");
-            config.account = AccountId::new_multisig(
-                MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
-            );
+            let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+            config.account = AccountId::new_multisig(policy.clone());
             let client = Client::builder(config)
                 .build()
                 .expect("valid client configuration")
@@ -32821,7 +32901,7 @@ mod tests {
                 FeePaymentIntent::authority(Vec::new(), None),
             )
             .with_instructions(Vec::<InstructionBox>::new())
-            .sign_multisig([client.key_pair.private_key()]);
+            .sign_multisig_with_policy(&policy, [client.key_pair.private_key()]);
             transaction
                 .verify_signature()
                 .expect("multisig fixture must carry a complete valid signature bundle");

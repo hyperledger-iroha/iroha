@@ -106,11 +106,7 @@ pub fn citizen_accounts(keys: &[KeyPair]) -> Vec<AccountId> {
 pub fn client_for(base: &Client, account: &AccountId, keys: &[KeyPair]) -> Client {
     let key = keys
         .iter()
-        .find(|key| {
-            account
-                .try_signatory()
-                .is_some_and(|signatory| key.public_key() == signatory)
-        })
+        .find(|key| account.bind_signer_key(key.public_key()).is_ok())
         .expect("selected citizen owns one deterministic key")
         .clone();
     integration_tests::sync::rebind_blocking_client(base, |builder| {

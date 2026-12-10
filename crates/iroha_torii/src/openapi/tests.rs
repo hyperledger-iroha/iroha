@@ -1288,7 +1288,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         .get("parameters")
         .and_then(Value::as_array)
         .expect("atomic onboarding auth headers");
-    assert_eq!(parameters.len(), 5);
+    assert_eq!(parameters.len(), 6);
     let parameter_names = parameters
         .iter()
         .map(|parameter| {
@@ -1306,6 +1306,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         BTreeSet::from([
             "X-Iroha-Account",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Witness",

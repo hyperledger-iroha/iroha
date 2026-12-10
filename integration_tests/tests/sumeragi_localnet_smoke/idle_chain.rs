@@ -517,10 +517,9 @@ pub(super) async fn run() -> Result<()> {
             );
             carrier.verify_signature()?;
             let keeper = carrier
-                .payload()
-                .authority
-                .try_signatory()
-                .ok_or_else(|| eyre!("native carrier has no single keeper signatory"))?
+                .authority_witness()
+                .single_public_key()
+                .map_err(|_| eyre!("native carrier has no single keeper signatory"))?
                 .to_string();
             // A validator's native duty has separate Ed25519 custody. Bind the
             // carrier to the public key reported by an actual node at startup,

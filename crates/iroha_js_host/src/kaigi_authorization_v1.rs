@@ -176,9 +176,14 @@ mod tests {
         KAIGI_AUTHORIZATION_CIRCUIT_ID_V1, KAIGI_AUTHORIZATION_PUBLIC_INPUTS_SCHEMA_V1,
     };
 
+    fn signer_key(seed: u8) -> iroha_crypto::PublicKey {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    }
+
     fn account(seed: u8) -> AccountId {
-        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-        AccountId::new(key.public_key().clone())
+        AccountId::new(signer_key(seed))
     }
 
     fn fixture_context() -> KaigiAuthorizationContextV1 {
@@ -323,9 +328,7 @@ mod tests {
         let other = context(BigInt::from(1_u64), "join", &account(4).to_string()).unwrap();
         assert_ne!(other.subject_id, base.subject_id);
         let members: Vec<_> = (1..=24)
-            .map(|seed| {
-                MultisigMember::new(account(seed).expect_single_signatory().clone(), 1).unwrap()
-            })
+            .map(|seed| MultisigMember::new(signer_key(seed), 1).unwrap())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let original = AccountId::new_multisig(policy.clone());

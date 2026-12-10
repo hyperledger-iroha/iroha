@@ -533,8 +533,8 @@ class AccountAddress:
             raise AccountAddressError("account address literals must not contain surrounding whitespace")
         payload = decode_i105_string(literal, expected_discriminant=expected_discriminant)
         address = cls.from_canonical_bytes(payload)
-        discriminant = i105_discriminant_from_sentinel(literal)
-        if discriminant is not None and address.to_i105(discriminant) != literal:
+        _, discriminant = split_i105_sentinel(literal, payload)
+        if address.to_i105(discriminant) != literal:
             raise AccountAddressError("account address literals must use canonical I105 form")
         return address
 
@@ -607,56 +607,47 @@ def i105_sentinel_for_discriminant(discriminant: int) -> str:
     return f"{I105_NUMERIC_SENTINEL_PREFIX}{discriminant}"
 
 
-def parse_i105_sentinel_and_payload(encoded: str) -> Optional[Tuple[int, str]]:
-    sentinels = (
-        (CHAIN_DISCRIMINANT_SORA, I105_SENTINEL_SORA),
-        (CHAIN_DISCRIMINANT_TEST, I105_SENTINEL_TEST),
-        (CHAIN_DISCRIMINANT_DEV, I105_SENTINEL_DEV),
-    )
-    for discriminant, sentinel in sentinels:
-        if encoded.startswith(sentinel):
-            return discriminant, encoded[len(sentinel) :]
-    if not encoded.startswith(I105_NUMERIC_SENTINEL_PREFIX):
-        return None
-    index = len(I105_NUMERIC_SENTINEL_PREFIX)
-    while index < len(encoded) and "0" <= encoded[index] <= "9":
-        index += 1
-    if index == len(I105_NUMERIC_SENTINEL_PREFIX):
-        return None
-    try:
-        discriminant = int(encoded[1:index])
-    except ValueError:
-        return None
-    normalized = normalize_i105_discriminant(
-        discriminant, "i105 chain discriminant sentinel"
-    )
-    return normalized, encoded[index:]
+def i105_payload(canonical: bytes) -> str:
+    """The text after an I105 literal's sentinel: the base-105 digits of ``canonical``
+    (one ``0`` digit per leading zero byte) and its six checksum digits."""
+
+    digits = encode_base_n(canonical, I105_BASE) + i105_checksum_digits(canonical)
+    return "".join(I105_ALPHABET[digit] for digit in digits)
 
 
-def i105_discriminant_from_sentinel(encoded: str) -> Optional[int]:
-    parsed = parse_i105_sentinel_and_payload(encoded)
-    return parsed[0] if parsed is not None else None
+def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
+    """Return the sentinel and chain discriminant of ``encoded``, the I105 literal of
+    ``canonical`` as the Rust owner decoded it.
 
+    The text alone does not say where a numeric sentinel ends: the payload alphabet
+    starts with the digits 1 to 9, so ``n52…`` may be chain 5 with a payload that starts
+    with ``2``. Rust tries every canonical reading of one to five digits and keeps the
+    one that decodes to an address spelling the literal; the payload is therefore the
+    rendering of ``canonical`` and the sentinel is the text before it.
+    """
 
-def strip_i105_sentinel(encoded: str, expected_discriminant: Optional[int] = None) -> str:
-    expected = (
-        None
-        if expected_discriminant is None
-        else normalize_i105_discriminant(
-            expected_discriminant, "expected i105 chain discriminant"
-        )
-    )
-    parsed = parse_i105_sentinel_and_payload(encoded)
-    if parsed is None:
-        raise AccountAddressError(
-            "i105 address is missing the expected chain-discriminant sentinel"
-        )
-    found, payload = parsed
-    if expected is not None and found != expected:
-        raise AccountAddressError(
-            f"unexpected i105 chain discriminant: expected {expected}, found {found}"
-        )
-    return payload
+    payload = i105_payload(canonical)
+    if not encoded.endswith(payload):
+        raise AccountAddressError("i105 literal does not spell its decoded account address")
+    sentinel = encoded[: len(encoded) - len(payload)]
+    digits = sentinel[len(I105_NUMERIC_SENTINEL_PREFIX) :]
+    if sentinel in (I105_SENTINEL_SORA, I105_SENTINEL_TEST, I105_SENTINEL_DEV):
+        discriminant = {
+            I105_SENTINEL_SORA: CHAIN_DISCRIMINANT_SORA,
+            I105_SENTINEL_TEST: CHAIN_DISCRIMINANT_TEST,
+            I105_SENTINEL_DEV: CHAIN_DISCRIMINANT_DEV,
+        }[sentinel]
+        return sentinel, discriminant
+    if (
+        sentinel.startswith(I105_NUMERIC_SENTINEL_PREFIX)
+        and 1 <= len(digits) <= 5
+        and digits.isascii()
+        and digits.isdigit()
+        and int(digits) <= I105_DISCRIMINANT_MAX
+        and i105_sentinel_for_discriminant(int(digits)) == sentinel
+    ):
+        return sentinel, int(digits)
+    raise AccountAddressError("i105 address is missing the expected chain-discriminant sentinel")
 
 
 def encode_i105_string(canonical: bytes, *, discriminant: int = DEFAULT_CHAIN_DISCRIMINANT) -> str:
@@ -668,9 +659,18 @@ def encode_i105_string(canonical: bytes, *, discriminant: int = DEFAULT_CHAIN_DI
 
 
 def decode_i105_string(encoded: str, *, expected_discriminant: Optional[int] = None) -> bytes:
-    strip_i105_sentinel(encoded, expected_discriminant=expected_discriminant)
+    """Decode with the Rust owner, which reads the sentinel, checks the expected chain
+    and refuses every non-canonical spelling."""
+
+    expected = (
+        None
+        if expected_discriminant is None
+        else normalize_i105_discriminant(
+            expected_discriminant, "expected i105 chain discriminant"
+        )
+    )
     try:
-        return bytes(require_account_codec_v1()._parse_account_address_v1(encoded, expected_discriminant))
+        return bytes(require_account_codec_v1()._parse_account_address_v1(encoded, expected))
     except ValueError as error:
         raise AccountAddressError(str(error)) from error
 

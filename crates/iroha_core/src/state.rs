@@ -470,9 +470,12 @@ use ivm::IVM;
 use tiered::TieredSnapshotDiff;
 pub(crate) use tiered::TieredStateBackend;
 use tiered::{TieredKeyHandle, TieredSnapshotPayload};
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(any(test, feature = "bench"))]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("state fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("state fixture key generation should succeed")
 }
 #[cfg(test)]
 pub(crate) fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
@@ -485,7 +488,7 @@ mod checked_keypair_tests {
     fn checked_keypair_helpers_preserve_requested_algorithms() {
         assert_eq!(
             super::checked_keypair().algorithm(),
-            iroha_crypto::Algorithm::default()
+            iroha_crypto::Algorithm::Ed25519
         );
         for algorithm in [
             iroha_crypto::Algorithm::Ed25519,
@@ -15726,8 +15729,9 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     /// transaction's authority, return the controller of its bound witness,
     /// held in a transient field set where `current_tx_hash` is set; otherwise
     /// read the record through [`WorldReadOnly::account_controller`]. Until
-    /// then the record lookup returns the controller the identifier embeds,
-    /// which is the bound witness's controller too.
+    /// then the record lookup returns the controller the identifier embeds;
+    /// for the executing transaction's authority that is also its bound
+    /// witness's controller.
     pub fn authority_controller<'a>(
         &'a self,
         authority: &'a AccountId,

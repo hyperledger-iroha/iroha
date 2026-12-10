@@ -16616,7 +16616,8 @@ fn inrou_host_advertise_requires_exact_active_peer_binding() -> Result<(), eyre:
     permissioned_soracloud_state!(kura, state);
     soracloud_transaction_at!(state, header, state_block, state_transaction, 10);
     let mut capability = sample_inrou_host_capability(ALICE_ID.clone(), 10, 110);
-    capability.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    capability.peer_id =
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     let provenance = inrou_host_advertise_provenance(&capability);
     let error = isi::AdvertiseSoracloudInrouHost {
         capability,
@@ -16640,7 +16641,8 @@ fn inrou_host_advertise_accepts_the_independent_peer_in_the_active_record()
 -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
     soracloud_transaction_at!(state, header, state_block, state_transaction, 10);
-    let independent_peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    let independent_peer_id =
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     state_transaction
         .world
         .public_lane_validators
@@ -18365,7 +18367,7 @@ fn set_inrou_replica_runtime_state_rejects_mismatched_placement_fields() -> Resu
         .insert(key.clone(), assigned_runtime_state.clone());
     let mut mismatched_runtime_state = assigned_runtime_state.clone();
     mismatched_runtime_state.peer_id =
-        PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     let error = isi::SetSoracloudInrouReplicaRuntimeState {
         state: mismatched_runtime_state,
     }
@@ -19433,8 +19435,9 @@ fn sample_hosted_http_service_bundle(
 #[test]
 fn inrou_placement_target_allowlist_matches_exact_validator_and_peer() {
     let bundle = sample_hosted_http_service_bundle("target_bound_portal", "1.0.0", 0);
-    let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string();
-    let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    let alice_peer =
+        PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string();
+    let bob_peer = PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     assert!(inrou_placement_target_allows(
         &bundle,
         &ALICE_ID,
@@ -19729,7 +19732,7 @@ fn inrou_peer_rotation_prunes_stale_capability_and_stops_sticky_placement_immedi
         .public_lane_validators
         .get_mut(&(LaneId::SINGLE, ALICE_ID.clone()))
         .expect("active validator fixture")
-        .peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone());
+        .peer_id = PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone());
     assert!(
         crate::soracloud_runtime::resolve_active_inrou_replica_assignments(
             &reconcile_tx.world,

@@ -109,6 +109,8 @@ fn original_compliance_plan_has_disjoint_threshold_keys_and_finite_unchanged_int
         (3, 1)
     );
     trust.validate().unwrap();
+    // TODO(account-id cutover): the manifest's accounts no longer carry keys; this
+    // distinctness check reads each role key from its credential file instead.
     let mut keys = manifest
         .providers
         .iter()

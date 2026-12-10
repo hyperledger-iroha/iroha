@@ -2023,20 +2023,14 @@ fn hosted_http_placement_targets_bind_assignments_and_keep_unavailable_stores() 
     use iroha_data_model::soracloud::SoraServiceHealthStatusV1;
     let (validator, peer) = hosted_http_local_identity();
     assert_eq!(
-        validator
-            .try_signatory()
-            .expect("account signer")
-            .algorithm(),
-        iroha_crypto::Algorithm::Ed25519
+        validator.single_key_algorithm(),
+        Ok(iroha_crypto::Algorithm::Ed25519)
     );
     assert_eq!(
         peer.public_key().algorithm(),
         iroha_crypto::Algorithm::BlsNormal
     );
-    assert_ne!(
-        validator.try_signatory().expect("account signer"),
-        peer.public_key()
-    );
+    assert_ne!(validator, AccountId::new(peer.public_key().clone()));
     let first = (
         0,
         validator,

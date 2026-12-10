@@ -5829,6 +5829,11 @@ impl PreparedPrivacySubmissionV1 {
                         "verified ZK-AMS provisioning target account already exists",
                     ));
                 }
+                // TODO(account-id cutover): refuse multisig and protocol targets here
+                // (`specs/account_id_commitment.md` section 7.3), in the same change that makes
+                // the controller lookup read `world.account_controllers`: the target does not
+                // exist yet, so it has no record, and `ensure_account_controller_policy` would
+                // refuse them with "account controller is not recorded".
                 super::domain::isi::ensure_account_controller_policy(
                     &state_transaction.world,
                     &effect.account_id,

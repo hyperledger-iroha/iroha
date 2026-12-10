@@ -1164,8 +1164,14 @@ mod contract_address_tests {
                 .parse()
                 .expect("pinned contract address");
         assert_eq!(
-            hex::encode(address.subject_id().expect_single_signatory().to_bytes().1),
-            "c19d0326bf14cb44e4e11d5c561f5f69367c305e2bc3ee29086b49aa07df3a55"
+            address.subject_id(),
+            AccountId::new(
+                iroha_crypto::PublicKey::from_hex(
+                    iroha_crypto::Algorithm::Ed25519,
+                    "c19d0326bf14cb44e4e11d5c561f5f69367c305e2bc3ee29086b49aa07df3a55"
+                )
+                .expect("pinned subject key")
+            )
         );
     }
     #[test]

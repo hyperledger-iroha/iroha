@@ -394,19 +394,28 @@ pub(super) fn validate_authority(
     account: &AccountId,
     key_pair: &KeyPair,
 ) -> core::result::Result<AccountSigningCapability, AuthorityContextError> {
-    match account.controller() {
-        AccountController::Single(account_key) => {
-            if account_key != key_pair.public_key() {
-                return Err(AuthorityContextError::AccountSigningKeyMismatch);
-            }
+    match account.class() {
+        // The key must be the account's single key (`AccountId::new(key) ==
+        // account`, `specs/account_id_commitment.md` section 6.2). A protocol
+        // account never signs, so no key binds it.
+        iroha_data_model::account::AccountClass::SingleKey
+        | iroha_data_model::account::AccountClass::Protocol => {
+            account
+                .bind_signer_key(key_pair.public_key())
+                .map_err(|_| AuthorityContextError::AccountSigningKeyMismatch)?;
             Ok(AccountSigningCapability::Direct)
         }
-        AccountController::Multisig(policy) => {
-            if !policy
-                .members()
-                .iter()
-                .any(|member| member.public_key() == key_pair.public_key())
-            {
+        iroha_data_model::account::AccountClass::Multisig => {
+            // TODO(account-id cutover): an ID no longer carries its policy. The
+            // builder then takes the multisig policy the caller holds, binds it
+            // with `account.bind_signer_policy(Some(&policy))` and checks the
+            // membership against that policy.
+            if !account.multisig_policy().is_some_and(|policy| {
+                policy
+                    .members()
+                    .iter()
+                    .any(|member| member.public_key() == key_pair.public_key())
+            }) {
                 return Err(AuthorityContextError::AccountSigningKeyNotMultisigMember);
             }
             Ok(AccountSigningCapability::MultisigMember)

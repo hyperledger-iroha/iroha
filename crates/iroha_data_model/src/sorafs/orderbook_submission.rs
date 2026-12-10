@@ -398,14 +398,14 @@ fn require_owner_authority(
     if owner.subject_id() != transaction.authority().subject_id() {
         return Err(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch);
     }
-    let public_key = transaction
+    if transaction
         .authority()
-        .try_signatory()
-        .ok_or(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch)?;
-    let (algorithm, bytes) = public_key
-        .try_to_bytes()
-        .map_err(|_| SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch)?;
-    if algorithm != Algorithm::Ed25519 || bytes != signature.public_key.as_slice() {
+        .bind_signer_witness(crate::account::AuthorityWitnessRef::Single {
+            algorithm: Algorithm::Ed25519,
+            key: &signature.public_key,
+        })
+        .is_err()
+    {
         return Err(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch);
     }
     Ok(())

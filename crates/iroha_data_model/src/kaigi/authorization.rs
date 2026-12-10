@@ -245,9 +245,14 @@ mod tests {
     use iroha_model_base::name::Name;
     use std::str::FromStr;
 
+    fn account_key(seed: u8) -> iroha_crypto::PublicKey {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    }
+
     fn account(seed: u8) -> AccountId {
-        let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-        AccountId::new(pair.public_key().clone())
+        AccountId::new(account_key(seed))
     }
 
     fn network(seed: u8) -> NetworkId {
@@ -541,9 +546,7 @@ mod tests {
     #[test]
     fn account_identity_binds_full_multisig_policy_and_controller() {
         let members: Vec<_> = (1..=24)
-            .map(|seed| {
-                MultisigMember::new(account(seed).expect_single_signatory().clone(), 1).unwrap()
-            })
+            .map(|seed| MultisigMember::new(account_key(seed), 1).unwrap())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let original = AccountId::new_multisig(policy.clone());
@@ -572,17 +575,12 @@ mod tests {
             kaigi_account_identity_v1(&threshold).unwrap()
         );
         let mut changed_members = policy.members().to_vec();
-        *changed_members.last_mut().unwrap() =
-            MultisigMember::new(account(99).expect_single_signatory().clone(), 1).unwrap();
+        *changed_members.last_mut().unwrap() = MultisigMember::new(account_key(99), 1).unwrap();
         let member = AccountId::new_multisig(MultisigPolicy::new(2, changed_members).unwrap());
         assert_ne!(original_digest, kaigi_account_identity_v1(&member).unwrap());
         let single = account(1);
         let multisig = AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![MultisigMember::new(single.expect_single_signatory().clone(), 1).unwrap()],
-            )
-            .unwrap(),
+            MultisigPolicy::new(1, vec![MultisigMember::new(account_key(1), 1).unwrap()]).unwrap(),
         );
         assert_ne!(
             kaigi_account_identity_v1(&single).unwrap(),

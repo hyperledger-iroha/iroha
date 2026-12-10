@@ -170,7 +170,7 @@ impl AccountId {
     /// accessor then checks its carried key with [`Self::bind_signer_key`].
     pub(crate) fn embedded_signer_key(&self) -> Result<&PublicKey, SignerKeyError> {
         self.try_signatory()
-            .ok_or(SignerKeyError::NotSingleKey(self.class()))
+            .ok_or_else(|| SignerKeyError::NotSingleKey(self.class()))
     }
 
     /// The key embedded in a single-key ID as algorithm-tagged bytes, checked

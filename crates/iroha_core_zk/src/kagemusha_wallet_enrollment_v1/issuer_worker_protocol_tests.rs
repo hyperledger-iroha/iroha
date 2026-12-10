@@ -103,6 +103,8 @@ fn preparation_retains_exact_account_owner_and_rejects_changed_subjects() {
     for apple in [false, true] {
         let request = fixture(apple);
         let selected = dispatch(&request.request);
+        let owner = fixture_account_key();
+        assert_eq!(selected.account, AccountId::new(owner.public_key().clone()));
         let preparation = &request.preparation;
         let value = decode(preparation.original(), 16 * 1024).unwrap();
         assert_eq!(preparation.configuration(), [7; 32]);
@@ -118,7 +120,7 @@ fn preparation_retains_exact_account_owner_and_rejects_changed_subjects() {
             digest(&value, "account_owner_public_hex")
                 .unwrap()
                 .as_slice(),
-            selected.account.try_signatory().unwrap().to_bytes().1
+            owner.public_key().to_bytes().1
         );
         assert_eq!(
             digest(&value, "operation_id").unwrap(),

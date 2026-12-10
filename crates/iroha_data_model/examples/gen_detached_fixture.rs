@@ -90,9 +90,12 @@ fn main() {
         HashOf::new(&payload).as_ref(),
     )
     .expect("placeholder signature");
+    // The scaffold names the authority's key; its placeholder signature is
+    // replaced below and is never verified.
     let scaffold = TransactionBuilder::from_payload(payload)
         .expect("valid exact payload")
-        .build_with_signature(placeholder_signature);
+        .try_build_with_signature(placeholder_signature, authority_keypair.public_key())
+        .expect("the authority's own key");
     let scaffold_bytes = scaffold.encode_versioned();
     let payload_hash = HashOf::new(scaffold.payload());
     let signature = Signature::try_new(authority_keypair.private_key(), payload_hash.as_ref())
@@ -100,7 +103,8 @@ fn main() {
     let payload_bytes = norito::codec::encode_adaptive(scaffold.payload());
     let signed = TransactionBuilder::decode_payload(&payload_bytes)
         .expect("decode payload")
-        .build_with_signature(signature.clone());
+        .try_build_with_signature(signature.clone(), authority_keypair.public_key())
+        .expect("the authority's own key");
     signed.verify_signature().expect("final signature");
     println!("authority={authority}");
     println!("scaffold_b64={}", STANDARD.encode(scaffold_bytes));

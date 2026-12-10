@@ -82,3 +82,19 @@ impl HttpTransport for GatedTransport {
         })
     }
 }
+
+/// Rebind `client` to a one-member multisig account that its own key joins.
+///
+/// The key binds the context as a member, but it is not the account's single
+/// key, so every direct-signer operation refuses it
+/// (`specs/account_id_commitment.md` section 6.2).
+pub(super) fn multisig_member_context(client: &super::Client) -> super::Client {
+    use iroha_data_model::account::{AccountId, MultisigMember, MultisigPolicy};
+    let mut builder = client.to_builder();
+    let member = MultisigMember::new(builder.key_pair.public_key().clone(), 1)
+        .expect("valid multisig member");
+    builder.account = AccountId::new_multisig(
+        MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
+    );
+    builder.build().expect("a member key binds the multisig context")
+}

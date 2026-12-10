@@ -627,35 +627,67 @@ pub(crate) fn validate_sealed_commitment_stateless(
             },
         ));
     }
-    let permitted =
-        |key: &iroha_crypto::PublicKey| -> Result<iroha_crypto::Algorithm, AcceptTransactionFail> {
-            let algorithm = key.try_algorithm().map_err(|error| {
-                AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                    reason: format!("sealed commitment authority key is malformed: {error}"),
-                })
-            })?;
-            if !admission_policy.allows(algorithm) {
+    let admitted = |algorithm: iroha_crypto::Algorithm| -> Result<iroha_crypto::Algorithm, AcceptTransactionFail> {
+        if !admission_policy.allows(algorithm) {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "sealed commitment signing algorithm {algorithm} is not permitted by the committed crypto admission policy"
+                    ),
+                },
+            ));
+        }
+        Ok(algorithm)
+    };
+    let malformed = |error: &dyn core::fmt::Display| {
+        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+            reason: format!("sealed commitment authority key is malformed: {error}"),
+        })
+    };
+    // The authority key is read through its section 6.2 accessor, which checks the class, the
+    // key's structure and its binding before any decoding (`specs/account_id_commitment.md`
+    // section 5.6).
+    match commitment.authority_key() {
+        Ok(witness) => {
+            let iroha_data_model::account::AuthorityWitnessRef::Single { algorithm, .. } = witness
+            else {
+                // `authority_key` returns a single-key view only.
                 return Err(AcceptTransactionFail::TransactionLimit(
                     TransactionLimitError {
-                        reason: format!(
-                            "sealed commitment signing algorithm {algorithm} is not permitted by the committed crypto admission policy"
-                        ),
+                        reason: "sealed commitment carrier does not support multisig signatures"
+                            .into(),
                     },
                 ));
-            }
-            Ok(algorithm)
-        };
-    match payload.authority.controller() {
-        iroha_data_model::account::AccountController::Single(key) => {
-            permitted(key)?
+            };
+            admitted(algorithm)?
                 .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                 .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
+            // Decoding the admitted key costs one key decode that the signature check below
+            // repeats until the cutover, when `verify_signature` verifies under this key.
+            witness.single_public_key().map_err(|error| match error {
+                iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
+                    AcceptTransactionFail::CryptoImplementationUnavailable(original)
+                }
+                error => malformed(&error),
+            })?;
         }
-        iroha_data_model::account::AccountController::Multisig(controller) => {
-            // Check every original member before the completed unsupported-envelope verdict.
-            // This carrier contains a single signature and grants no multisig threshold authority.
-            for member in controller.members() {
-                permitted(member.public_key())?;
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            // TODO(account-id cutover): refuse a multisig authority by its class
+            // (`UnsupportedMultisigAuthority`) and a protocol one with `ProtocolAuthority`,
+            // before any member is read. Until then every embedded member is checked before
+            // the unsupported-envelope verdict, as before. This carrier contains a single
+            // signature and grants no multisig threshold authority.
+            if let iroha_data_model::account::AccountController::Multisig(controller) =
+                payload.authority.controller()
+            {
+                for member in controller.members() {
+                    admitted(
+                        member
+                            .public_key()
+                            .try_algorithm()
+                            .map_err(|error| malformed(&error))?,
+                    )?;
+                }
             }
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
@@ -663,6 +695,13 @@ pub(crate) fn validate_sealed_commitment_stateless(
                 },
             ));
         }
+        // TODO(account-id cutover): `MalformedAuthorityWitness` and `AuthorityWitnessMismatch`
+        // for carried bytes. Until then the bytes are the embedded key's: a decoded key is
+        // always well formed and a wiped one cannot be encoded to sign, so neither occurs.
+        Err(
+            error @ (iroha_data_model::account::SignerKeyError::MalformedKey
+            | iroha_data_model::account::SignerKeyError::KeyMismatch),
+        ) => return Err(malformed(&error)),
     }
     commitment.verify_signature().map_err(|err| match err {
         TransactionSignatureError::UnsupportedImplementation(original) => {
@@ -1685,6 +1724,12 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn parsed_single_ed25519_key(
         tx: &SignedTransaction,
     ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
+        // network, gossip, a block, genesis or JSON can produce one, and no production code
+        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
+        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
+        // can. After the account-ID cutover the state cannot exist: the witness is a real
+        // transaction field.
         let iroha_data_model::account::AuthorityWitnessRef::Single {
             algorithm: iroha_crypto::Algorithm::Ed25519,
             key: public_key,
@@ -1880,6 +1925,8 @@ impl<'tx> AcceptedTransaction<'tx> {
         Ok(())
     }
     fn has_single_ed25519_signature(tx: &SignedTransaction) -> bool {
+        // A wiped authority key would panic here as in `parsed_single_ed25519_key`, whose
+        // note says why no transaction reaches admission with one.
         matches!(
             tx.authority_witness(),
             iroha_data_model::account::AuthorityWitnessRef::Single {
@@ -1947,6 +1994,12 @@ impl<'tx> AcceptedTransaction<'tx> {
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<(), AcceptTransactionFail> {
         let signature = tx.signature().clone();
+        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
+        // network, gossip, a block, genesis or JSON can produce one, and no production code
+        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
+        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
+        // can. After the account-ID cutover the state cannot exist: the witness is a real
+        // transaction field.
         match tx.authority_witness() {
             iroha_data_model::account::AuthorityWitnessRef::Single {
                 algorithm: algo, ..
@@ -6717,13 +6770,9 @@ pub mod tests {
         let domain = Domain::new(domain_id.clone()).build(&authority_id);
         let account = new_account_in_domain(&authority_id, &domain_id).build(&authority_id);
         let mut world = World::with([domain], [account], []);
-        let role_id: RoleId = format!(
-            "MULTISIG_SIGNATORY/{}/{}",
-            domain_id,
-            keypair.public_key()
-        )
-        .parse()
-        .expect("static multisig role must parse");
+        let role_id: RoleId = format!("MULTISIG_SIGNATORY/{}/{}", domain_id, keypair.public_key())
+            .parse()
+            .expect("static multisig role must parse");
         let role = Role {
             id: role_id.clone(),
             permissions: Permissions::new(),
@@ -7896,8 +7945,8 @@ pub mod tests {
             )
             .with_instructions([Log::new(Level::INFO, "witness signing policy".into())])
         };
-        let single = build(AccountId::new(secp256k1.public_key().clone()))
-            .sign(secp256k1.private_key());
+        let single =
+            build(AccountId::new(secp256k1.public_key().clone())).sign(secp256k1.private_key());
         let policy = MultisigPolicy::new(
             1,
             vec![
@@ -7940,8 +7989,8 @@ pub mod tests {
             }
         }
         // Only a single Ed25519 witness with an Ed25519-length signature takes the fast path.
-        let ed25519_single = build(AccountId::new(ed25519.public_key().clone()))
-            .sign(ed25519.private_key());
+        let ed25519_single =
+            build(AccountId::new(ed25519.public_key().clone())).sign(ed25519.private_key());
         assert!(AcceptedTransaction::has_single_ed25519_signature(
             &ed25519_single
         ));
@@ -12659,6 +12708,77 @@ pub mod tests {
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
+    }
+    #[test]
+    fn sealed_commitment_reads_the_authority_key_and_keeps_its_refusal_messages() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let ed25519 = checked_fixture_keypair(vec![0x55; 32], Algorithm::Ed25519);
+        let secp256k1 = checked_fixture_keypair(vec![0x56; 32], Algorithm::Secp256k1);
+        let limits = TransactionParameters::default();
+        let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let both =
+            CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1]).unwrap();
+        let sealed = |authority: AccountId, signer: &KeyPair| {
+            SignedSealedTransactionCommitment::sign(
+                SealedTransactionCommitmentPayload::new(
+                    test_network_id(),
+                    authority,
+                    Hash::new(b"sealed authority key"),
+                    2,
+                    9,
+                    None,
+                ),
+                signer.private_key(),
+            )
+        };
+        let refusal = |commitment: &SignedSealedTransactionCommitment,
+                       policy: &CryptoAdmissionPolicyV1| {
+            match validate_sealed_commitment_stateless(
+                commitment,
+                &test_network_id(),
+                limits,
+                policy,
+            ) {
+                Err(AcceptTransactionFail::TransactionLimit(error)) => error.reason,
+                other => panic!("expected a transaction limit refusal, got {other:?}"),
+            }
+        };
+        let not_permitted = format!(
+            "sealed commitment signing algorithm {} is not permitted by the committed crypto admission policy",
+            Algorithm::Secp256k1
+        );
+        // A single-key authority: the accessor's key is admitted, decoded and then verified.
+        let single = sealed(AccountId::new(ed25519.public_key().clone()), &ed25519);
+        assert_eq!(
+            single
+                .authority_key()
+                .expect("a single-key authority has a key")
+                .single_public_key()
+                .expect("the bound key decodes"),
+            *ed25519.public_key()
+        );
+        validate_sealed_commitment_stateless(&single, &test_network_id(), limits, &ed25519_only)
+            .expect("an admitted single-key authority is accepted");
+        let secp_single = sealed(AccountId::new(secp256k1.public_key().clone()), &secp256k1);
+        assert_eq!(refusal(&secp_single, &ed25519_only), not_permitted);
+        // A multisig authority: every member's algorithm is checked before the carrier refuses
+        // the multisig authority.
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(ed25519.public_key().clone(), 1).unwrap(),
+                    MultisigMember::new(secp256k1.public_key().clone(), 1).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        let multisig = sealed(multisig, &ed25519);
+        assert_eq!(refusal(&multisig, &ed25519_only), not_permitted);
+        assert_eq!(
+            refusal(&multisig, &both),
+            "sealed commitment carrier does not support multisig signatures"
+        );
     }
     #[test]
     fn sealed_commitment_requires_original_policy_before_real_signature_verification() {

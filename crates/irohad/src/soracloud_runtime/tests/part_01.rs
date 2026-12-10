@@ -1,6 +1,6 @@
 fn canonical_inrou_test_peer_id() -> &'static str {
     static PEER_ID: OnceLock<String> = OnceLock::new();
-    PEER_ID.get_or_init(|| ALICE_ID.expect_single_signatory().to_string())
+    PEER_ID.get_or_init(|| iroha_test_samples::ALICE_KEYPAIR.public_key().to_string())
 }
 
 fn assert_eyre_error_contains(error: &eyre::Report, expected: &str) {
@@ -1013,7 +1013,7 @@ fn portable_vm_bundle_block_stage_failure_preserves_published_file() -> Result<(
         (&payload[..], Hash::new(&padded), u64::MAX),
     ] {
         fs::write(&cache_path, bytes)?;
-        let _rejection =
+        let _rejected =
             stage_portable_vm_bundle_block_device(&materialization_dir, &cache_path, hash, limit)
                 .expect_err("a rejected input must not replace the published block");
         assert_eq!(fs::read(&published)?, b"previous block");

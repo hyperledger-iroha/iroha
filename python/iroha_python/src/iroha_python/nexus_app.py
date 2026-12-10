@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Un
 from .address import (
     AccountAddress,
     AccountAddressError,
-    i105_discriminant_from_sentinel,
     normalize_i105_discriminant,
 )
 from .address import (
@@ -88,12 +87,8 @@ def _strict_exact_i105_account_id(value: Any, context: str) -> str:
     if not isinstance(value, str) or not value or value.strip() != value or "@" in value:
         raise ValueError(f"{context} must be an exact canonical I105 account id")
     try:
-        discriminant = i105_discriminant_from_sentinel(value)
-        if discriminant is None:
-            raise AccountAddressError("missing canonical I105 sentinel")
-        address = AccountAddress.parse_encoded(value, expected_discriminant=discriminant)
-        if address.to_i105(discriminant) != value:
-            raise AccountAddressError("noncanonical I105 spelling")
+        # Exact canonical spelling under the chain the literal carries.
+        AccountAddress.parse_encoded(value)
     except AccountAddressError as error:
         raise ValueError(
             f"{context} must be an exact canonical I105 account id"

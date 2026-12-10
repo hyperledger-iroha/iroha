@@ -12,7 +12,7 @@ use super::{
 };
 use iroha_crypto::{Signature, SignatureOf};
 use iroha_data_model::{
-    account::{AccountController, AccountId},
+    account::{AccountClass, AccountId},
     musubi::{
         MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1,
         MusubiProviderBundleVerificationApprovalV1, MusubiProviderBundleVerificationAttestationV1,
@@ -133,9 +133,17 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
                 return Err(ExternalSoftwareSignerAdapterErrorV1::QualificationChanged);
             }
         }
-        let required = match signer.controller() {
-            AccountController::Single(_) => 1,
-            AccountController::Multisig(policy) => u32::from(policy.threshold()),
+        let required = match signer.class() {
+            AccountClass::SingleKey => 1,
+            // TODO(account-id cutover): the threshold comes from the purpose
+            // binding's `completion_signer_controller` field, bound with
+            // `bind_signer_policy`; until then the account ID embeds it.
+            AccountClass::Multisig => signer
+                .multisig_policy()
+                .map(|policy| u32::from(policy.threshold()))
+                .ok_or_else(invalid)?,
+            // `member_weight` gives a protocol account no approval weight.
+            AccountClass::Protocol => return Err(invalid()),
         };
         if weight < required {
             return Err(invalid());

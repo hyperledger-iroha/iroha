@@ -29,15 +29,21 @@ fn test_state() -> State {
     let query = LiveQueryStore::start_test();
     State::new_for_testing(World::default(), kura, query)
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("identifier fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("identifier fixture key generation should succeed")
 }
 fn checked_account_id() -> AccountId {
     AccountId::new(checked_keypair().public_key().clone())
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(
+        checked_keypair().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
 }
 fn checked_signature_of<T: norito::codec::Encode>(
     private_key: &PrivateKey,

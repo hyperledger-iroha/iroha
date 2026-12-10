@@ -1752,7 +1752,11 @@ fn append_leakage_identity_needles(
         needles,
         account_canary,
         "account_public_key_bytes",
-        account.expect_single_signatory().to_bytes().1.to_vec(),
+        leakage_canary_keypair(variant)?
+            .public_key()
+            .to_bytes()
+            .1
+            .to_vec(),
     );
     push_leakage_canary_needle(
         needles,

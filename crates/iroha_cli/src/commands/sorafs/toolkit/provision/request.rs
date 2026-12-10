@@ -5,7 +5,8 @@ use eyre::{Result, ensure, eyre};
 use iroha::{
     client::{
         canonical_network_request_signature_message, canonical_request_account_header_value,
-        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
     },
     http::Method,
 };
@@ -222,6 +223,12 @@ fn sign(
             canonical_request_timestamp_header_value(timestamp_ms)?,
         ),
         ("X-Iroha-Nonce".into(), nonce.to_owned()),
+        // The authority is the credential's single-key account, so it names that key
+        // (`specs/account_id_commitment.md` section 6.3).
+        (
+            "X-Iroha-Public-Key".into(),
+            canonical_request_public_key_header_value(&public)?,
+        ),
     ]);
     if !matches!(request.action.as_str(), "status") {
         headers.insert("Content-Type".into(), "application/json".into());
@@ -291,6 +298,10 @@ mod tests {
         signature
             .verify(key.public_key(), &message)
             .expect("SDK verification");
+        assert_eq!(
+            receipt.headers["X-Iroha-Public-Key"],
+            canonical_request_public_key_header_value(key.public_key()).expect("key header")
+        );
         assert_eq!(
             receipt.headers["Idempotency-Key"],
             hex::encode(request_idempotency_binding("stage", url.path(), body))

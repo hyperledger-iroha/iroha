@@ -55,6 +55,38 @@ fn source_signature_borrows_the_original_intent_and_refuses_substitution() {
 }
 
 #[test]
+fn source_signature_requires_a_single_key_authority_and_witness() {
+    let member =
+        iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519).unwrap();
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(member.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let authority = AccountId::new_multisig(policy.clone());
+    let multisig = TransactionBuilder::new(
+        iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"carrier-fee-test")),
+        ),
+        authority,
+        FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(8_000_000)),
+    )
+    .with_executable(Executable::from(vec![envelope()]))
+    .sign_multisig_with_policy(&policy, [member.private_key()]);
+    multisig.verify_signature().unwrap();
+    assert!(matches!(
+        multisig.authority_witness(),
+        iroha_data_model::account::AuthorityWitnessRef::Multisig(_)
+    ));
+    assert!(matches!(
+        verify_source_signature(&multisig),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+}
+
+#[test]
 fn valid_signature_cannot_authorize_retired_fee_metadata() {
     let mut metadata = iroha_model_base::metadata::Metadata::default();
     metadata.insert(
@@ -76,7 +108,7 @@ fn valid_signature_cannot_authorize_retired_fee_metadata() {
     let hash = iroha_crypto::HashOf::try_new(original.payload()).unwrap();
     iroha_crypto::verify_signature_borrowed(
         &original.signature().0,
-        ALICE_ID.try_signatory().unwrap(),
+        ALICE_KEYPAIR.public_key(),
         hash.as_ref(),
     )
     .unwrap();
@@ -91,7 +123,7 @@ fn selected_carrier_quotes_signed_vm_exposure_without_changing_native_metering()
     let world = carrier_world();
     let gas = crate::gas::DEFAULT_ZK_GAS;
     let carrier = signed(Executable::from(vec![envelope()]), Some(8_000_000));
-    let quote = fee_bound(&world.view(), carrier.payload(), &gas).unwrap();
+    let quote = fee_bound(&world.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap();
     assert_eq!((quote.1, quote.2), (1, 8_000_000));
     assert_eq!(
         quote.0,
@@ -106,13 +138,13 @@ fn selected_carrier_quotes_signed_vm_exposure_without_changing_native_metering()
         Some(8_000_000),
     );
     assert_eq!(
-        fee_bound(&world.view(), native.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(native.payload(), &gas).unwrap()
+        fee_bound(&world.view(), FeeQuoteSubject::Signed(&native), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&native), &gas).unwrap()
     );
     let baseline = World::new();
     assert_eq!(
-        fee_bound(&baseline.view(), carrier.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(carrier.payload(), &gas).unwrap()
+        fee_bound(&baseline.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&carrier), &gas).unwrap()
     );
 }
 
@@ -122,13 +154,13 @@ fn selected_carrier_requires_a_signed_limit_while_native_no_limit_is_unchanged()
     let gas = crate::gas::DEFAULT_ZK_GAS;
     let carrier = signed(Executable::from(vec![envelope()]), None);
     assert!(matches!(
-        fee_bound(&world.view(), carrier.payload(), &gas),
+        fee_bound(&world.view(), FeeQuoteSubject::Signed(&carrier), &gas),
         Err(ExecutionAttemptError::Rejected(_))
     ));
     let baseline = World::new();
     assert_eq!(
-        fee_bound(&baseline.view(), carrier.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(carrier.payload(), &gas).unwrap()
+        fee_bound(&baseline.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&carrier), &gas).unwrap()
     );
 }
 
@@ -138,7 +170,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     let carrier = signed(Executable::from(vec![envelope()]), Some(8_000_000));
     let expected = fee_bound(
         &world.view(),
-        carrier.payload(),
+        FeeQuoteSubject::Signed(&carrier),
         &crate::gas::DEFAULT_ZK_GAS,
     )
     .unwrap();
@@ -150,7 +182,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     let quote = norito::with_decode_limits_scope(limits, || {
         fee_bound(
             &world.view(),
-            carrier.payload(),
+            FeeQuoteSubject::Signed(&carrier),
             &crate::gas::DEFAULT_ZK_GAS,
         )
     });
@@ -160,7 +192,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     assert_eq!(
         fee_bound(
             &world.view(),
-            carrier.payload(),
+            FeeQuoteSubject::Signed(&carrier),
             &crate::gas::DEFAULT_ZK_GAS
         )
         .unwrap()

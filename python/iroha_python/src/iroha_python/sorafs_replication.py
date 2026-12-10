@@ -10,7 +10,7 @@ from typing import Any, Mapping, Union
 
 from norito.crc64 import crc64 as _crc64
 
-from .address import AccountAddress, AccountAddressError, i105_discriminant_from_sentinel
+from .address import AccountAddress, AccountAddressError
 
 SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BYTES_V1 = 1024 * 1024
 _MAX_PAYLOAD_BASE64_CHARS_V1 = (
@@ -206,12 +206,8 @@ def _canonical_account_id(value: Any, field: str) -> str:
     if any(character.isspace() for character in value):
         raise ValueError(f"{field} must be an exact canonical I105 account id")
     try:
-        discriminant = i105_discriminant_from_sentinel(value)
-        if discriminant is None:
-            raise AccountAddressError("missing canonical I105 sentinel")
-        address = AccountAddress.parse_encoded(value, expected_discriminant=discriminant)
-        if address.to_i105(discriminant) != value:
-            raise AccountAddressError("noncanonical I105 spelling")
+        # Exact canonical spelling under the chain the literal carries.
+        AccountAddress.parse_encoded(value)
     except AccountAddressError as error:
         raise ValueError(
             f"{field} must be an exact canonical I105 account id"

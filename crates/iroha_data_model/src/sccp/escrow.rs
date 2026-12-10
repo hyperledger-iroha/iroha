@@ -126,10 +126,7 @@ mod tests {
     fn escrow_key_is_ed25519_and_network_helper_matches() {
         let id = network_id(3);
         let escrow = sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, "xor");
-        let controller = escrow
-            .try_signatory()
-            .expect("escrow is a single-key account");
-        assert_eq!(controller.algorithm(), Algorithm::Ed25519);
+        assert_eq!(escrow.single_key_algorithm(), Ok(Algorithm::Ed25519));
         assert_eq!(
             sccp_xor_route_escrow_account_id_v1(&id, SccpNetworkV1::TonMainnet),
             Some(escrow)

@@ -288,6 +288,7 @@ isi "iroha.sorafs.v1.provider_admission.initialize" where
     "crates/iroha_core/src/smartcontracts/isi/sorafs_provider_admission.rs::fn apply_inner(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::pub(super) fn apply_governed_provider_owner_action(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::fn grant_repair_worker_permission(",
+    "crates/iroha_core/src/state.rs::pub fn add_account_permission(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::fn refresh_provider_musubi_locations("]
   model := Initialize.exec
   characterization := [Initialize.ok_iff]

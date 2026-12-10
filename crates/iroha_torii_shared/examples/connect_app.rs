@@ -166,6 +166,10 @@ async fn run_connect_app() -> anyhow::Result<()> {
         anyhow::bail!("expected the one-shot wallet Approve control");
     };
     let account = AccountId::parse_encoded(&account_id)?;
+    // TODO(account-id cutover): take the key from the Approve frame's
+    // `account_public_key` and check `account.bind_signer_key(&key)` after the
+    // single-key class check (`specs/account_id_commitment.md` section 6.4);
+    // an ID no longer yields its key.
     let signatory = account
         .try_signatory()
         .ok_or_else(|| anyhow::anyhow!("Connect demo requires a single-key account"))?;

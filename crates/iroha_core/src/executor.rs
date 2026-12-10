@@ -4672,14 +4672,59 @@ pub(crate) fn compute_nexus_fee_amount(
     }
     Ok(fee)
 }
+/// The per-byte Nexus fee basis of a signed transaction
+/// (`specs/account_id_commitment.md` section 5.8).
+///
+/// Fee admission, the execution fee meter, settlement and the Nexus fee receipt all bill this one
+/// number. The primary signature and the multisig bundle are not billed per byte.
+///
+/// TODO(account-id cutover): add the canonical Norito length of the transaction's
+/// `authority_witness`. Until then the witness is the controller embedded in the payload's
+/// authority, which the payload's canonical frame length already counts, so this is that length.
+///
+/// # Errors
+/// Propagates the Norito error when the payload cannot be measured.
+pub(crate) fn fee_metered_bytes(transaction: &SignedTransaction) -> Result<usize, norito::Error> {
+    norito::canonical_frame_len(transaction.payload())
+}
+/// The transaction a Nexus fee quote measures.
+#[derive(Clone, Copy)]
+pub(crate) enum FeeQuoteSubject<'a> {
+    /// A signed transaction, billed per byte by [`fee_metered_bytes`].
+    Signed(&'a SignedTransaction),
+    /// An unsigned draft payload, quoted before it is signed.
+    Draft(&'a TransactionPayload),
+}
+impl<'a> FeeQuoteSubject<'a> {
+    /// The payload whose instructions, fee intent and authority the quote reads.
+    pub(crate) fn payload(self) -> &'a TransactionPayload {
+        match self {
+            Self::Signed(transaction) => transaction.payload(),
+            Self::Draft(payload) => payload,
+        }
+    }
+    /// The per-byte fee basis.
+    ///
+    /// TODO(account-id cutover): a draft carries no witness yet, so from the cutover its
+    /// payload length is less than [`fee_metered_bytes`] of the signed transaction. Draft quotes
+    /// must then add the length of the witness the signer will attach (supplied by the caller),
+    /// or strict admission refuses a transaction whose charge limits were quoted from its draft.
+    pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
+        match self {
+            Self::Signed(transaction) => fee_metered_bytes(transaction),
+            Self::Draft(payload) => norito::canonical_frame_len(payload),
+        }
+    }
+}
 fn fee_bound_for_admission_payload(
-    payload: &TransactionPayload,
+    subject: FeeQuoteSubject<'_>,
     zk_gas: &ConfidentialGas,
 ) -> Result<
     (usize, usize, u64),
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
-    let tx_bytes_len = norito::canonical_frame_len(payload).map_err(|err| {
+    let payload = subject.payload();
+    let tx_bytes_len = subject.metered_bytes().map_err(|err| {
         NexusFeeAdmissionError::ConfigInvalid(format!(
             "failed to encode transaction for fee metering: {err}"
         ))
@@ -4757,7 +4802,7 @@ fn fee_bound_for_admission(
     (usize, usize, u64),
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
-    generic_carrier::fee_bound(world, transaction.payload(), zk_gas)
+    generic_carrier::fee_bound(world, FeeQuoteSubject::Signed(transaction), zk_gas)
 }
 fn pipeline_gas_component_enabled(fees: &RootFeePolicy, pipeline: &Pipeline) -> bool {
     !pipeline.gas.accepted_assets.is_empty() && fees.per_gas_unit_fee.is_zero()
@@ -4910,7 +4955,7 @@ fn evaluate_nexus_fee_admission_payload(
     captured_fees: &RootFeePolicy,
     pipeline: &Pipeline,
     zk_gas: &ConfidentialGas,
-    payload: &TransactionPayload,
+    subject: FeeQuoteSubject<'_>,
     observation_time_ms: u64,
     next_block_height: u64,
     route_dataspace_id: Option<DataSpaceId>,
@@ -4919,6 +4964,7 @@ fn evaluate_nexus_fee_admission_payload(
     FeeAdmissionQuote,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    let payload = subject.payload();
     let fees = root_fees::effective(world, captured_fees)?;
     let private_fee_scope = fees.private_scope(route_dataspace_id)?;
     // TODO: Private sponsorship needs vaults with exact dataspace custody. Public
@@ -4930,7 +4976,7 @@ fn evaluate_nexus_fee_admission_payload(
         .into());
     }
     let (tx_bytes_len, instruction_count, gas_used) =
-        generic_carrier::fee_bound(world, payload, zk_gas)?;
+        generic_carrier::fee_bound(world, subject, zk_gas)?;
     let mut charges = Vec::with_capacity(2);
     let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
@@ -5042,10 +5088,11 @@ fn evaluate_nexus_fee_admission_payload(
 }
 /// Quote and validate the exact fee funding source for a canonical unsigned draft.
 ///
-/// The fee byte component is measured over the canonical [`TransactionPayload`] encoding, so this
-/// result remains identical after the payload is signed. The supplied intent must already contain
-/// adequate signature-bound charge limits. Protocol and successful-claim exemptions return an
-/// accepted zero-component quote because execution skips the same exact signed payloads.
+/// The fee byte component is measured over the canonical [`TransactionPayload`] encoding, which
+/// until the account-ID cutover equals the [`fee_metered_bytes`] of the signed transaction, so
+/// this result remains identical after the payload is signed. The supplied intent must already
+/// contain adequate signature-bound charge limits. Protocol and successful-claim exemptions return
+/// an accepted zero-component quote because execution skips the same exact signed payloads.
 /// `sccp_committed_time_ms` must come from the same original committed source as `world`
 /// ([`crate::smartcontracts::isi::sccp::hold::committed_time_ms`]); it is distinct from the
 /// fee observation horizon. `None` represents an empty predecessor and cannot expire a pause.
@@ -5070,6 +5117,36 @@ pub fn quote_nexus_fee_admission_payload(
     FeeAdmissionQuote,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    quote_nexus_fee_admission_subject(
+        world,
+        nexus,
+        pipeline,
+        zk_gas,
+        FeeQuoteSubject::Draft(payload),
+        observation_time_ms,
+        sccp_committed_time_ms,
+        next_block_height,
+        route_dataspace_id,
+    )
+}
+/// Strict fee quote of a draft or signed transaction: the body of
+/// [`quote_nexus_fee_admission_payload`] and [`quote_nexus_fee_admission`].
+#[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
+fn quote_nexus_fee_admission_subject(
+    world: &impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    subject: FeeQuoteSubject<'_>,
+    observation_time_ms: u64,
+    sccp_committed_time_ms: Option<u64>,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+) -> Result<
+    FeeAdmissionQuote,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let payload = subject.payload();
     let fees = root_fees::quote_policy(world)?;
     if fee_exempt_payload(
         world,
@@ -5089,7 +5166,7 @@ pub fn quote_nexus_fee_admission_payload(
         fees,
         pipeline,
         zk_gas,
-        payload,
+        subject,
         observation_time_ms,
         next_block_height,
         route_dataspace_id,
@@ -5200,7 +5277,7 @@ pub fn quote_nexus_fee_admission_draft(
             fees,
             pipeline,
             zk_gas,
-            &candidate,
+            FeeQuoteSubject::Draft(&candidate),
             observation_time_ms,
             next_block_height,
             route_dataspace_id,
@@ -5215,7 +5292,7 @@ pub fn quote_nexus_fee_admission_draft(
                 fees,
                 pipeline,
                 zk_gas,
-                &candidate,
+                FeeQuoteSubject::Draft(&candidate),
                 observation_time_ms,
                 next_block_height,
                 route_dataspace_id,
@@ -5235,8 +5312,9 @@ pub fn quote_nexus_fee_admission_draft(
 }
 /// Quote and validate the fee funding source selected by a signed transaction.
 ///
-/// This is the queue/admission wrapper around
-/// [`quote_nexus_fee_admission_payload`]; signatures do not affect fee bytes.
+/// This is the queue/admission form of [`quote_nexus_fee_admission_payload`]: the same checks on
+/// the transaction payload, with the fee byte component billed by [`fee_metered_bytes`].
+/// Signatures do not affect fee bytes.
 #[allow(clippy::too_many_arguments)] // Separate fee horizon and original SCCP ledger time.
 ///
 /// # Errors
@@ -5256,12 +5334,12 @@ pub fn quote_nexus_fee_admission(
     FeeAdmissionQuote,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
-    quote_nexus_fee_admission_payload(
+    quote_nexus_fee_admission_subject(
         world,
         nexus,
         pipeline,
         zk_gas,
-        transaction.payload(),
+        FeeQuoteSubject::Signed(transaction),
         observation_time_ms,
         sccp_committed_time_ms,
         next_block_height,
@@ -5378,7 +5456,7 @@ pub(crate) fn validate_transaction_fee_admission(
             .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
         &state_transaction.pipeline,
         &state_transaction.zk.gas,
-        transaction.payload(),
+        FeeQuoteSubject::Signed(transaction),
         state_transaction.block_unix_timestamp_ms(),
         state_transaction.block_height(),
         state_transaction.current_dataspace_id,
@@ -5471,7 +5549,7 @@ fn charge_fees_for_applied_overlay(
     if is_initial_genesis_context(state_transaction) {
         return Ok(());
     }
-    let tx_bytes_len = norito::canonical_frame_len(transaction.payload()).map_err(|err| {
+    let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
         ValidationFail::InternalError(format!(
             "failed to encode transaction payload for fee metering: {err}"
         ))
@@ -6367,6 +6445,11 @@ impl Executor {
         origin.validate().ok()?;
         Some(origin)
     }
+    /// Whether `authority` is a single-key Ed25519 account, read from its class and clear curve
+    /// without reading a key.
+    fn is_single_ed25519_authority(authority: &AccountId) -> bool {
+        authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
+    }
     /// Bind only the sole exact external stream-token reputation append, including all signed fields.
     pub(crate) fn direct_stream_token_reputation_payload(
         state_transaction: &StateTransaction<'_, '_>,
@@ -6386,10 +6469,7 @@ impl Executor {
                 .is::<AppendSorafsStreamTokenReputationJournalEntry>()
             || transaction.network_id() != Some(state_transaction.network_id())
             || transaction.multisig_signatures().is_some()
-            || transaction
-                .authority()
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != iroha_crypto::Algorithm::Ed25519)
+            || !Self::is_single_ed25519_authority(transaction.authority())
             || state_transaction.current_network_entrypoint_hash
                 != Some(transaction.hash_as_entrypoint())
             || state_transaction.tx_call_hash
@@ -7865,7 +7945,7 @@ impl Executor {
             transaction.hash()
         };
         state_transaction.current_tx_hash = Some(tx_hash);
-        let tx_bytes_len = norito::canonical_frame_len(transaction.payload()).map_err(|err| {
+        let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
             if generic_carrier {
                 return state_transaction.attempt_error_to_validation_fail(
                     crate::execution_attempt::norito_decode_attempt_error(err, |err| {
@@ -7907,7 +7987,7 @@ impl Executor {
                         .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
                     &state_transaction.pipeline,
                     &state_transaction.zk.gas,
-                    transaction.payload(),
+                    FeeQuoteSubject::Signed(transaction),
                     state_transaction.block_unix_timestamp_ms(),
                     state_transaction.block_height(),
                     state_transaction.current_dataspace_id,
@@ -7935,7 +8015,7 @@ impl Executor {
         // inner instructions execute separately under the multisig account.
         {
             if let Ok(account) = state_transaction.world.account(authority)
-                && account.id().controller().multisig_policy().is_some()
+                && account.id().class() == iroha_data_model::account::AccountClass::Multisig
             {
                 #[cfg(feature = "telemetry")]
                 crate::telemetry::record_social_rejection(

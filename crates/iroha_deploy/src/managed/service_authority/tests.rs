@@ -191,8 +191,8 @@ fn issuer_operator_config_changes_only_signer_and_preserves_manager_peers() {
             .unwrap()
     );
     assert_eq!(
-        config.account.try_signatory(),
-        Some(config.key_pair.public_key())
+        config.account.bind_signer_key(config.key_pair.public_key()),
+        Ok(config.key_pair.public_key())
     );
     assert_ne!(config.account, original.account);
     assert_ne!(config.key_pair, original.key_pair);
@@ -221,11 +221,11 @@ fn issuer_operator_config_changes_only_signer_and_preserves_manager_peers() {
     )
     .unwrap();
     assert_eq!(
-        Some(attester.public_key()),
+        Ok(attester.public_key()),
         authority
             .provider_role(StreamTokenAuthorityRole::CustodyAttester)
             .unwrap()
-            .try_signatory()
+            .bind_signer_key(attester.public_key())
     );
     assert_ne!(attester.public_key(), config.key_pair.public_key());
 }

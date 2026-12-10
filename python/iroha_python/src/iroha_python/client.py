@@ -3076,6 +3076,7 @@ _SORAFS_REPUTATION_CANONICAL_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
     }
 )
@@ -3166,9 +3167,15 @@ def _sorafs_reputation_request_auth(
             ),
         )
 
+    # A witness request is multisig: it names no signing key.
     proof_fields = [
         name
-        for name in ("x-iroha-signature", "x-iroha-timestamp-ms", "x-iroha-nonce")
+        for name in (
+            "x-iroha-signature",
+            "x-iroha-timestamp-ms",
+            "x-iroha-nonce",
+            "x-iroha-public-key",
+        )
         if name in entries
     ]
     if proof_fields:
@@ -13774,6 +13781,7 @@ class ToriiClient(
             body=b"",
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -14137,6 +14145,7 @@ class ToriiClient(
             body=body,
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -18271,6 +18280,7 @@ class ToriiClient(
                 body=current_state_body,
                 timestamp_ms=exact_canonical_auth.timestamp_ms,
                 nonce=exact_canonical_auth.nonce,
+                public_key=exact_canonical_auth.public_key,
             ),
         }
 

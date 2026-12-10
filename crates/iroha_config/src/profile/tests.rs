@@ -309,7 +309,7 @@ fn protocol_custody_account_is_keyless_and_profile_scoped() {
     assert_eq!(
         sora,
         AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            PROTOCOL_CUSTODY_ACCOUNT_DOMAIN,
+            b"iroha:config:profile:protocol-custody:v1",
             &[b"sora-nexus-v1"],
         ))
     );
@@ -341,7 +341,7 @@ fn keyless_role_accounts_are_distinct_and_profile_scoped() {
     assert_eq!(
         keyless_role_account(ProfileId::SoraNexusV1, KeylessRole::BondEscrow),
         AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            KEYLESS_ROLE_ACCOUNT_DOMAIN,
+            b"iroha:config:profile:keyless-role:v1",
             &[b"sora-nexus-v1", b"gov.bond_escrow_account"],
         ))
     );

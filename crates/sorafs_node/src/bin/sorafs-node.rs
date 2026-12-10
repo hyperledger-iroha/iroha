@@ -321,9 +321,11 @@ fn parse_preseed_session_target(value: &str) -> Result<PreseedSessionTargetOptio
         .map_err(|error| format!("invalid --target validator account: {error}"))?
         .to_account_id()
         .map_err(|error| format!("invalid --target validator account: {error}"))?;
-    validator_account_id.try_signatory().ok_or_else(|| {
-        "invalid --target validator account: expected a single-signatory account".to_owned()
-    })?;
+    if validator_account_id.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(
+            "invalid --target validator account: expected a single-signatory account".to_owned(),
+        );
+    }
     let peer_id = fields
         .next()
         .filter(|field| !field.is_empty())
@@ -1988,6 +1990,32 @@ mod tests {
     use super::*;
     use std::fs::File;
     use tempfile::TempDir;
+    #[test]
+    fn preseed_target_requires_a_single_signatory_validator_account() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key = KeyPair::from_seed(vec![0x31; 32], Algorithm::Ed25519);
+        let single = AccountId::new(key.public_key().clone());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        let refusal = "invalid --target validator account: expected a single-signatory account";
+        assert_eq!(
+            parse_preseed_session_target(&format!("{multisig},peer,/data")).err(),
+            Some(refusal.to_owned())
+        );
+        let single_error = parse_preseed_session_target(&format!("{single},peer,/data"))
+            .err()
+            .expect("the peer id is not canonical");
+        assert!(
+            single_error.starts_with("invalid --target peer id"),
+            "{single_error}"
+        );
+    }
     #[test]
     fn exact_preseed_verification_streams_without_access_metadata_writes() {
         use sorafs_car::{CarWriter, InMemoryPayload};

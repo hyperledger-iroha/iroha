@@ -421,9 +421,8 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
         .expect("verify contract artifact");
     let key_pair =
         KeyPair::from_private_key(private_key.0.clone()).expect("derive local deployment key pair");
-    assert_eq!(
-        key_pair.public_key(),
-        authority.expect_single_signatory(),
+    assert!(
+        authority.bind_signer_key(key_pair.public_key()).is_ok(),
         "local deployment key must match authority"
     );
     let hajimari_entrypoint = verified
@@ -1173,7 +1172,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
             overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
             gas: A::Gas {
-                tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+                tech_account_id: defaults::pipeline::gas_tech_account(),
                 accepted_assets: Vec::new(),
                 units_per_gas: Vec::new(),
             },
@@ -1508,13 +1507,10 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            // The streaming identity is Ed25519 only (`StreamingKeyMaterial::new`): a parsed node
-            // configuration always carries an Ed25519 streaming key, so the fixture names the
-            // algorithm instead of taking the default signing algorithm.
+            // Streaming identities sign `KeyUpdate` frames and must be Ed25519.
             key_material: StreamingKeyMaterial::new(
-                KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap_or_else(|err| {
-                    panic!("minimal root streaming key fixture: Ed25519 generation failed: {err}")
-                }),
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .expect("minimal root streaming key fixture"),
             )
             .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
@@ -1685,8 +1681,8 @@ mod tests {
     fn shared_random_fixture_helpers_emit_default_keys() {
         let creds = super::random_authority();
         assert_eq!(
-            creds.account.expect_single_signatory().algorithm(),
-            iroha_crypto::Algorithm::default()
+            creds.account.single_key_algorithm(),
+            Ok(iroha_crypto::Algorithm::default())
         );
         let cfg = super::mk_minimal_root_cfg();
         assert_eq!(

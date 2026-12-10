@@ -406,6 +406,7 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
         "x-iroha-witness",
+        "x-iroha-public-key",
     ):
         assert header in allowed_headers
     assert (
@@ -1165,6 +1166,52 @@ def test_main_private_backend_scope_is_complete_and_disjoint_before_output(tmp_p
         assert not output.exists()
     assert MODULE.main(base + scoped) == 0
     assert "listen 192.168.64.3:18083;" in output.read_text(encoding="utf-8")
+
+
+def _server_blocks(rendered: str) -> list[str]:
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in rendered.splitlines():
+        if line == "server {":
+            current = [line]
+        elif current is not None:
+            current.append(line)
+            if line == "}":
+                blocks.append("\n".join(current))
+                current = None
+    return blocks
+
+
+def test_every_torii_path_server_admits_the_torii_header_budget(tmp_path: Path) -> None:
+    defaults = (REPO_ROOT / "crates/iroha_config/src/parameters/defaults.rs").read_text(
+        encoding="utf-8"
+    )
+    assert "pub const MAX_HEADER_BYTES: Bytes = Bytes(64 * 1024);" in defaults
+    assert MODULE.TORII_LARGE_CLIENT_HEADER_BUFFERS == "4 64k"
+    directive = "  large_client_header_buffers 4 64k;"
+    roster = tmp_path / "roster.toml"
+    _shared_host_roster(roster)
+    validators = MODULE.load_edge_validators(roster)
+    tiers = {
+        "edge": MODULE.render_edge_nginx_conf(
+            MODULE.load_edge_validators(EXAMPLE_ROSTER_PATH)
+        ),
+        "validator listeners": MODULE.render_validator_listeners_conf(
+            validators,
+            listen_addresses=["203.0.113.10"],
+            tls_certificate="/etc/letsencrypt/live/test.example.org/fullchain.pem",
+            tls_certificate_key="/etc/letsencrypt/live/test.example.org/privkey.pem",
+        ),
+        "private backends": MODULE.render_private_backend_listeners_conf(
+            validators, listen_address="192.168.64.3", port_base=18080,
+            trusted_edge_address="192.168.64.1",
+        ),
+    }
+    for tier, rendered in tiers.items():
+        proxied = [block for block in _server_blocks(rendered) if "proxy_pass " in block]
+        assert proxied, tier
+        for block in proxied:
+            assert block.count(directive) == 1, (tier, block.splitlines()[:5])
 
 
 def test_native_bootstrap_uses_the_existing_public_torii_route() -> None:

@@ -38,7 +38,7 @@ fn bench_multisig(c: &mut Criterion) {
             builder.set_creation_time(Duration::from_secs(1));
             let tx = builder
                 .clone()
-                .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+                .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
                 .unwrap();
             tx.verify_signature().unwrap();
             let case = format!("{signers}-of-{members}/{log_bytes}-byte-log");
@@ -47,7 +47,10 @@ fn bench_multisig(c: &mut Criterion) {
                     || builder.clone(),
                     |builder| {
                         builder
-                            .try_sign_multisig(black_box(keys).iter().map(KeyPair::private_key))
+                            .try_sign_multisig_with_policy(
+                                &policy,
+                                black_box(keys).iter().map(KeyPair::private_key),
+                            )
                             .unwrap()
                     },
                     BatchSize::SmallInput,

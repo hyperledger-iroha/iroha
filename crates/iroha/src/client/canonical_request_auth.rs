@@ -231,6 +231,10 @@ fn validate_canonical_request_account_encoded_size(account: &AccountId) -> Resul
     };
     // One byte is the address-class/domain header. The remaining lengths are
     // the exact `AccountAddress` controller wire prefixes.
+    //
+    // TODO(account-id cutover): an ID has a fixed size and no controller, so
+    // this walk is deleted (`specs/account_id_commitment.md` section 6.3); the
+    // literal check below remains.
     let mut canonical_bytes = 1_usize;
     match account.controller() {
         iroha_data_model::account::AccountController::Single(public_key) => {
@@ -324,6 +328,27 @@ fn encode_bounded_canonical_base64_value(
         return Err(eyre!("canonical base64 length mismatch for {context}"));
     }
     String::from_utf8(encoded).map_err(|_| eyre!("canonical base64 for {context} is not UTF-8"))
+}
+
+/// Encode a single-key signer for the canonical V1 `X-Iroha-Public-Key`
+/// header: strict padded base64 of the algorithm's canonical public-key bytes
+/// without the algorithm tag (`specs/account_id_commitment.md` section 6.3).
+///
+/// The value is at most 11,012 characters, the base64 length of
+/// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`].
+///
+/// # Errors
+/// Returns an error for a key that cannot expose its payload, a payload above
+/// that bound, or when the exact base64 destination cannot be allocated.
+pub fn canonical_request_public_key_header_value(public_key: &PublicKey) -> Result<String> {
+    let (_, payload) = public_key
+        .try_to_bytes()
+        .wrap_err("canonical request public key is malformed")?;
+    encode_bounded_canonical_base64_value(
+        payload,
+        iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
+        "canonical request public key",
+    )
 }
 
 /// Encode a checked detached signature for a canonical V1 request header.

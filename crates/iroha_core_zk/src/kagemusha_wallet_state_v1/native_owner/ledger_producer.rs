@@ -36,13 +36,11 @@ pub(crate) fn signed_unload_relay_original(
     network: &iroha_data_model::NetworkId,
 ) -> Result<SignedTransaction, Error> {
     let transaction = ledger_outcome::signed_original(bytes)?;
-    let public = transaction
-        .authority()
-        .try_signatory()
-        .ok_or(Error::Invalid("Unload single account key"))?;
-    let (algorithm, key) = public
-        .try_to_bytes()
-        .map_err(|_| Error::Invalid("Unload account key"))?;
+    let iroha_data_model::account::AuthorityWitnessRef::Single { algorithm, key } =
+        transaction.authority_witness()
+    else {
+        return Err(Error::Invalid("Unload single account key"));
+    };
     if transaction.network_id() != Some(network)
         || transaction.multisig_signatures().is_some()
         || transaction.signature_count() != 1

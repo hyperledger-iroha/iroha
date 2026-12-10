@@ -160,6 +160,10 @@ impl MusubiProviderAttestationSignerQualificationV1 {
 pub fn musubi_provider_attestation_controller_policy_digest_v1(
     authority: &AccountId,
 ) -> Result<[u8; 32], MusubiProviderAttestationSignerBindingErrorV1> {
+    // TODO(account-id cutover): delete this digest and its domain; the
+    // qualification names the completion signer's `AccountId`, compared byte
+    // for byte with the completion evidence's signer, because the ID already
+    // commits to the controller (`specs/account_id_commitment.md` section 6.2).
     let digest = domain_hash_norito(CONTROLLER_POLICY_DIGEST_DOMAIN_V1, authority.controller())
         .ok_or(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)?;
     if digest == [0; 32] {

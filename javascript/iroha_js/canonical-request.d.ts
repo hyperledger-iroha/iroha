@@ -55,6 +55,12 @@ export interface CanonicalRequestHeadersInput
   /** Caller query prepared with WHATWG URL wire encoding before signing. */
   query?: string | URLSearchParams;
   privateKey: CanonicalRequestBytes;
+  /**
+   * Also send `X-Iroha-Public-Key`, the unsigned name of the signing key.
+   * Off by default; browser code leaves it off until the deployed edge's CORS
+   * allow-list names the header.
+   */
+  includePublicKeyHeader?: boolean;
   /** Non-negative JavaScript safe integer rendered as exact unsigned decimal. */
   timestampMs?: number;
   nonce?: string;
@@ -65,6 +71,8 @@ export interface CanonicalRequestHeaders {
   "X-Iroha-Signature": string;
   "X-Iroha-Timestamp-Ms": string;
   "X-Iroha-Nonce": string;
+  /** Strict padded base64 of the canonical signing key; present only when requested. */
+  "X-Iroha-Public-Key"?: string;
 }
 
 export interface CanonicalJsonRequestSignerInput {

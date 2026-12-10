@@ -6,7 +6,7 @@ use iroha_schema::{IntoSchema, TypeId};
 use norito::json::{
     self, JsonDeserialize as NoritoJsonDeserialize, JsonSerialize as NoritoJsonSerialize,
 };
-use norito::{Decode, Encode, core as norito_core};
+use norito::{Decode, Encode};
 use std::string::String;
 /// String algorithm representation
 pub const ED_25519: &str = "ed25519";
@@ -61,6 +61,7 @@ pub const SM2: &str = "sm2";
     TypeId,
     norito::NoritoSchema,
 )]
+#[norito(decode_from_slice)]
 #[norito_schema(name = "iroha_crypto::algorithm::Algorithm")]
 #[repr(u8)]
 pub enum Algorithm {
@@ -277,14 +278,6 @@ impl IntoSchema for Algorithm {
         }));
     }
 }
-impl<'a> norito_core::DecodeFromSlice<'a> for Algorithm {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito_core::Error> {
-        let (raw, used) = <u8 as norito_core::DecodeFromSlice>::decode_from_slice(bytes)?;
-        let algorithm = Algorithm::try_from(raw)
-            .map_err(|()| norito_core::Error::invalid_tag("Algorithm::try_from", raw))?;
-        Ok((algorithm, used))
-    }
-}
 impl NoritoJsonSerialize for Algorithm {
     fn json_serialize(&self, out: &mut String) {
         let value = self.as_static_str().to_string();
@@ -356,6 +349,52 @@ mod tests {
             assert_eq!(variant.tag, format!("{:?}", Algorithm::ALL[tag]));
             assert!(variant.ty.is_none());
         }
+    }
+    /// The slice decoder reads the derived enum tag: every library slice entry
+    /// point decodes the derived codec's bytes as the derived decoder does,
+    /// and refuses a tag whose upper bytes are non-zero and a one-byte tag.
+    #[test]
+    fn slice_decoder_reads_the_derived_enum_tag() {
+        use norito::core::{DecodeFromSlice, WireLayout};
+
+        for &algorithm in Algorithm::ALL {
+            let tag = u32::from(algorithm as u8);
+            let bare = norito::codec::encode_adaptive(&algorithm);
+            assert_eq!(bare, tag.to_le_bytes(), "a four-byte little-endian tag");
+            assert_eq!(
+                <Algorithm as DecodeFromSlice>::decode_from_slice(&bare).unwrap(),
+                (algorithm, bare.len())
+            );
+            assert_eq!(
+                norito::codec::decode_exact_from_slice::<Algorithm>(&bare).unwrap(),
+                algorithm
+            );
+            let framed = norito::to_bytes(&algorithm).unwrap();
+            assert_eq!(
+                norito::core::decode_from_bytes::<Algorithm>(&framed).unwrap(),
+                algorithm
+            );
+            let pair = (algorithm, 7_u8);
+            let pair_bytes = norito::codec::encode_adaptive(&pair);
+            assert_eq!(
+                norito::codec::decode_exact_from_slice::<(Algorithm, u8)>(&pair_bytes).unwrap(),
+                pair
+            );
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let bytes = norito::codec::encode_bare_with_layout(&algorithm, layout).unwrap();
+                assert_eq!(
+                    norito::codec::decode_bare_with_layout::<Algorithm>(&bytes, layout).unwrap(),
+                    algorithm
+                );
+            }
+        }
+        for tag in [0x0000_0100_u32, 0x0001_0000, 0x0100_0000, 0xFFFF_FF00] {
+            let bytes = tag.to_le_bytes();
+            assert!(norito::codec::decode_adaptive::<Algorithm>(&bytes).is_err());
+            assert!(<Algorithm as DecodeFromSlice>::decode_from_slice(&bytes).is_err());
+            assert!(norito::codec::decode_exact_from_slice::<Algorithm>(&bytes).is_err());
+        }
+        assert!(norito::codec::decode_exact_from_slice::<Algorithm>(&[0]).is_err());
     }
     #[test]
     fn conversions_are_consistent() {

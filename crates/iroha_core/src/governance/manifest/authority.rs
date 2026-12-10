@@ -680,7 +680,7 @@ mod tests {
         LaneCatalog, LaneConfig, LaneStorageProfile, LaneVisibility, NativeLaneManifestV1,
     };
     use iroha_model_base::topology::{DataSpaceId, LaneId};
-    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use std::{
         collections::{BTreeMap, BTreeSet},
         path::PathBuf,
@@ -772,7 +772,7 @@ mod tests {
                 version: 1,
                 validators: vec![validator.clone()],
                 validator_bindings: vec![ManifestValidatorBinding {
-                    peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+                    peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
                     validator,
                     torii_url: Some("https://validator.example".into()),
                 }],
@@ -904,7 +904,7 @@ mod tests {
         check(
             |row| {
                 row.governance_rules.as_mut().unwrap().validator_bindings[0].peer_id =
-                    PeerId::from(BOB_ID.expect_single_signatory().clone())
+                    PeerId::from(BOB_KEYPAIR.public_key().clone())
             },
             "validator peer binding",
         );

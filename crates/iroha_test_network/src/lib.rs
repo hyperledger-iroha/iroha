@@ -9336,6 +9336,13 @@ impl NetworkPeer {
         let status_timeout = policy.status_timeout;
         let request_timeout = policy.request_timeout;
         let ttl = policy.ttl;
+        // The client key is derived from the private key the caller holds; it
+        // must be the account's single key (`AccountId::new(key) == account`,
+        // `specs/account_id_commitment.md` section 6.2).
+        let public_key = PublicKey::from(account_private_key.clone());
+        account_id
+            .bind_signer_key(&public_key)
+            .expect("client account must be the single key of its private key");
         let config = ConfigReader::new()
             .without_env()
             .with_toml_source(TomlSource::inline(
@@ -9346,10 +9353,7 @@ impl NetworkPeer {
                         ["account", "chain_discriminant"],
                         i64::from(identity.chain_discriminant),
                     )
-                    .write(
-                        ["account", "public_key"],
-                        account_id.expect_single_signatory().to_string(),
-                    )
+                    .write(["account", "public_key"], public_key.to_string())
                     .write(
                         ["account", "private_key"],
                         ExposedPrivateKey(account_private_key.clone()).to_string(),
@@ -16232,7 +16236,7 @@ mod tests {
         assert_eq!(config.account, *BOB_ID);
         assert_eq!(
             config.key_pair.public_key(),
-            BOB_ID.expect_single_signatory()
+            iroha_test_samples::BOB_KEYPAIR.public_key()
         );
         assert_eq!(config.operator_key_pair.as_ref(), Some(&peer.key_pair));
         assert_eq!(config.network_id, network.network_id());
@@ -16260,6 +16264,14 @@ mod tests {
         );
         assert_eq!(blocking.client().network_id(), client.network_id());
         assert_eq!(blocking.client().endpoint(), client.endpoint());
+    }
+    #[test]
+    #[should_panic(expected = "client account must be the single key of its private key")]
+    fn peer_async_client_factory_refuses_a_key_that_is_not_the_account_key() {
+        let network = build_with_isolated_permit(NetworkBuilder::new().with_peers(4));
+        let peer = &network.peers()[0];
+        let foreign = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
+        let _ = peer.async_client_for(&BOB_ID, foreign);
     }
     #[test]
     fn http_start_gate_requires_http_source() {

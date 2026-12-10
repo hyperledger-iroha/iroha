@@ -494,10 +494,13 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
 
     // The fee bound meters the instructions with the schedule it is given.
     let (_, count, gas_committed) =
-        fee_bound_for_admission_payload(&payload, &committed).expect("bound under the policy");
-    let (_, _, gas_default) =
-        fee_bound_for_admission_payload(&payload, &crate::gas::DEFAULT_ZK_GAS)
-            .expect("bound under the default");
+        fee_bound_for_admission_payload(FeeQuoteSubject::Draft(&payload), &committed)
+            .expect("bound under the policy");
+    let (_, _, gas_default) = fee_bound_for_admission_payload(
+        FeeQuoteSubject::Draft(&payload),
+        &crate::gas::DEFAULT_ZK_GAS,
+    )
+    .expect("bound under the default");
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
@@ -536,5 +539,91 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_ne!(
         pipeline_gas_bound(&committed),
         pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS)
+    );
+}
+/// Before the account-ID cutover the per-byte fee basis of a signed transaction is its payload's
+/// canonical frame length, for a single-key and a multisig authority alike, and a draft and its
+/// signed transaction meter the same bytes. Neither the primary signature nor the multisig bundle
+/// is billed (`specs/account_id_commitment.md` section 5.8).
+#[test]
+fn fee_metered_bytes_match_the_payload_frame_for_single_key_and_multisig_transactions() {
+    let network = executor_test_network_id(b"fee-metered-bytes");
+    let builder = |authority: AccountId| {
+        TransactionBuilder::new(
+            network,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "metered".to_owned())])
+    };
+    let assert_parity = |signed: &SignedTransaction| {
+        let payload_frame = norito::canonical_frame_len(signed.payload()).expect("payload frame");
+        assert_eq!(
+            fee_metered_bytes(signed).expect("metered bytes"),
+            payload_frame
+        );
+        assert_eq!(
+            FeeQuoteSubject::Signed(signed)
+                .metered_bytes()
+                .expect("signed subject"),
+            payload_frame
+        );
+        assert_eq!(
+            FeeQuoteSubject::Draft(signed.payload())
+                .metered_bytes()
+                .expect("draft subject"),
+            payload_frame
+        );
+        let signed_bound = fee_bound_for_admission_payload(
+            FeeQuoteSubject::Signed(signed),
+            &crate::gas::DEFAULT_ZK_GAS,
+        )
+        .expect("signed fee bound");
+        assert_eq!(signed_bound.0, payload_frame);
+        assert_eq!(
+            signed_bound,
+            fee_bound_for_admission_payload(
+                FeeQuoteSubject::Draft(signed.payload()),
+                &crate::gas::DEFAULT_ZK_GAS,
+            )
+            .expect("draft fee bound")
+        );
+        assert!(payload_frame < norito::canonical_frame_len(signed).expect("envelope frame"));
+    };
+
+    let single = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let single_tx = builder(AccountId::new(single.public_key().clone())).sign(single.private_key());
+    assert!(single_tx.multisig_signatures().is_none());
+    assert_parity(&single_tx);
+
+    let first = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let second = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        vec![
+            iroha_data_model::account::MultisigMember::new(first.public_key().clone(), 1)
+                .expect("first member"),
+            iroha_data_model::account::MultisigMember::new(second.public_key().clone(), 1)
+                .expect("second member"),
+        ],
+    )
+    .expect("2-of-2 policy");
+    let multisig = builder(AccountId::new_multisig(policy.clone()));
+    let one = multisig
+        .clone()
+        .sign_multisig_with_policy(&policy, [first.private_key()]);
+    let both =
+        multisig.sign_multisig_with_policy(&policy, [first.private_key(), second.private_key()]);
+    assert_eq!(one.payload(), both.payload());
+    assert_parity(&one);
+    assert_parity(&both);
+    // The bundle is not billed: two member signatures meter the bytes of one.
+    assert_eq!(
+        fee_metered_bytes(&one).expect("one signature"),
+        fee_metered_bytes(&both).expect("two signatures")
+    );
+    assert!(
+        norito::canonical_frame_len(&one).expect("one-signature envelope")
+            < norito::canonical_frame_len(&both).expect("two-signature envelope")
     );
 }

@@ -42,6 +42,7 @@ pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
 mod protocol_key;
+mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;
 pub(crate) mod rng;
@@ -204,6 +205,7 @@ pub use privacy::{
     PrivacyError, PrivacyWitness, lane_merkle_leaf_hash, lane_merkle_node_hash,
 };
 pub use protocol_key::derive_non_signing_ed25519_public_key;
+pub use public_key_text::{PublicKeyText, public_key_text_parts};
 pub use ram_lfe::*;
 #[cfg(feature = "sm")]
 pub use sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, Sm3Digest, Sm4Key};
@@ -2660,9 +2662,7 @@ impl fmt::Debug for PublicKey {
 impl fmt::Display for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Ok((algorithm, payload)) = self.structural_components() {
-            fmt_lower_varint_hex(multihash::public_key_digest_function(algorithm), f)?;
-            fmt_lower_varint_hex(payload.len() as u64, f)?;
-            multihash::fmt_upper_hex(payload, f)
+            fmt::Display::fmt(&PublicKeyText::new(algorithm, payload), f)
         } else {
             f.write_str("invalid-public-key:")?;
             for byte in self.0.algorithm_and_payload.as_ref() {

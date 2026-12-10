@@ -4,6 +4,15 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- `ToriiClient` (Node) canonical requests now also send `X-Iroha-Public-Key`, strict padded
+  base64 of the signing key (specs/account_id_commitment.md section 6.3); the signed message
+  is unchanged and Torii treats the header as optional until the account-ID cutover.
+  `buildCanonicalRequestHeaders` sends it only with `includePublicKeyHeader: true`.
+  `ToriiBrowserClient` and `buildCanonicalJsonRequest` never send it, because the deployed edge's
+  CORS allow-list does not name it yet. A caller-supplied copy is treated like `X-Iroha-Account`:
+  it marks a client as credentialed (HTTPS required), and canonical, SoraFS reputation witness,
+  ISO 20022 operator and browser operator requests refuse it.
+
 - Added browser account QR reads and typed Explorer asset rows. Asset detail now reads
   the canonical `value` field returned by Torii.
 

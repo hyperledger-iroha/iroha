@@ -19,6 +19,11 @@ object CanonicalRequestSigner {
     const val HEADER_SIGNATURE = "X-Iroha-Signature"
     const val HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
     const val HEADER_NONCE = "X-Iroha-Nonce"
+    /**
+     * Names a single-key signer: strict padded base64 of its canonical public-key bytes without an
+     * algorithm tag (`specs/account_id_commitment.md` section 6.3). It is not part of the signed message.
+     */
+    const val HEADER_PUBLIC_KEY = "X-Iroha-Public-Key"
     const val BODY_ACCOUNT_ID = "account_id"
     const val BODY_TIMESTAMP_MS = "timestamp_ms"
     const val BODY_NONCE = "nonce"
@@ -30,6 +35,11 @@ object CanonicalRequestSigner {
     const val CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 = 36 * 1024
     /** Maximum canonical signature size, including supported post-quantum signatures. */
     const val CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 = 4_627
+    /**
+     * Longest canonical public-key payload: an SM2 key with the longest distinguishing identifier
+     * (`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`), 11,012 base64 characters.
+     */
+    const val CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1 = 2 + 0xFFFF / 8 + 65
     private const val BODY_WITNESS_BASE64 = "witness_base64"
 
     private val NONCE_RANDOM = SecureRandom()
@@ -175,6 +185,26 @@ object CanonicalRequestSigner {
     }
 
     /**
+     * The [HEADER_PUBLIC_KEY] value for a signer's canonical public-key bytes without an algorithm
+     * tag: strict padded base64 (RFC 4648 section 4, no line breaks), as Rust's
+     * `canonical_request_public_key_header_value` encodes them.
+     *
+     * @throws IllegalArgumentException for an empty key or one longer than
+     *   [CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1] bytes
+     */
+    @JvmStatic
+    fun publicKeyHeaderValue(publicKey: ByteArray): String {
+        requirePublicKeyLength(publicKey)
+        return Base64.getEncoder().encodeToString(publicKey)
+    }
+
+    internal fun requirePublicKeyLength(publicKey: ByteArray) {
+        require(publicKey.size in 1..CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1) {
+            "publicKey must contain 1..$CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1 bytes"
+        }
+    }
+
+    /**
      * Build canonical signing headers with generated freshness metadata.
      *
      * Canonical I105 identities are emitted as lowercase canonical hex in
@@ -189,7 +219,24 @@ object CanonicalRequestSigner {
         accountId: String,
         signer: RequestSigner
     ): Map<String, String> =
-        buildHeaders(networkId, method, uri, body, accountId, signer, System.currentTimeMillis(), randomNonce())
+        buildHeaders(networkId, method, uri, body, accountId, signer, System.currentTimeMillis(), randomNonce(), null)
+
+    /**
+     * Build canonical signing headers with generated freshness metadata, also naming the signer's
+     * canonical [publicKey] bytes in [HEADER_PUBLIC_KEY] when it is not null. The signed message
+     * is the same either way.
+     */
+    @JvmStatic
+    fun buildHeaders(
+        networkId: NetworkId,
+        method: String,
+        uri: URI,
+        body: ByteArray?,
+        accountId: String,
+        signer: RequestSigner,
+        publicKey: ByteArray?
+    ): Map<String, String> =
+        buildHeaders(networkId, method, uri, body, accountId, signer, System.currentTimeMillis(), randomNonce(), publicKey)
 
     /**
      * Build canonical signing headers with explicit freshness metadata.
@@ -207,18 +254,39 @@ object CanonicalRequestSigner {
         signer: RequestSigner,
         timestampMs: Long,
         nonce: String
+    ): Map<String, String> = buildHeaders(networkId, method, uri, body, accountId, signer, timestampMs, nonce, null)
+
+    /**
+     * Build canonical signing headers with explicit freshness metadata, also naming the signer's
+     * canonical [publicKey] bytes in [HEADER_PUBLIC_KEY] when it is not null. The signed message
+     * is the same either way.
+     */
+    @JvmStatic
+    fun buildHeaders(
+        networkId: NetworkId,
+        method: String,
+        uri: URI,
+        body: ByteArray?,
+        accountId: String,
+        signer: RequestSigner,
+        timestampMs: Long,
+        nonce: String,
+        publicKey: ByteArray?
     ): Map<String, String> {
         val checkedAccountId = requireCanonicalAuthAccount(accountId)
         requireExactNonBlank(nonce, "nonce")
+        val publicKeyHeader = publicKey?.let { publicKeyHeaderValue(it) }
         val accountHeader = canonicalAccountHeaderValue(checkedAccountId)
         val message = canonicalRequestSignatureMessage(networkId, method, uri, body, timestampMs, nonce)
         val signatureBytes = signCanonicalMessage(signer, message)
-        return mapOf(
+        val headers = linkedMapOf(
             HEADER_ACCOUNT to accountHeader,
             HEADER_SIGNATURE to Base64.getEncoder().encodeToString(signatureBytes),
             HEADER_TIMESTAMP_MS to timestampMs.toString(),
             HEADER_NONCE to nonce,
         )
+        if (publicKeyHeader != null) headers[HEADER_PUBLIC_KEY] = publicKeyHeader
+        return headers
     }
 
     private fun canonicalAccountHeaderValue(accountId: String): String {

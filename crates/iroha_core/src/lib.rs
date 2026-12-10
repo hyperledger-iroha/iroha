@@ -804,8 +804,10 @@ mod tests {
             label,
         )))
     }
+    /// A random Ed25519 key pair, as `network_topic_fixture_uses_checked_ed25519_keypair` pins.
     fn checked_topic_keypair() -> KeyPair {
-        KeyPair::try_random().expect("generate checked network topic keypair")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("generate checked network topic keypair")
     }
     fn assert_network_admission(
         message: &NetworkMessage,

@@ -79,7 +79,7 @@ use iroha_crypto::{
     },
 };
 use iroha_data_model::{
-    account::AccountId,
+    account::{AccountController, AccountId},
     isi::{
         error::{InstructionExecutionError, InvalidParameterError},
         soracloud as isi,
@@ -239,12 +239,45 @@ fn invalid_parameter(message: impl Into<String>) -> InstructionExecutionError {
         message.into(),
     ))
 }
-fn single_signatory_authority(
+/// Refuse a transaction authority that is not a single-key account.
+fn ensure_single_signatory_authority(
     authority: &AccountId,
-) -> Result<&PublicKey, InstructionExecutionError> {
-    authority.try_signatory().ok_or_else(|| {
-        invalid_parameter("Soracloud provenance requires a single-signatory transaction authority")
-    })
+) -> Result<(), InstructionExecutionError> {
+    if authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(invalid_parameter(
+            "Soracloud provenance requires a single-signatory transaction authority",
+        ));
+    }
+    Ok(())
+}
+/// Whether the provenance `signer` binds the single-key `authority`, compared as
+/// `AccountId::new(signer) == authority` without reading a key from the ID
+/// (`specs/account_id_commitment.md` section 6.2).
+fn provenance_signer_binds(
+    authority: &AccountId,
+    signer: &PublicKey,
+) -> Result<bool, InstructionExecutionError> {
+    ensure_single_signatory_authority(authority)?;
+    Ok(authority.bind_signer_key(signer).is_ok())
+}
+/// The signing key of the single-key `account`, from the controller lookup
+/// (`StateTransaction::authority_controller`), never from the account ID.
+fn single_signatory_key(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<PublicKey, InstructionExecutionError> {
+    ensure_single_signatory_authority(account)?;
+    // TODO(account-id cutover): an unrevealed single-key account has no record from then on;
+    // refuse it with `FindError::AccountController(account)` once that variant lands.
+    state_transaction
+        .authority_controller(account)
+        .and_then(AccountController::single_signatory)
+        .cloned()
+        .ok_or_else(|| {
+            InstructionExecutionError::InvariantViolation(
+                "account controller is not recorded".into(),
+            )
+        })
 }
 fn invalid_quantity_arithmetic(
     context: &str,
@@ -438,7 +471,7 @@ fn verify_bundle_provenance(
     precondition: &SoraServiceMutationPreconditionV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "bundle provenance signer must match the transaction authority",
         ));
@@ -460,7 +493,7 @@ fn verify_app_infra_provenance(
     precondition: &SoraAppInfraMutationPreconditionV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "app infra provenance signer must match the transaction authority",
         ));
@@ -478,7 +511,7 @@ fn verify_rollback_provenance(
     target_version: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "rollback provenance signer must match the transaction authority",
         ));
@@ -501,7 +534,7 @@ fn verify_service_config_set_provenance(
     value_json: &Json,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "service config provenance signer must match the transaction authority",
         ));
@@ -525,7 +558,7 @@ fn verify_service_config_delete_provenance(
     config_name: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "service config delete provenance signer must match the transaction authority",
         ));
@@ -549,7 +582,7 @@ fn verify_service_secret_set_provenance(
     secret: &SecretEnvelopeV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "service secret provenance signer must match the transaction authority",
         ));
@@ -570,7 +603,7 @@ fn verify_service_secret_delete_provenance(
     secret_name: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "service secret delete provenance signer must match the transaction authority",
         ));
@@ -596,7 +629,7 @@ fn verify_rollout_provenance(
     governance_tx_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "rollout provenance signer must match the transaction authority",
         ));
@@ -630,7 +663,7 @@ fn verify_state_mutation_provenance(
     fhe_input_admission_proof: Option<SoracloudFheInputAdmissionProofV1>,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "state mutation provenance signer must match the transaction authority",
         ));
@@ -3963,7 +3996,7 @@ fn verify_fhe_job_run_provenance(
     ),
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "fhe job provenance signer must match the transaction authority",
         ));
@@ -3988,7 +4021,7 @@ fn verify_fhe_policy_provenance(
     action: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(format!(
             "fhe policy {action} provenance signer must match the transaction authority"
         )));
@@ -4054,7 +4087,7 @@ fn verify_decryption_request_provenance(
     request: DecryptionRequestV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "decryption request provenance signer must match the transaction authority",
         ));
@@ -4077,7 +4110,7 @@ fn verify_training_job_start_provenance(
     storage_budget_bytes: u64,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "training job start provenance signer must match the transaction authority",
         ));
@@ -4111,7 +4144,7 @@ fn verify_training_job_checkpoint_provenance(
     metrics_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "training checkpoint provenance signer must match the transaction authority",
         ));
@@ -4140,7 +4173,7 @@ fn verify_training_job_retry_provenance(
     reason: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "training retry provenance signer must match the transaction authority",
         ));
@@ -4168,7 +4201,7 @@ fn verify_model_artifact_register_provenance(
     provenance_attestation_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "model artifact provenance signer must match the transaction authority",
         ));
@@ -4206,7 +4239,7 @@ fn verify_model_weight_register_provenance(
     provenance_attestation_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "model weight provenance signer must match the transaction authority",
         ));
@@ -4238,7 +4271,7 @@ fn verify_model_weight_promote_provenance(
     gate_report_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "model weight promotion provenance signer must match the transaction authority",
         ));
@@ -4268,7 +4301,7 @@ fn verify_model_weight_rollback_provenance(
     reason: &str,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "model weight rollback provenance signer must match the transaction authority",
         ));
@@ -4294,7 +4327,7 @@ fn verify_uploaded_model_bundle_register_provenance(
     bundle: &SoraUploadedModelBundleV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "uploaded model bundle provenance signer must match the transaction authority",
         ));
@@ -4326,7 +4359,7 @@ fn verify_uploaded_model_finalize_provenance(
     provenance_attestation_hash: Hash,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(
             "uploaded model finalize provenance signer must match the transaction authority",
         ));
@@ -4639,7 +4672,7 @@ fn verify_provenance_payload(
     signer_mismatch: &'static str,
     verification_failed: &'static str,
 ) -> Result<(), InstructionExecutionError> {
-    if single_signatory_authority(authority)? != &provenance.signer {
+    if !provenance_signer_binds(authority, &provenance.signer)? {
         return Err(invalid_parameter(signer_mismatch));
     }
     verify_signature_for_signer(&provenance.signature, &provenance.signer, payload)
@@ -5494,7 +5527,7 @@ pub(crate) fn write_soracloud_service_lease_usage(
             &post_service_lease,
         )),
         lease_reporting_epoch_rollover: reporting_epoch_rollover,
-        signer: single_signatory_authority(reporter)?.clone(),
+        signer: single_signatory_key(state_transaction, reporter)?,
     };
     audit_event
         .validate()
@@ -13934,7 +13967,7 @@ impl Execute for isi::RecordSoracloudAgentAutonomyExecution {
             lease_expires_height: record.lease_expires_height,
             manifest_hash: record.manifest_hash,
             restart_count: record.restart_count,
-            signer: single_signatory_authority(authority)?.clone(),
+            signer: single_signatory_key(state_transaction, authority)?,
             request_id: Some(run_id.clone()),
             asset_definition: None,
             amount: None,
@@ -16123,7 +16156,7 @@ impl Execute for isi::ApplySoracloudOrderedMailboxResult {
         // Record consumption first so availability is evaluated at the current height. Every
         // following effect remains atomic because the instruction executes inside one transaction.
         write_soracloud_runtime_receipt(state_transaction, receipt.clone())?;
-        let signer = single_signatory_authority(authority)?.clone();
+        let signer = single_signatory_key(state_transaction, authority)?;
         for mutation in result.state_mutations {
             let sequence = next_soracloud_audit_sequence(state_transaction)?;
             let (deployment, bundle) = apply_soracloud_state_mutation(

@@ -2844,6 +2844,9 @@ fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) 
         &account,
         request.permissions.clone(),
     )?;
+    // TODO(account-id cutover): the canary alias is derived from the account's
+    // public key, which the ID no longer carries; the onboarding request (or the
+    // canary public key file) must then supply it, bound with `bind_signer_key`.
     let signatory = account
         .try_signatory()
         .ok_or_else(|| eyre!("public-reset canary account must be a single-signatory identity"))?;
@@ -2859,7 +2862,9 @@ fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) 
 fn validate_faucet_policy(policy: &FaucetPolicyV1) -> Result<()> {
     let authority = AccountId::parse_encoded(&policy.authority)
         .wrap_err("public-reset faucet authority is not a canonical I105 identity")?;
-    if authority.to_string() != policy.authority || authority.try_signatory().is_none() {
+    if authority.to_string() != policy.authority
+        || authority.class() != iroha::data_model::account::AccountClass::SingleKey
+    {
         return Err(eyre!(
             "public-reset faucet authority must be one canonical single-signatory AccountId"
         ));
@@ -7471,6 +7476,33 @@ mod executor_model {
             invalid_authority.authority = "not-an-account".to_owned();
             let _error = validate_faucet_policy(&invalid_authority)
                 .expect_err("invalid faucet authority must fail closed");
+
+            let mut multisig_authority = inventory.faucet_policy.clone();
+            multisig_authority.authority = AccountId::new_multisig(
+                iroha::data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha::data_model::account::MultisigMember::new(
+                            iroha_crypto::KeyPair::from_seed(
+                                vec![0x6b; 32],
+                                iroha_crypto::Algorithm::Ed25519,
+                            )
+                            .public_key()
+                            .clone(),
+                            1,
+                        )
+                        .expect("faucet multisig member"),
+                    ],
+                )
+                .expect("faucet multisig policy"),
+            )
+            .to_string();
+            assert_eq!(
+                validate_faucet_policy(&multisig_authority)
+                    .expect_err("a multisig faucet authority must fail closed")
+                    .to_string(),
+                "public-reset faucet authority must be one canonical single-signatory AccountId"
+            );
 
             let mut invalid_asset = inventory.faucet_policy.clone();
             invalid_asset.asset_definition_id = "xor#universal".to_owned();

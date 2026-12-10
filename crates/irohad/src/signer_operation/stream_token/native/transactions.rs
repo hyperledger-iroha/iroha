@@ -28,7 +28,7 @@ impl NativeTransactionsV1 {
         fee_payment: FeePaymentIntent,
         timeout: Duration,
     ) -> Result<Self, SignerOperationErrorV1> {
-        if operator.try_signatory() != Some(operator_key.public_key())
+        if operator.bind_signer_key(operator_key.public_key()).is_err()
             || operator_key.public_key() == observer_key.public_key()
             || operator_key.public_key().algorithm() != Algorithm::Ed25519
             || observer_key.public_key().algorithm() != Algorithm::Ed25519
@@ -173,9 +173,11 @@ impl NativeTransactionsV1 {
             .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)
     }
 }
+/// Load the canonical private key at `path` and require `accept` to admit its
+/// public key.
 pub(super) fn load_key(
     path: &Path,
-    expected: &PublicKey,
+    accept: impl FnOnce(&PublicKey) -> bool,
 ) -> Result<KeyPair, SignerOperationErrorV1> {
     let bytes = load_bounded_runtime_credential_v1(path, 2, 16 * 1024 + 256)
         .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)?;
@@ -196,7 +198,7 @@ pub(super) fn load_key(
     }
     let key = KeyPair::from_private_key(private.0)
         .map_err(|_| SignerOperationErrorV1::ProviderUnavailable)?;
-    if key.public_key() != expected {
+    if !accept(key.public_key()) {
         return Err(SignerOperationErrorV1::ProviderUnavailable);
     }
     Ok(key)

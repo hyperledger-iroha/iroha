@@ -11,6 +11,13 @@
 //!   signed payload.
 //! - `X-Iroha-Nonce`: caller-chosen nonce included in the signed payload.
 //! - `X-Iroha-Witness`: base64 Norito witness for multisig-controlled accounts.
+//! - `X-Iroha-Public-Key`: optional strict padded base64 of the signer's canonical
+//!   public-key bytes, without an algorithm tag, beside `X-Iroha-Signature`
+//!   (`specs/account_id_commitment.md` section 6.3). It is decoded for the
+//!   account's algorithm, or for the registered off-chain signing key's, and must
+//!   be the key that authenticates the account; otherwise the request is refused
+//!   as invalid signature material before the signature is checked. It is never
+//!   combined with `X-Iroha-Witness`, and an absent header changes nothing.
 //!
 //! The canonical request bytes are:
 //! ```text
@@ -102,6 +109,17 @@ pub const HEADER_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 pub const HEADER_NONCE: &str = "X-Iroha-Nonce";
 /// Header carrying the base64 Norito-encoded multisig witness.
 pub const HEADER_WITNESS: &str = "X-Iroha-Witness";
+/// Header carrying the strict padded base64 canonical public-key bytes of the signer.
+///
+/// TODO(account-id cutover): required beside `X-Iroha-Signature`
+/// (`specs/account_id_commitment.md` section 6.3). Until then it is optional,
+/// and when present it must be the key that authenticates the account.
+pub const HEADER_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
+/// Largest accepted `X-Iroha-Public-Key` value: the padded base64 length of
+/// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`].
+pub const CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1: usize =
+    canonical_padded_base64_len(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES);
+const _: () = assert!(CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1 == 11_012);
 #[cfg(test)]
 const ACCOUNT_BODY_CONTEXT: &str = "account_id";
 /// Maximum raw query bytes covered by one canonical V1 request.
@@ -497,6 +515,7 @@ fn validate_canonical_request_singleton_headers(headers: &HeaderMap) -> Result<(
         HEADER_TIMESTAMP_MS,
         HEADER_NONCE,
         HEADER_WITNESS,
+        HEADER_PUBLIC_KEY,
     ] {
         let mut values = headers.get_all(name).iter();
         let _ = values.next();
@@ -1048,6 +1067,26 @@ pub fn validate_canonical_request_auth_wire_values(
     Ok(())
 }
 
+/// Preflight the exact wire value of an `X-Iroha-Public-Key` header: one strict
+/// padded base64 value of at most
+/// [`CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1`] characters that decodes to
+/// at least one byte.
+///
+/// Like [`validate_canonical_request_auth_wire_values`], it stops before account
+/// resolution: whether the bytes are a key of the account's algorithm, and the
+/// key that authenticates it, is decided by the route verifier.
+pub fn validate_canonical_request_public_key_wire_value(
+    public_key: &str,
+) -> Result<(), crate::Error> {
+    let decoded = decode_public_key_header_value(public_key)?;
+    if decoded.is_empty() {
+        return Err(invalid_public_key_material(
+            "X-Iroha-Public-Key carries no key bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_canonical_account_header_literal(account_literal: &str) -> Result<(), crate::Error> {
     fn invalid_account_header() -> crate::Error {
         crate::Error::Query(ValidationFail::NotPermitted(
@@ -1502,6 +1541,66 @@ fn decode_signature_bytes_value(
         context,
     )
 }
+fn decode_public_key_header_value(public_key_b64: &str) -> Result<Box<[u8]>, crate::Error> {
+    decode_bounded_canonical_base64_value(
+        public_key_b64,
+        iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
+        "X-Iroha-Public-Key",
+    )
+}
+/// Decode the optional `X-Iroha-Public-Key` header; `None` when it is absent.
+fn decode_optional_public_key_header(
+    headers: &HeaderMap,
+) -> Result<Option<Box<[u8]>>, crate::Error> {
+    if headers.get(HEADER_PUBLIC_KEY).is_none() {
+        return Ok(None);
+    }
+    let public_key_b64 = parse_required_header_exact_text(headers, HEADER_PUBLIC_KEY)?;
+    decode_public_key_header_value(public_key_b64).map(Some)
+}
+/// The refusal of an `X-Iroha-Public-Key` that is not the account's
+/// authenticating key (`specs/account_id_commitment.md` section 6.3).
+fn invalid_public_key_material(reason: &str) -> crate::Error {
+    crate::Error::Query(ValidationFail::NotPermitted(format!(
+        "invalid signature material: {reason}"
+    )))
+}
+/// Decode presented key bytes as an `algorithm` public key.
+fn presented_public_key(bytes: &[u8], algorithm: Algorithm) -> Result<PublicKey, crate::Error> {
+    PublicKey::from_bytes(algorithm, bytes).map_err(|_| {
+        invalid_public_key_material(
+            "X-Iroha-Public-Key is not a valid public key of the account's algorithm",
+        )
+    })
+}
+/// Check presented `X-Iroha-Public-Key` bytes against a single-key account:
+/// decoded for the ID's clear curve and bound with
+/// [`AccountId::bind_signer_key`].
+fn bind_presented_account_key(account: &AccountId, bytes: &[u8]) -> Result<(), crate::Error> {
+    let algorithm = account.single_key_algorithm().map_err(|_| {
+        invalid_public_key_material("X-Iroha-Public-Key names no single-key account")
+    })?;
+    let key = presented_public_key(bytes, algorithm)?;
+    account.bind_signer_key(&key).map(|_| ()).map_err(|_| {
+        invalid_public_key_material(
+            "X-Iroha-Public-Key does not bind the canonical request account",
+        )
+    })
+}
+/// Check presented `X-Iroha-Public-Key` bytes against an account's registered
+/// off-chain signing key: decoded for that key's algorithm and compared with it.
+fn bind_presented_signing_key(registered: &PublicKey, bytes: &[u8]) -> Result<(), crate::Error> {
+    let algorithm = registered.try_algorithm().map_err(|_| {
+        invalid_public_key_material("the account's registered signing key names no algorithm")
+    })?;
+    let key = presented_public_key(bytes, algorithm)?;
+    if &key != registered {
+        return Err(invalid_public_key_material(
+            "X-Iroha-Public-Key is not the account's registered signing key",
+        ));
+    }
+    Ok(())
+}
 fn checked_app_auth_signature_from_bytes(
     signature_bytes: &[u8],
     signer: &PublicKey,
@@ -1628,10 +1727,15 @@ fn canonical_request_offchain_message(
 /// off-chain envelope of `message`; its controller key no longer authenticates off chain.
 /// Any other single-key account authenticates with its controller key over `message`, and a
 /// multisig account without a signing key must use a witness.
+///
+/// `presented_key` is the decoded optional `X-Iroha-Public-Key`. When present it must be the
+/// key that authenticates the account (the registered signing key, or the key bound to a
+/// single-key ID), checked before the signature.
 fn verify_account_signature(
     world: &impl WorldReadOnly,
     network_id: &NetworkId,
     account: &AccountId,
+    presented_key: Option<&[u8]>,
     signature_bytes: &[u8],
     message: &[u8],
     signature_context: &'static str,
@@ -1642,6 +1746,9 @@ fn verify_account_signature(
         ))
     })?;
     if let Some(signing_key) = account_signing_key(world, account) {
+        if let Some(presented_key) = presented_key {
+            bind_presented_signing_key(&signing_key.public_key, presented_key)?;
+        }
         let signature = checked_app_auth_signature_from_bytes(
             signature_bytes,
             &signing_key.public_key,
@@ -1665,8 +1772,19 @@ fn verify_account_signature(
             .map(|key| (key, true))
             .map_err(|_| canonical_request_capacity_error());
     }
+    // TODO(account-id cutover): the key comes from the required
+    // `X-Iroha-Public-Key` header (`specs/account_id_commitment.md` section
+    // 6.3), decoded for the ID's clear curve and bound with
+    // `AccountId::bind_signer_key` before the signature is checked; the class
+    // decides the branch, and a protocol account is refused. Torii never
+    // derives a key from an ID or reads the controller record to
+    // authenticate. Until then the header is optional, a present header is
+    // bound so, and the ID embeds its controller.
     match account_entry.id.controller() {
         AccountController::Single(pk) => {
+            if let Some(presented_key) = presented_key {
+                bind_presented_account_key(&account_entry.id, presented_key)?;
+            }
             let signature =
                 checked_app_auth_signature_from_bytes(signature_bytes, pk, signature_context)?;
             verify_app_auth_signature(&signature, pk, message, signature_context)?;
@@ -1694,6 +1812,7 @@ fn verify_single_signature_authorization(
                 view.world(),
                 state.network_id_ref(),
                 account,
+                None,
                 signature_bytes,
                 message,
                 signature_context,
@@ -1727,6 +1846,12 @@ fn verify_multisig_witness_authorization(
                 .to_owned(),
         )));
     }
+    // TODO(account-id cutover): the policy comes from the witness, whose
+    // `CanonicalRequestWitnessV1` gains `policy: MultisigPolicy` and
+    // `{member: u16, signature}` entries (`specs/account_id_commitment.md`
+    // section 6.3), bound with `AccountId::bind_signer_policy` before any
+    // signature is checked; the class decides the branch. Until then the ID
+    // embeds its controller.
     match account_entry.id.controller() {
         AccountController::Single(_) => Err(crate::Error::Query(ValidationFail::NotPermitted(
             "single-signature accounts must use X-Iroha-Signature".to_owned(),
@@ -2101,6 +2226,7 @@ fn canonical_request_replay_binding(
             HEADER_TIMESTAMP_MS,
             HEADER_NONCE,
             HEADER_WITNESS,
+            HEADER_PUBLIC_KEY,
         ] {
             let values = headers.get_all(name);
             let count = u64::try_from(values.iter().count()).map_err(std::io::Error::other)?;
@@ -2138,11 +2264,13 @@ fn verify_canonical_request_for_network(
     let timestamp_hdr = headers.get(HEADER_TIMESTAMP_MS);
     let nonce_hdr = headers.get(HEADER_NONCE);
     let witness_hdr = headers.get(HEADER_WITNESS);
+    let public_key_hdr = headers.get(HEADER_PUBLIC_KEY);
     let all_missing = account_hdr.is_none()
         && signature_hdr.is_none()
         && timestamp_hdr.is_none()
         && nonce_hdr.is_none()
-        && witness_hdr.is_none();
+        && witness_hdr.is_none()
+        && public_key_hdr.is_none();
     if all_missing {
         return Ok(None);
     }
@@ -2150,6 +2278,11 @@ fn verify_canonical_request_for_network(
         if signature_hdr.is_some() || timestamp_hdr.is_some() || nonce_hdr.is_some() {
             return Err(crate::Error::Query(ValidationFail::NotPermitted(
                 "X-Iroha-Witness must not be combined with X-Iroha-Signature, X-Iroha-Timestamp-Ms, or X-Iroha-Nonce".to_owned(),
+            )));
+        }
+        if public_key_hdr.is_some() {
+            return Err(crate::Error::Query(ValidationFail::NotPermitted(
+                "X-Iroha-Witness must not be combined with X-Iroha-Public-Key".to_owned(),
             )));
         }
         validate_canonical_request_target(method, uri)?;
@@ -2242,6 +2375,7 @@ fn verify_canonical_request_for_network(
     validate_freshness(&auth_config, timestamp_ms, nonce, "X-Iroha-Nonce")?;
     let signature_b64 = parse_required_header_exact_text(headers, HEADER_SIGNATURE)?;
     let signature_bytes = decode_signature_bytes_value(signature_b64, "X-Iroha-Signature")?;
+    let presented_key = decode_optional_public_key_header(headers)?;
     let message = bounded_canonical_network_request_message(
         network_id,
         method,
@@ -2255,6 +2389,7 @@ fn verify_canonical_request_for_network(
                 view.world(),
                 network_id,
                 &account,
+                presented_key.as_deref(),
                 &signature_bytes,
                 &message,
                 "X-Iroha-Signature payload",
@@ -2325,6 +2460,12 @@ pub fn verify_fee_quote_canonical_request(
             Ok(account) => account,
             Err(_) => return Err(normal_error),
         };
+        // TODO(account-id cutover): an unregistered authority presents its key
+        // in the required `X-Iroha-Public-Key` header
+        // (`specs/account_id_commitment.md` section 6.3), bound with
+        // `AccountId::bind_signer_key`; the class refuses multisig and protocol
+        // authorities. Until then the header is optional, a present header is
+        // bound below, and the ID embeds its key.
         let signer = match account.controller() {
             AccountController::Single(signer) => signer
                 .try_clone_for_admission()
@@ -2348,6 +2489,9 @@ pub fn verify_fee_quote_canonical_request(
         validate_freshness(&auth_config, timestamp_ms, nonce, "X-Iroha-Nonce")?;
         let signature_b64 = parse_required_header_exact_text(headers, HEADER_SIGNATURE)?;
         let signature_bytes = decode_signature_bytes_value(signature_b64, "X-Iroha-Signature")?;
+        if let Some(presented_key) = decode_optional_public_key_header(headers)? {
+            bind_presented_account_key(&account, &presented_key)?;
+        }
         let signature = checked_app_auth_signature_from_bytes(
             &signature_bytes,
             &signer,
@@ -5763,5 +5907,467 @@ mod tests {
         .expect("signed request");
         assert_eq!(&verified.signer, signing_key.public_key());
         assert!(verified.offchain_signing_key);
+    }
+
+    fn public_key_header_value(key: &PublicKey) -> String {
+        BASE64_STANDARD.encode(key.to_bytes().1)
+    }
+    fn with_public_key_header(mut headers: HeaderMap, value: &str) -> HeaderMap {
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            axum::http::HeaderValue::from_str(value).expect("valid public key header"),
+        );
+        headers
+    }
+    #[test]
+    fn public_key_header_bound_is_exactly_the_base64_length_of_the_largest_key() {
+        assert_eq!(
+            CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1,
+            canonical_padded_base64_len(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES)
+        );
+        assert_eq!(CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1, 11_012);
+    }
+    #[test]
+    fn public_key_header_is_optional_and_accepted_when_it_binds_the_account() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let signer = checked_app_auth_key_fixture();
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let verify = |headers: &HeaderMap| {
+            verify_canonical_request(
+                &state,
+                headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            )
+        };
+        let expected = || {
+            Some(VerifiedCanonicalRequest {
+                account: account.clone(),
+                signer: signer.public_key().clone(),
+                verified_signers: vec![signer.public_key().clone()],
+                offchain_signing_key: false,
+            })
+        };
+        let absent = signed_headers_for_test(
+            state.network_id_ref(),
+            &account,
+            &signer,
+            &method,
+            &uri,
+            &[],
+            "public-key-absent",
+        );
+        assert!(absent.get(HEADER_PUBLIC_KEY).is_none());
+        assert_eq!(
+            verify(&absent).expect("an absent public key header changes nothing"),
+            expected()
+        );
+        let bound = with_public_key_header(
+            signed_headers_for_test(
+                state.network_id_ref(),
+                &account,
+                &signer,
+                &method,
+                &uri,
+                &[],
+                "public-key-bound",
+            ),
+            &public_key_header_value(signer.public_key()),
+        );
+        assert_eq!(
+            verify(&bound).expect("the key that binds the account is accepted"),
+            expected()
+        );
+    }
+    #[test]
+    fn public_key_header_of_another_key_is_refused_before_the_signature_is_checked() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let signer = checked_app_auth_key_fixture();
+        let foreign = checked_app_auth_key_fixture();
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let verify = |headers: &HeaderMap| {
+            verify_canonical_request(
+                &state,
+                headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            )
+        };
+        let mut headers = with_public_key_header(
+            signed_headers_for_test(
+                state.network_id_ref(),
+                &account,
+                &signer,
+                &method,
+                &uri,
+                &[],
+                "public-key-foreign",
+            ),
+            &public_key_header_value(foreign.public_key()),
+        );
+        let message = refused(verify(&headers));
+        assert!(
+            message.starts_with("invalid signature material") && message.contains("does not bind"),
+            "{message}"
+        );
+        // The refusal admitted no nonce: the same signed request without the
+        // foreign key is still fresh, so only the header refused it.
+        headers.remove(HEADER_PUBLIC_KEY);
+        let verified = verify(&headers)
+            .expect("the request is valid without the foreign key")
+            .expect("signed request");
+        assert_eq!(verified.account, account);
+    }
+    #[test]
+    fn malformed_public_key_header_is_refused() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let signer = checked_app_auth_key_fixture();
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        for (value, nonce, expected) in [
+            (
+                "not base64!".to_owned(),
+                "public-key-alphabet",
+                "invalid base64 in X-Iroha-Public-Key",
+            ),
+            (
+                "AAA".to_owned(),
+                "public-key-unpadded",
+                "invalid base64 in X-Iroha-Public-Key",
+            ),
+            (
+                noncanonical_standard_base64_pad_bit_alias("AA=="),
+                "public-key-pad-bits",
+                "invalid base64 in X-Iroha-Public-Key",
+            ),
+            (
+                "AAAA".to_owned(),
+                "public-key-short",
+                "invalid signature material",
+            ),
+        ] {
+            let headers = with_public_key_header(
+                signed_headers_for_test(
+                    state.network_id_ref(),
+                    &account,
+                    &signer,
+                    &method,
+                    &uri,
+                    &[],
+                    nonce,
+                ),
+                &value,
+            );
+            let message = refused(verify_canonical_request(
+                &state,
+                &headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            ));
+            assert!(message.starts_with(expected), "{value}: {message}");
+        }
+    }
+    #[test]
+    fn over_long_public_key_header_is_refused_before_decoding() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let signer = checked_app_auth_key_fixture();
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let maximum = CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1;
+        for (value, nonce, expected) in [
+            (
+                format!("{}=", "A".repeat(maximum - 1)),
+                "public-key-exact-maximum",
+                "invalid signature material",
+            ),
+            (
+                "A".repeat(maximum),
+                "public-key-maximum-plus-one-byte",
+                "X-Iroha-Public-Key exceeds the V1 limit of 8258 decoded bytes",
+            ),
+            (
+                "A".repeat(maximum + 4),
+                "public-key-maximum-plus-one-group",
+                "X-Iroha-Public-Key exceeds the V1 limit of 8258 decoded bytes",
+            ),
+        ] {
+            let headers = with_public_key_header(
+                signed_headers_for_test(
+                    state.network_id_ref(),
+                    &account,
+                    &signer,
+                    &method,
+                    &uri,
+                    &[],
+                    nonce,
+                ),
+                &value,
+            );
+            let message = refused(verify_canonical_request(
+                &state,
+                &headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            ));
+            assert!(message.starts_with(expected), "{nonce}: {message}");
+        }
+    }
+    #[test]
+    fn public_key_header_is_a_singleton_and_never_stands_alone() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let mut headers = HeaderMap::new();
+        headers.append(HEADER_PUBLIC_KEY, "AAAA".parse().expect("header"));
+        validate_canonical_request_singleton_headers(&headers)
+            .expect("one public key header value is canonical");
+        headers.append(HEADER_PUBLIC_KEY, "AAAA".parse().expect("header"));
+        let error = validate_canonical_request_singleton_headers(&headers)
+            .expect_err("a repeated public key header must be refused");
+        assert!(matches!(
+            error,
+            crate::Error::Query(ValidationFail::NotPermitted(message))
+                if message.contains(HEADER_PUBLIC_KEY) && message.contains("at most once")
+        ));
+
+        let signer = checked_app_auth_key_fixture();
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let alone = with_public_key_header(
+            HeaderMap::new(),
+            &public_key_header_value(signer.public_key()),
+        );
+        let message = refused(verify_canonical_request(
+            &state,
+            &alone,
+            &method,
+            &uri,
+            &[],
+            None,
+            &standalone_auth_context(),
+        ));
+        assert!(message.contains("must be set together"), "{message}");
+    }
+    #[test]
+    fn public_key_header_is_never_combined_with_a_witness() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let member = checked_app_auth_key_fixture();
+        let account = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        let state = minimal_state_with_account(&account);
+        let method = Method::POST;
+        let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
+        let body = b"{\"deploy\":true}";
+        let witness = multisig_witness(
+            state.network_id_ref(),
+            &account,
+            &method,
+            &uri,
+            body,
+            (crate::utils::unix_now_ms(), "public-key-with-witness"),
+            &[&member],
+        );
+        let headers = with_public_key_header(
+            witness_headers(&account, &witness),
+            &public_key_header_value(member.public_key()),
+        );
+        let message = refused(verify_canonical_request(
+            &state,
+            &headers,
+            &method,
+            &uri,
+            body,
+            None,
+            &standalone_auth_context(),
+        ));
+        assert_eq!(
+            message,
+            "X-Iroha-Witness must not be combined with X-Iroha-Public-Key"
+        );
+    }
+    #[test]
+    fn public_key_header_names_the_registered_signing_key_when_one_exists() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let transaction_key = checked_app_auth_key_fixture();
+        let signing_key = checked_app_auth_key_fixture();
+        let account = AccountId::new(transaction_key.public_key().clone());
+        let state = signing_key_state_with_account(&account);
+        install_signing_key(&state, &account, &signing_key);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/signing-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let request = (&method, &uri, &b""[..]);
+        let verify = |headers: &HeaderMap| {
+            verify_canonical_request(
+                &state,
+                headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            )
+        };
+        let envelope = Some((OffchainSignaturePurposeV1::ToriiCanonicalRequest, 1));
+        let verified = verify(&with_public_key_header(
+            offchain_signed_headers(
+                &state,
+                &account,
+                &signing_key,
+                envelope,
+                request,
+                "public-key-signing-key",
+            ),
+            &public_key_header_value(signing_key.public_key()),
+        ))
+        .expect("the registered signing key is accepted")
+        .expect("signed request");
+        assert_eq!(&verified.signer, signing_key.public_key());
+        assert!(verified.offchain_signing_key);
+        let message = refused(verify(&with_public_key_header(
+            offchain_signed_headers(
+                &state,
+                &account,
+                &signing_key,
+                envelope,
+                request,
+                "public-key-controller-key",
+            ),
+            &public_key_header_value(transaction_key.public_key()),
+        )));
+        assert!(
+            message.starts_with("invalid signature material")
+                && message.contains("registered signing key"),
+            "{message}"
+        );
+    }
+    #[test]
+    fn fee_quote_fallback_binds_a_present_public_key_header() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let key_pair = checked_app_auth_key_fixture();
+        let foreign = checked_app_auth_key_fixture();
+        let authority = AccountId::new(key_pair.public_key().clone());
+        let state = minimal_state_without_accounts();
+        let method = Method::POST;
+        let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
+        let body = fee_quote_body(&authority, &authority);
+        let verify = |headers: &HeaderMap| {
+            verify_fee_quote_canonical_request(
+                &state,
+                headers,
+                &method,
+                &uri,
+                &body,
+                &standalone_auth_context(),
+            )
+        };
+        let foreign_headers = with_public_key_header(
+            signed_headers_for_test(
+                state.network_id_ref(),
+                &authority,
+                &key_pair,
+                &method,
+                &uri,
+                &body,
+                "fee-quote-public-key-foreign",
+            ),
+            &public_key_header_value(foreign.public_key()),
+        );
+        let message = refused(verify(&foreign_headers));
+        assert!(
+            message.starts_with("invalid signature material") && message.contains("does not bind"),
+            "{message}"
+        );
+        let bound_headers = with_public_key_header(
+            signed_headers_for_test(
+                state.network_id_ref(),
+                &authority,
+                &key_pair,
+                &method,
+                &uri,
+                &body,
+                "fee-quote-public-key-bound",
+            ),
+            &public_key_header_value(key_pair.public_key()),
+        );
+        let verified = verify(&bound_headers)
+            .expect("the bound key authenticates the self-registering authority")
+            .expect("signed request identity");
+        assert_eq!(verified.account, authority);
+        assert_eq!(verified.signer, key_pair.public_key().clone());
+    }
+    #[test]
+    fn replay_binding_distinguishes_the_public_key_header() {
+        let network_id = test_network_id(0x41);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let parts = CanonicalRequestParts {
+            method: &method,
+            uri: &uri,
+            body: &[],
+        };
+        let mut headers = HeaderMap::new();
+        let absent =
+            canonical_request_replay_binding(&network_id, &headers, parts).expect("binding");
+        headers.insert(HEADER_PUBLIC_KEY, "AAAA".parse().expect("header"));
+        let present =
+            canonical_request_replay_binding(&network_id, &headers, parts).expect("binding");
+        assert_ne!(absent, present);
+    }
+    #[test]
+    fn public_key_wire_preflight_accepts_key_bytes_and_refuses_malformed_values() {
+        let key = checked_app_auth_key_fixture();
+        validate_canonical_request_public_key_wire_value(&public_key_header_value(
+            key.public_key(),
+        ))
+        .expect("canonical key bytes pass the wire preflight");
+        for value in [
+            String::new(),
+            "AAA".to_owned(),
+            "A".repeat(CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1 + 4),
+        ] {
+            validate_canonical_request_public_key_wire_value(&value)
+                .expect_err("a malformed public key header value must fail the preflight");
+        }
     }
 }

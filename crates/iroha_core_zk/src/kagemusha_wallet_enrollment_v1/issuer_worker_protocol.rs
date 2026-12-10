@@ -75,6 +75,10 @@ impl VerifierPreparationV1 {
         if account.is_empty() || account.len() > 4096 {
             return Err(Error("account original bound"));
         }
+        // TODO(account-id cutover): take the owner key from the carried
+        // `PreKeyDispatchV1::account_public_key` once it is bound to `account`
+        // (`specs/account_id_commitment.md` section 6.5); an ID no longer
+        // yields its key.
         let (algorithm, owner) = dispatch
             .account
             .try_signatory()

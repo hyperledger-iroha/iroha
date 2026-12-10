@@ -285,8 +285,8 @@ impl AccountAddress {
     ///
     /// Returns [`AccountAddressError`] when the controller payload cannot be decoded.
     pub fn to_account_id(&self) -> Result<AccountId, AccountAddressError> {
-        let controller = self.to_account_controller()?;
-        Ok(AccountId { controller })
+        self.to_account_controller()
+            .map(AccountId::from_embedded_controller)
     }
     pub(crate) fn to_account_controller(&self) -> Result<AccountController, AccountAddressError> {
         self.controller.to_account_controller()

@@ -173,7 +173,10 @@ fn sorafs_authority_reads_project_exact_typed_schemas_and_required_canonical_aut
             norito::json!([
                 {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [],
                  "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
-                {"IrohaCanonicalWitness": []}
+                {"IrohaCanonicalWitness": []},
+                {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [],
+                 "IrohaCanonicalPublicKey": [], "IrohaCanonicalSignature": [],
+                 "IrohaCanonicalTimestampMs": []}
             ])
         );
         // This checks the original mounted HTTP target's canonical-auth policy.

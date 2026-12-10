@@ -381,6 +381,8 @@ fn original_disabled_profile_refuses_valid_native_runtime_activation() {
         ("reserve", &selected.reserve.account),
         ("orderbook", &selected.orderbook.account),
     ] {
+        // TODO(account-id cutover): the role account no longer carries its key;
+        // read it from the role's credential file.
         let key = entry.try_signatory().unwrap();
         let mut binding = toml::Table::new();
         binding.insert(

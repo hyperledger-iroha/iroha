@@ -5,7 +5,8 @@ Taira's fresh genesis (section 9.2) and Minamoto's re-keying adoption import
 (section 9.3). The code still implements the embedded-controller layout of
 [`account_structure.md`](account_structure.md). At the cutover this record
 replaces that document's sections 2.3 to 2.7 and section 5, and the code,
-fixtures and SDKs move to it in one change. The key-extraction inventory of
+fixtures and SDKs move to it in the landing order of section 9.4. The
+key-extraction inventory of
 2026-12-09 settled the surfaces in sections 6 and 7, and the independent review
 of the same day settled the layout, admission order, fees and registration
 rules; the items still **OPEN** are listed in section 11. This revision is
@@ -91,8 +92,8 @@ deterministic identity owned by protocol logic (custody, vaults, escrow, keyless
 roles). It has no controller, and no witness can match it, so it can never
 authorize a signed object. It replaces today's
 `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
-(`crates/iroha_crypto/src/protocol_key.rs`; 35 non-test uses in 19 files, every
-one seen wraps the derived point in `AccountId::new`). Reasons for a class
+(`crates/iroha_crypto/src/protocol_key.rs`; every non-test use wraps the
+derived point in `AccountId::new`). Reasons for a class
 rather than keeping derived-key commitments:
 
 - The derived Ed25519 point's safety rests on the discrete-log assumption. A
@@ -389,9 +390,10 @@ same function.
   signature as soon as they decode them. It gains `account_id()`.
 - `AuthorityWitness` (owned) and `AuthorityWitnessRef<'_>` (borrowed) are new:
   the transaction witness of section 5.2, a controller as algorithm-tagged key
-  bytes that decoding never turns into keys. `AuthorityWitness` gains
-  `account_id()` over those bytes, and `SignedTransaction::authority_witness()`
-  returns the borrowed view. Consumers check a binding with
+  bytes that decoding never turns into keys. Its `Single` variant is also the
+  key witness of signed queries and sealed commitments (sections 5.5 and 5.6). `AuthorityWitness` gains
+  `account_id()` over those bytes. A transaction's witness is read through the
+  checked accessors below, never directly. Consumers check a binding with
   `witness.binds(&authority)` (a controller: `authority.is_bound_to(&controller)`)
   and never compare `commitment_id_bytes()` with an ID. Step A of section 5.3
   has one conversion into keys: `AuthorityWitnessRef::single_public_key()` and,
@@ -399,6 +401,26 @@ same function.
   `-> Result<PublicKey, WitnessKeyError>`. `WitnessKeyError` separates
   `NotSingleKey` (a multisig witness), `UnsupportedImplementation` and
   `MalformedKey`, and the decoded key's payload equals the witness bytes.
+- A carried witness is untrusted input until steps W1 to W4 of section 5.3
+  pass, so no API on `SignedTransaction` yields a key, an algorithm or a policy
+  member before they do. The accessors (`transaction/signed.rs`, re-exported
+  from `iroha_data_model::transaction`):
+
+  | Accessor | Checks | Yields |
+  | --- | --- | --- |
+  | `SignedTransaction::bound_authority_witness() -> Result<BoundAuthorityWitness<'_>, TransactionSignatureError>` | W1, W2, W2b, W3 and W4, in that order; decodes no key | the bound witness |
+  | `BoundAuthorityWitness::view() -> AuthorityWitnessRef<'_>` | none further | the witness, whose keys and members are the authority's own |
+  | `BoundAuthorityWitness::authorizing_keys() -> Result<AuthorizingKeys<'_>, TransactionSignatureError>` | for multisig, the section 5.4 bundle checks in their order; decodes no key | `AuthorizingKeys::Single { algorithm, key }`, or `AuthorizingKeys::Multisig { policy, members }` with the member each bundle entry names, in bundle order: the keys step A admits |
+  | `SignedTransaction::carried_authority_witness() -> CarriedAuthorityWitness<'_>` | none | the bare encoding (`encode()`) and its length (`encoded_len()`), for encoding, size accounting (section 5.8) and diagnostics; no key, algorithm or member accessor |
+
+  `SignedTransaction::authority_witness()` is removed.
+  `SignedTransaction::verify_signature` is built on `bound_authority_witness()`
+  and `authorizing_keys()`, so Core does not copy the checks. The reason is the
+  forgery input: a payload naming the authority of one account, with the
+  witness and signature of another key. A key read from the carried witness
+  without W4 verifies that signature, and the transaction is accepted under the
+  first account's authority. Section 5.3 lists the paths that must take their
+  key from the checked accessor.
 - `AccountId` gains `class()`, `curve_id() -> Option<u8>` (the clear byte of a
   single-key ID), the fallible `single_key_algorithm()` of section 2.3 and
   `is_bound_to(&AccountController) -> bool`.
@@ -422,9 +444,73 @@ same function.
   the transaction witness is charged by the same helper on `AuthorityWitness`
   in place of `AccountController::for_each_admission_clone_layout`
   (`account/controller.rs`).
-- `TransactionBuilder::try_sign_multisig` and `build_with_signature`
-  (`transaction/signed.rs`), and the client builder, take the witness: the
-  policy for multisig, the public key for an external single-key signature.
+- The `TransactionBuilder` signing APIs (`transaction/signed.rs`) that survive
+  take the witness: `try_sign_multisig_with_policy` (and its panicking form
+  `sign_multisig_with_policy`) takes the policy, and `try_build_with_signature`
+  takes the public key for an external single-key signature. Signing with a
+  private key (`sign`) derives the witness from the key. The client builder
+  follows. `build_with_signature(signature)`, `try_sign_multisig(signers)` and
+  `sign_multisig(signers)` read the controller out of the ID. Preparation moves
+  every caller whose surviving form needs nothing the series adds; the series
+  commit that adds what a remaining caller needs moves it. They are deleted at
+  the flip (section 9.4).
+- `TransactionBuilder::try_build_with_multisig_signatures(policy, signatures)`
+  is new: it builds a multisig transaction from external signatures, as
+  `try_build_with_signature` does for one key. In order:
+  1. The authority must be `AccountId::new_multisig(policy)`, or
+     `AuthorityPolicyMismatch`.
+  2. It merges any bundle attached with `with_multisig_signatures` and sorts
+     the entries by member.
+  3. It runs the section 5.4 checks in the order verification uses:
+     `NoSignatures`, then `NonCanonicalMultisigSignatures` for a duplicate
+     member, then `UnknownMultisigSigner` for an index past the members.
+  4. It takes the first entry's signature as the primary signature and
+     attaches the policy as the witness.
+
+  It verifies no signature and runs no payload-state check, as
+  `try_build_with_signature`.
+- New errors join the enum of their nearest siblings (paths below
+  `crates/`):
+
+  | Error | Enum | File | Raised |
+  | --- | --- | --- | --- |
+  | `ProtocolAuthority`, `AuthorityWitnessMismatch`, `MalformedAuthorityWitness` | `TransactionSignatureError` | `iroha_data_model/src/transaction/signed.rs` | steps W1, W2 and W4, W3 and A (section 5.3); the sealed-commitment order and `try_sign` (section 5.6) |
+  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | the builder only: `TransactionBuilder::try_sign_multisig_with_policy` (section 5.2) and `try_build_with_multisig_signatures` (above); admission never raises it |
+  | `AuthorityWitnessMismatch` | `SignatureRejectionCode` | `iroha_core/src/tx.rs` | rejection code of W2 and W4 |
+  | `AuthorityKeyMismatch` | `SignedQueryValidationError` | `iroha_data_model/src/query/mod.rs` | witness variant and binding of a signed query (section 5.5) |
+  | `MultisigRegistrationRequired`, `AccountControllerConflict` | `AccountAdmissionError`, reported at execution start as `ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(_))` | `iroha_data_model/src/isi/mod.rs` | execution start (section 7.1, order); `MultisigRegistrationRequired` also at implicit receive (section 7.3) |
+  | `AccountControllerMismatch`, `AccountControllerRequired`, `InvalidAccountController`, `ProtocolAccountRegistration`, `ProtocolAccountNotCreated`, `UnassignedCurve` | `AccountAdmissionError`, inside `InstructionExecutionError::AccountAdmission` | `iroha_data_model/src/isi/mod.rs` | registration, implicit receive and the clear-curve check (section 7.3) |
+  | `ProtocolIssuer`, `IssuerControllerUnrevealed` | `AxtIssuerResolutionError` | `iroha_core/src/nexus/space_directory.rs` | AXT issuer binding (section 7.1) |
+  | `AccountController(AccountId)` | `FindError` | `iroha_data_model/src/query/error.rs` | a section 7.1 reader finds no record |
+  | Object binding errors | the enum section 6.2 names for each object | the object's file | section 6.2 |
+
+  `MalformedAuthorityWitness(String)` carries diagnostic text, as
+  `CryptoError(String)` does. `TransactionSignatureError` derives no codec
+  (`Debug, Clone, PartialEq, Eq, Error`), so the text is never stored, hashed
+  or emitted as an event. Core maps each new variant to a fixed code in
+  `signature_rejection_code` (`iroha_core/src/tx.rs`); the first three rows are
+  the codes of the section 5.3 table:
+
+  | Variant | `SignatureRejectionCode` | Code |
+  | --- | --- | --- |
+  | `ProtocolAuthority` | `UnsupportedAuthority` (existing) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` |
+  | `AuthorityWitnessMismatch` | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` |
+  | `MalformedAuthorityWitness` | `MalformedSignature` (existing) | `PRTRY:TX_SIGNATURE_MALFORMED` |
+  | `AuthorityPolicyMismatch` | `AuthorityWitnessMismatch` | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` |
+
+  `AuthorityPolicyMismatch` is raised only by the builder. Every total map over
+  `TransactionSignatureError` that needs a rejection code gives it
+  `AuthorityWitnessMismatch`'s code. The diagnostic text survives only in
+  `SignatureVerificationFail.detail`,
+  which has no codec either. Torii returns it to the submitter in the HTTP
+  error envelope beside the `x-iroha-reject-code` header
+  (`lib_pipeline_handlers.rs` `accept_transaction_metadata`), and logs it. MCP's
+  `signature_error_code` (`iroha_torii/src/mcp/transaction_artifacts.rs`) maps
+  every variant to a closed `SignatureFailureCode` and echoes no diagnostics.
+  It gains `protocol_authority`, `authority_witness_mismatch` and
+  `malformed_authority_witness`, one per new admission variant, as it names the
+  existing ones, and maps `AuthorityPolicyMismatch` to
+  `authority_witness_mismatch`.
 
 ## 5. Controller witness
 
@@ -433,6 +519,13 @@ same function.
 A witness `W` binds to an ID when `W.account_id()` equals the ID byte for byte.
 That one comparison covers the class, the clear curve identifier and the
 digest. Verifiers never compare a witness with a stored controller instead.
+
+No producer emits an object whose witness does not bind the account it names.
+The transaction builder (section 5.2), `SignedSealedTransactionCommitment::try_sign`
+(section 5.6), the Connect approval encoder (section 6.4) and every `try_sign`
+constructor of a section 6.2 object refuse such a witness before they sign or
+encode. The one exception is query signing, which attaches the key and leaves
+the refusal to `verify_signature` (section 5.5).
 
 ### 5.2 Transactions
 
@@ -471,9 +564,39 @@ so decoding a transaction never decodes a point; step W3 checks the witness's
 structure and step A builds a `PublicKey` only for the keys the transaction
 uses (section 5.3). `AccountController` is not the transaction witness: its
 `PublicKey` members decode points as they are decoded.
-`SignedTransaction::authority_witness()` returns the borrowed view
-`AuthorityWitnessRef<'_>`, and `AuthorityWitness::account_id()` hashes the
-bytes as encoded.
+`SignedTransaction::bound_authority_witness()` returns the witness only after
+steps W1 to W4, and `carried_authority_witness()` yields its encoding and no
+key (section 4). `AuthorityWitness::account_id()` hashes the bytes as encoded.
+
+Norito encoding. `AuthorityWitness`, `AuthorityWitnessPolicy` and
+`AuthorityWitnessMember` (`account/witness.rs`) derive the codec in the layout
+of `norito.md` "Derived Record Layout": fields in declaration order, each
+framed as `[len][payload]`, `Single` with tag 0 and `Multisig` with tag 1.
+`algorithm` is `iroha_crypto::Algorithm`, a derived fieldless enum, so its
+payload is its wire tag as a little-endian `u32` in the minor-0 layouts (a
+varint in the dense layout), framed like any other field. It is not the
+one-byte algorithm tag that leads a `PublicKey`'s bytes. `key` is a `Vec<u8>`:
+an 8-byte count, then the bytes. In the default compact layout the bare
+payload of V1's Ed25519 single-key witness is 50 bytes: the 4-byte variant
+tag, the 5-byte `algorithm` field and the 41-byte `key` field. Each Ed25519
+member of a multisig witness takes 50 bytes, and V5's witness is 171 bytes.
+`account/witness/codec_tests.rs` pins V1, V2 (51 bytes) and V5 byte for byte,
+and `tests/account_id_commitment_vectors.rs` pins the length and BLAKE2b-256
+of every witness in the vectors.
+
+JSON form. A witness's JSON is the JSON form of `AccountController`:
+`{"kind":"Single","payload":"<key>"}` or `{"kind":"Multisig","payload":
+{"version":1,"threshold":<t>,"members":[{"public_key":"<key>","weight":<w>},
+...]}}`, where `<key>` is the `PublicKey` text spelling
+(`account/witness/json.rs`). The decoder reads each key's algorithm and bytes
+from that text (`iroha_crypto::public_key_text_parts`) without decoding the
+key, and leaves the structure to step W3. It refuses an unknown field at
+every level: the witness envelope (`kind`, `payload`), the policy and each
+member. It inherits the `PublicKey` text cap
+of `MAX_PUBLIC_KEY_PAYLOAD_BYTES` (8,258 payload bytes), which the Norito
+decoder does not apply. Every witness that passes step W3 fits under the cap;
+a W3-invalid key longer than the cap encodes to JSON but does not decode from
+it.
 
 The witness is:
 
@@ -523,8 +646,8 @@ W2b included, as its own verification.
 
 `TransactionBuilder` attaches the witness when signing: for a single key it
 checks `AccountId::new(signing_public_key) == payload.authority` (existing
-`AuthorityKeyMismatch`); for multisig, `try_sign_multisig` takes the policy with
-the bundle and checks `AccountId::new_multisig(policy) == payload.authority`
+`AuthorityKeyMismatch`); for multisig, `try_sign_multisig_with_policy` takes the
+policy with the bundle and checks `AccountId::new_multisig(policy) == payload.authority`
 (new `AuthorityPolicyMismatch`).
 
 ### 5.3 Admission order and errors
@@ -532,14 +655,14 @@ the bundle and checks `AccountId::new_multisig(policy) == payload.authority`
 The checks run in stateless `accept` (`crates/iroha_core/src/tx.rs`
 `validate_with_now_and_signature_check`), in this order, on every path: the
 ordinary path, the single-Ed25519 fast paths (`has_single_ed25519_signature`,
-`parsed_single_ed25519_key`), `verify_signature_for_check` and the batch Ed25519
-precheck, which applies steps L to A before it adds a transaction to a batch.
-No path skips or reorders a step.
+`parsed_single_ed25519_key`), `verify_signature_for_check` and the batch
+prechecks, each of which applies steps L to A before it adds a transaction to a
+batch. No path skips or reorders a step.
 
 | Step | Check | `TransactionSignatureError` | Rejection code |
 | --- | --- | --- | --- |
-| L | Limits: signature count (primary plus bundle entries) at most `max_signatures`; envelope length, witness included, at most `max_tx_bytes` | the existing limit errors | as today |
-| W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` |
+| L | Limits: signature count as `SignedTransaction::signature_count` reports it at most `max_signatures`; envelope length, witness included, at most `max_tx_bytes` | the existing limit errors | as today |
+| W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` (`SignatureRejectionCode::UnsupportedAuthority`) |
 | W2 | Witness variant matches the class | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` (new `SignatureRejectionCode::AuthorityWitnessMismatch`) |
 | W2b | Bundle presence matches the class: absent for single key, present for multisig | `UnexpectedMultisigSignatures` / `MissingMultisigSignatures` (existing, moved here) | as today |
 | W3 | Witness structure, decoding no key. Single key: the key bytes pass the algorithm's structural envelope (`iroha_crypto::validate_public_key_structure(algorithm, payload)`: exact length for every fixed-length algorithm; for SM2 the identifier prefix, UTF-8 identifier, length and SEC1 tag; section 5.7). Multisig: version 1, 1 to 65,535 members, members strictly increasing in canonical order, non-zero weights, non-zero threshold at most the total weight, every member key structurally valid | `MalformedAuthorityWitness` (new) | `PRTRY:TX_SIGNATURE_MALFORMED` |
@@ -553,15 +676,68 @@ Notes:
   check run after signature verification, at the end of
   `validate_with_now_and_signature_check`. They move first so that no hashing,
   key decoding or verification is spent on an oversized transaction.
-- **W2b closes an existing hole.** Today the bundle-presence check sits only in
-  `SignedTransaction::verify_signature` (`signed.rs`), which the fast paths
-  never reach: `has_single_ed25519_signature` and `parsed_single_ed25519_key`
-  ignore `multisig_signatures`, and `verify_signature_for_check` returns after
-  the primary signature. Since the queue deduplicates by payload hash, a relay
-  could attach a bundle to someone's single-key transaction; the copy would pass
-  admission and then be refused by handlers that treat a bundle as
-  disqualifying (`executor/generic_carrier.rs`, the reputation-journal exemption
-  in `executor.rs`). With W2b on every path that copy never enters the queue.
+- **Fee payment intent.** The envelope checks that precede the table today keep
+  their place before L: `validate_common` (network domain, clock drift, and the
+  fee payment intent in `validate_common_envelope`), then the TTL and expiry
+  checks. None of them hashes or decodes a key.
+  `SignedTransaction::verify_signature` also checks the fee payment intent
+  (`TransactionPayload::validate_fee_payment_intent`) first, before W1.
+- **Before the flip.** W1 refuses nothing: until the flip `AccountId::class`
+  derives the class from the embedded controller, so a protocol account reports
+  `SingleKey`. Step A cannot meet a malformed bound key: W4 compares the witness
+  with the embedded controller (`AuthorityWitnessRef::binds`), which was
+  decoded with the ID, so a key that binds decodes. Both refusals become
+  reachable at the flip.
+- **Step A's placement.** Today Core's algorithm admission
+  (`ensure_signing_allowed`, `tx.rs`) runs before `verify_signature_for_check`,
+  ahead of every witness check, and reads every policy member. It runs after
+  W1 to W4 and the section 5.4 bundle checks instead: Core calls
+  `bound_authority_witness()`, then `authorizing_keys()` (section 4), and
+  admits exactly the keys `AuthorizingKeys` returns. Verification then decodes
+  those keys and runs S.
+- **Checked accessor on every fast path.** A path that accepts without the full
+  `verify_signature` takes its key from the checked accessor
+  (`bound_authority_witness()`, then `authorizing_keys()`), never from the
+  carried witness. The paths:
+
+  | Path | Site |
+  | --- | --- |
+  | Core's prechecked single-Ed25519 path | `tx.rs` `verify_signature_for_check`, `SignatureCheck::PrecheckedSingleEd25519` with `has_single_ed25519_signature`, which returns before verification |
+  | The prepared-key path | `tx.rs` `parsed_single_ed25519_key`, stored as `PreparedTransactionMetadata::single_ed25519_key` and read by `verify_signature_for_check`'s batch verification, `single_ed25519_precheck_parts`, block `verify_ed25519_groups` and gossip `verify_ingress_ed25519_batches` |
+  | Signature-check overrides | `SignatureCheck::Override`, which carries a precheck's verdict into admission (`validate_with_now_with_signature_result_and_prepared_metadata`; `validate_entrypoint_with_signature_check` with `signature_prechecked`) |
+  | The block BLS batch precheck | `block.rs` `precheck_bls_transaction_signatures` |
+  | Torii's Ed25519 batch precheck | `lib.rs` `precheck_transaction_batch_ed25519`, then `into_accepted_after_single_ed25519_precheck` |
+
+  Each path has a test with the forgery input of section 4: authority `V`,
+  the witness `Single { Ed25519, Ka }` of another key `Ka`, and `Ka`'s
+  signature over the payload hash. The test expects refusal at W4
+  (`AuthorityWitnessMismatch`) and no admission.
+- **Batch prechecks.** No batch path applies L to A before batching today:
+  block validation (`block.rs` `precheck_bls_transaction_signatures` and
+  `verify_ed25519_groups`), gossip ingress (`gossiper.rs`
+  `verify_ingress_ed25519_batches`, called by `admit_transaction_gossip_entries`)
+  and Torii (`lib.rs` `precheck_transaction_batch_ed25519`). Each applies L to
+  A to a transaction before it adds the transaction to a batch.
+- **What L counts.** L counts signatures as `signature_count` does: 1 for a
+  single-key or protocol authority, the bundle length for a multisig authority,
+  whose primary signature is the first entry's (section 5.4). A bundle attached
+  to a single-key transaction is not counted; the envelope length in L bounds
+  it, and W2b refuses it. This is today's count.
+- **W2b before A.** Today both bundle-presence refusals run after step A's
+  algorithm admission (`ensure_signing_allowed`, which covers the authority's
+  keys and the bundle's signers). `verify_signature_for_check` (`tx.rs`), which
+  every path reaches, refuses a bundle on a single-key transaction
+  (`UnexpectedMultisigSignatures`) before any verdict, but
+  `validate_with_now_and_signature_check` calls it after
+  `ensure_signing_allowed`. A multisig transaction without a bundle is refused
+  (`MissingMultisigSignatures`) only in the data model's
+  `SignedTransaction::verify_signature`, also after step A. The cutover moves
+  both to W2b, before A, on every path. A copy that a relay makes by attaching a
+  bundle to someone's single-key transaction, which the queue's payload-hash
+  deduplication cannot tell apart, therefore never reaches algorithm admission,
+  the queue, or the handlers that treat a bundle as disqualifying
+  (`executor/generic_carrier.rs`, the reputation-journal exemption in
+  `executor.rs`).
 - **Structure before decoding.** W3 and W4 need no cryptographic
   implementation, so every node computes and checks the binding of a policy
   whose members include algorithms it does not implement. `AuthorityWitness`
@@ -578,6 +754,18 @@ Notes:
   member can no longer sign. A policy is validated in full once, at
   registration (section 7.3), and the controller record holds only fully
   validated policies.
+- **W3's interface.** `AuthorityWitnessRef::check_structure` (and
+  `AuthorityWitness::check_structure`, `account/witness.rs`) is step W3. It
+  returns `WitnessStructureError`: `MalformedKey` for a key outside its
+  algorithm's envelope, and `Policy` for a policy shape rule. Admission maps
+  both to `MalformedAuthorityWitness`. A single key is checked with
+  `validate_public_key_structure`. A multisig witness is checked first with
+  the commitment's shape rules (`account/commitment.rs` `check_multisig`), then
+  each member key with `validate_public_key_structure`. The shape rules
+  include a member key of at most 65,535 bytes, as the preimage's
+  `key_len:u16` requires (section 3.2). That rule decides no verdict, because
+  every structurally valid key is at most 8,258 bytes (section 5.7); it only
+  makes an oversized key a `Policy` error instead of `MalformedKey`.
 
 ### 5.4 Multisig bundle
 
@@ -603,26 +791,89 @@ then checks `InsufficientMultisigWeight`.
 ### 5.5 Signed queries
 
 `SignedQuery` (`crates/iroha_data_model/src/query/mod.rs`) gains
-`authority_key: PublicKey` after `payload`, outside `QueryRequestWithAuthority`
-and so outside the signed bytes. Queries stay single-key only, so the witness
-type is a key, not a controller. Its JSON forms (`SignedQueryJson`,
-`SignedQueryCanonicalJson`) gain the same field. `SignedQuery::verify_signature`
-checks, in order: authority class single key (`AuthorityNotSingleKey`); key
-structurally valid for its algorithm (`InvalidSignatureMaterial`);
-`AccountId::new(authority_key) == payload.authority`
-(`AuthorityKeyMismatch`, new); the key decodes canonically
-(`InvalidSignatureMaterial`); then the signature (`InvalidSignature`).
+`authority_key: AuthorityWitness` after `payload`, outside
+`QueryRequestWithAuthority` and so outside the signed bytes. Queries stay
+single-key only: the field is the witness of section 5.2 restricted to its
+`Single` variant, and the order below refuses a `Multisig` value with a named
+error before anything else is read from it.
+
+The field is the raw witness, not a `PublicKey`, because a `PublicKey` field
+validates and decodes its key while the query is Norito-decoded, before any
+check below could run; the raw form keeps the transaction's order of
+structure, binding, then decoding (section 5.3). It is `AuthorityWitness`
+rather than a narrower single-key type because that gives a single-key witness
+one canonical encoding, Norito and JSON, wherever it appears (transactions,
+queries, sealed commitments and the Musubi release envelope), with one
+decoder, one structural check and one commitment function; a narrower type
+would give the same key a second wire form. The `Multisig` variant is not a
+second encoding of a single-key witness: it never binds a single-key ID.
+
+Its JSON forms (`SignedQueryJson`, `SignedQueryCanonicalJson`) gain the same
+field in the `AuthorityWitness` JSON form (section 5.2; section 11, item 10), which for a
+single key is the `PublicKey` spelling read without decoding the key.
+`SignedQuery::verify_signature` checks, in order: authority class single key
+(`AuthorityNotSingleKey`); witness variant `Single` (`AuthorityKeyMismatch`,
+new); key structurally valid for its algorithm
+(`iroha_crypto::validate_public_key_structure`; `InvalidSignatureMaterial`);
+`authority_key.account_id() == payload.authority`, decoding no key
+(`AuthorityKeyMismatch`); the key decodes canonically, which fails for an
+algorithm this build does not implement (`InvalidSignatureMaterial`); then the
+signature (`InvalidSignature`). `SignedQuery::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass; the verifier then decodes it with
+`AuthorityWitnessRef::single_public_key()`.
+
+The field is `pub(super)`, private to the `query` module.
+`SignedQuery::new(signature, payload, authority_key)` assembles the three fields
+unchecked, as a decoder does. `SignedQuery::authority_key()` is the only source
+of the key, and it yields the key only after the class, variant, structure and
+binding checks. `SignedQuery::carried_authority_key() ->
+CarriedAuthorityWitness<'_>` yields the field's canonical encoding (`encode()`)
+and its length (`encoded_len()`) only, for encoding, size limits (section 5.7)
+and diagnostics, and no key or algorithm, as
+`SignedTransaction::carried_authority_witness()` does (section 4).
+`SignedSealedTransactionCommitment` has the same two accessors (section 5.6).
+The reason is the forgery input of section 4: a key read from the field without
+the binding check verifies a query whose authority names another account.
+
+Signing attaches the key. `QueryRequestWithAuthority::try_sign` attaches the
+signing key pair's public key as the `Single` witness. It does not refuse a key
+that does not bind `payload.authority`, and its error type stays
+`iroha_crypto::Error`; `verify_signature` refuses such a query with
+`AuthorityKeyMismatch`. Today a query signed with a key that does not bind its
+authority is refused as `InvalidSignature`; from series step 2 (section 9.4) it
+is refused as `AuthorityKeyMismatch`. A bound key with a foreign signature
+stays `InvalidSignature`. Torii's signed-query execution
+(`iroha_torii/src/routing/signed_query_execution.rs`) maps
+`AuthorityKeyMismatch` to `ValidationFail::NotPermitted` with a fixed reason,
+as it maps `AuthorityNotSingleKey`.
 
 ### 5.6 Sealed commitments
 
-`SignedSealedTransactionCommitment` gains `authority_key: PublicKey` as its
-last field. Sealed commitments stay single-key only. The commitment's
-entrypoint hash is `HashOf` of the whole entrypoint, so it includes the key,
-as it already includes the signature. Order: protocol class
-(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), key
-structure (`MalformedAuthorityWitness`), binding (`AuthorityWitnessMismatch`),
-algorithm admission and implementation, key decoding
-(`MalformedAuthorityWitness`), signature.
+`SignedSealedTransactionCommitment` gains `authority_key: AuthorityWitness` as
+its last field, restricted to the `Single` variant as in section 5.5 and for the
+same reasons. Sealed commitments stay single-key only. The commitment's
+entrypoint hash is `HashOf` of the whole entrypoint, so it includes the
+witness, as it already includes the signature. Order: protocol class
+(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), witness
+variant `Single` (`AuthorityWitnessMismatch`, as step W2), key structure
+(`MalformedAuthorityWitness`), binding
+`authority_key.account_id() == payload.authority` (`AuthorityWitnessMismatch`),
+algorithm admission and implementation (`AlgorithmNotPermitted`,
+`UnsupportedImplementation`), key decoding (`MalformedAuthorityWitness`),
+signature. `SignedSealedTransactionCommitment::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass.
+
+Signing attaches the witness. `SignedSealedTransactionCommitment::try_sign`
+derives the public key of the signing key, attaches it as the `Single` witness
+and, before it signs, refuses with `AuthorityWitnessMismatch` when that witness
+does not bind `payload.authority`; no single key binds a multisig or protocol
+authority, so those are refused the same way. Its error type becomes
+`TransactionSignatureError`, which already converts the signing backend's
+`iroha_crypto::Error`, and `sign` panics where `try_sign` refuses. Today
+`try_sign` signs any payload without this check, so the refusal is a behaviour
+change made at the cutover.
 
 ### 5.7 Size limits
 
@@ -648,16 +899,32 @@ account reference it carries becomes 50 bytes.
 ### 5.8 Fee basis
 
 The Nexus per-byte fee bills `canonical_frame_len(payload)` plus the canonical
-Norito length of `authority_witness`. Today all three measurement sites in
-`crates/iroha_core/src/executor.rs` take the payload alone: the fee-admission
-precheck that computes `tx_bytes_len`, the settlement path and the execution
-path that opens `begin_execution_fee_meter`. They move to one function,
+Norito length of `authority_witness`. That length is the bare encoding of the
+`AuthorityWitness` value (`norito::codec::encode_adaptive`), as
+`WITNESS_PAYLOAD_PINS` (`tests/account_id_commitment_vectors.rs`) pins it: 50
+bytes for an Ed25519 single key. It has no Norito header and excludes the
+envelope's length prefix for the field. `fee_metered_bytes` adds the term at
+the flip (section 9.4), when the payload stops containing the controller.
+Before the flip `payload.authority` embeds the controller, so billing the
+carried witness as well would bill the key twice. Step L's envelope bound
+(section 5.3) does count the controller twice from series step 1 until the
+flip: once in the payload and once in the witness field. The three measurement
+sites in `crates/iroha_core/src/executor.rs` (the fee-admission precheck that computes
+`tx_bytes_len`, the settlement path and the execution path that opens
+`begin_execution_fee_meter`) bill one function,
 `fee_metered_bytes(&SignedTransaction)`, so admission, the meter and settlement
 bill the same number. The primary signature and the multisig bundle stay
 unbilled per byte, as today. Without this the witness, up to 8,258 bytes for a
 single key and up to `max_tx_bytes` for a policy, would travel free while the
 payload shrinks. The controller-record write is metered as gas (section 7.1).
 Both are declared under `execution_semantics` (section 9.1).
+
+A quote of an unsigned draft (`quote_nexus_fee_admission_draft`, the
+`FeeQuoteSubject::Draft` arm in `executor.rs`) takes the witness the signer will
+attach, or its canonical Norito length, as an explicit input with no default,
+and bills the draft's canonical frame length plus that length. A draft carries
+no witness, so a quote without it would set charge limits below the signed
+transaction's charge, and fee admission would refuse the signed transaction.
 
 ## 6. Other surfaces
 
@@ -684,47 +951,121 @@ error, never a lookup.
 Normative. "Signed bytes" says whether the witness is inside the bytes the
 signature covers. Every binding failure is reported before any signature is
 verified, and never counts as evidence of signer misbehaviour (no slashing or
-penalty path is reached by a binding failure). Only the transaction witness,
-and the Musubi compact release envelope that rebuilds a transaction, use the
-raw `AuthorityWitness`; every other object carries `PublicKey`,
-`MultisigPolicy` or `AccountController`, which validate keys as they decode,
-because its verifier checks a signature immediately.
+penalty path is reached by a binding failure). The raw `AuthorityWitness` is
+used by the transaction witness, the Musubi compact release envelope that
+rebuilds a transaction, and the single-key witnesses of signed queries and
+sealed commitments (only the `Single` variant), whose orders check a key's
+structure and binding before decoding it (sections 5.5 and 5.6). Every other
+object carries `PublicKey`, `MultisigPolicy` or `AccountController`, which
+validate keys as they decode, because its verifier checks a signature
+immediately.
 
 | Object (owner file) | Witness field | Type | Position | Signed bytes | Checks, in order | Error |
 | --- | --- | --- | --- | --- | --- | --- |
 | `SignedTransaction` (`transaction/signed.rs`) | `authority_witness` | `AuthorityWitness` (section 5.2) | fourth, last | no (in the envelope hash) | section 5.3 | section 5.3 |
-| `SignedQuery` (`query/mod.rs`) | `authority_key` | `PublicKey` | after `payload` | no | section 5.5 | section 5.5 |
-| `SignedSealedTransactionCommitment` | `authority_key` | `PublicKey` | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
-| Oracle `Observation` (`oracle/mod.rs`); the same value is retained in `FeeEvidenceWindowProofV1` reference observations (`fee_evidence.rs`) and re-verified by Core (`isi/oracle.rs`), the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no (`HashOf<Observation>` covers it) | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error with "oracle provider key does not match the provider", without slashing; fee-evidence verifiers: "reference provider key does not match the provider" |
-| DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider" error |
-| `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch` (replaces `MissingIssuerSignatory`) |
-| `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch` (replaces `MissingVerifierSignatory`) |
-| `VpnSignedQuoteV1` (`soranet/vpn.rs`) | `operator_key` | `PublicKey` (Ed25519) | after `signature` | no | operator class single key (`MultisignatureOperator`); clear curve `0x01` (`NonEd25519Operator`); `AccountId::new(operator_key) == body.operator_account_id` (`OperatorKeyMismatch`, new); signature (existing) | `VpnQuoteSignatureError` |
+| `SignedQuery` (`query/mod.rs`) | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.5) | after `payload` | no | section 5.5 | section 5.5 |
+| `SignedSealedTransactionCommitment` | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.6) | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
+| Oracle `Observation` (`oracle/mod.rs`), verified by Core at submission (`isi/oracle.rs`); the copies that conversion attempts and allocations retain as reference observations are re-verified through `FeeEvidenceWindowProofV1::verify` (`fee_evidence.rs`) by the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no: the signature, `Observation::hash()` and `ReportEntry.observation_hash` cover `ObservationBody` only, and nothing covers the key | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error, "oracle providers must use single-signature controllers" for the class and "oracle provider key does not match the provider" for the binding, without slashing; fee-evidence verifiers: "reference provider has no single signing controller" and "reference provider key does not match the provider" |
+| DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider account controller" error |
+| `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch`, "ticket issuer key does not match the issuer", for the class and the binding (replaces `MissingIssuerSignatory`) |
+| `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch`, "relay bandwidth proof verifier key does not match the verifier", for the class and the binding (replaces `MissingVerifierSignatory`) |
+| `VpnSignedQuoteV1` (`soranet/vpn.rs`) | `operator_key` | `PublicKey` (Ed25519) | after `signature` | no | operator class single key (`MultisignatureOperator`); clear curve `0x01` (`NonEd25519Operator`); `AccountId::new(operator_key) == body.operator_account_id` (`OperatorKeyMismatch`, new); signature (existing) | `VpnQuoteSignatureError`; `OperatorKeyMismatch` reads "VPN quote operator key does not match the operator account" |
 | `AliasAttestation` (`alias/mod.rs`, verifier in Core `alias/mod.rs`) | `attester_key` | `PublicKey` | last, after `context` | no (preimage over record and attester unchanged) | alias and context (existing); attester class single key; `AccountId::new(attester_key) == attester`; signature | `AliasError::InvalidAttestation("attester key does not match the attester")` |
 | `MusubiNamespaceDelegationV1` (`musubi.rs`), `MusubiSeedIngressReceiptV1` and `MusubiProviderBundleVerificationAttestationV1` (`musubi/archive_validation.rs`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (payload signature domains unchanged) | approvals bounded, sorted, unique (existing); the approving account (delegation owner, ingress broker, the binding's completion signer) is single key and `signer_policy` absent, with exactly one approval and `AccountId::new(approval.public_key) == account`; or multisig and `signer_policy` present with `AccountId::new_multisig(policy) == account`, every approval key a member; protocol class refused; signatures; weight at least the threshold | the existing Musubi `ParseError` reasons, plus "Musubi approval policy does not bind the account" |
+| `MusubiPublicationRuntimeAuthorizationV1` (`iroha_musubi_service/src/lib.rs`; verified by `verify_with_clock_skew`, signed through `MusubiPublicationRuntimeAuthorizationSigningProviderV1`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (the payload signature domain `AUTH_DOMAIN_V1` is unchanged) | payload, clock, operation and request binding (existing); approvals bounded, sorted, unique (existing); the publisher is not protocol class and `signer_policy` is absent for a single-key publisher, present for a multisig one with `AccountId::new_multisig(policy) == publisher`; the approval geometry of the bound policy fits one bounded approval set (today `controller_fits_publication_approval_bound`, read from the ID); single key: exactly one approval and `AccountId::new(approval.public_key) == publisher`; multisig: every approval key a member of the policy; signatures; weight at least the threshold. The signer attaches `signer_policy`: absent for the software single-key signer, which binds its key with `AccountId::bind_signer_key`, and the publisher's policy for a multisig provider | the existing `MusubiPublicationRuntimeTransportErrorV1` codes (`MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED`, `MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH`, `MUSUBI_RUNTIME_AUTHORIZATION_SIGNATURE_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_THRESHOLD_UNMET`; at signing `MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED` and `MUSUBI_RUNTIME_SIGNER_MISMATCH`), plus `MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH` (new) for class, presence and binding |
 | Musubi compact release envelope (`musubi/src/publish.rs`) | `authority_witness` | `AuthorityWitness` | after `multisig_signatures` | no | the rebuilt `SignedTransaction` passes section 5.3 | `PublicationError::InvalidEvidence` |
 | Private-settlement manifest and intent sponsor (`nexus/private_settlement.rs`; checked by `validate_private_settlement_sponsor_v1`) | `sponsor_policy` | `Option<MultisigPolicy>` | after `sponsor` | yes (manifest digest, carrier transaction payload) | sponsor not protocol class; policy present exactly when the sponsor is multisig; `AccountId::new_multisig(policy) == sponsor`; carrier-signer geometry within `PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1` | `PrivateSettlementValidityErrorV1::SponsorWitness` (new) for class, presence and binding; `SponsorQuorum` (existing) for geometry |
 | `PrivateSettlementAuditPayerAuthorizationV1`, `PrivateSettlementAuditViewKeyAuthorizationV1` (`nexus/private_settlement.rs`; verified in `iroha_core_privacy` `atomic_private_settlement/relation.rs`) | `account_policy` | `Option<MultisigPolicy>` | after `signatures` | no (`body` is signed) | authorized account not protocol class; policy present exactly when multisig; single key: one entry with `AccountId::new(entry.signer) == account`; multisig: binding, signers sorted and unique, members; signatures; weight | `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` |
-| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today); this validation also carries the Check's key disjointness (next row) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayCheckV1` (`sorafs/stream_token_gateway/native/check.rs`) | none: membership in the current policy's maps stands in for a witness | | | | stateless `validate_binding`: `expected_operator != expected_observer` only, key disjointness dropped; then Core `roles()`: both IDs members of the current policy's maps (gateway Check rule below) | stateless: `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`; `roles()`: Core `TransitionError::BindingMismatch` |
 | `SignerPurposeBindingV1::MusubiProviderAttestation` (`sorafs_manifest/src/signer/protocol.rs`; irohad `external_software_signer/musubi_subject.rs`, `musubi_attestation.rs`) | `provider_owner_controller`, `completion_signer_controller` | `Vec<u8>`, canonical Norito `AccountController` | each after its account field | yes (governed policy digest) | canonical decode within `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`; `account_id()` equals the account bytes; all before any private-key operation; member weights and thresholds then read from these controllers | the daemon's existing invalid-binding refusal |
 | Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1` and its digest domain are deleted, because the ID already commits to the controller | `MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification` |
-| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
-| Prepared onboarding and prepared transaction payloads signed by the server authority (Torii `routing.rs` `account_onboarding_receipt_signature_is_valid`, `prepared_transaction_payload_signature_is_valid`; SDK prepared and proof-required verifiers) | `authority_public_key` | `PublicKey` | next to the server signature | no | as the plan receipt | existing verification failures |
+| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`, and Python `PythonAccountOnboardingPlanReceiptV1` with `verify_python_account_onboarding_receipt_v1`, `iroha_python_rs/src/lib.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
+| Prepared onboarding and prepared transaction payloads signed by the server authority (Torii `routing.rs` `account_onboarding_receipt_signature_is_valid`, `prepared_transaction_payload_signature_is_valid`; client `verify_account_onboarding_prepared_transaction_v1`, `verify_account_faucet_prepared_transaction_v1`, `verify_account_onboarding_proof_required_result_v1` and the SDK mirrors) | none: every verifier already holds the key | | | | Torii: its configured onboarding or faucet signer key, bound with `bind_signer_key`; clients: the `authority_public_key` of the plan receipt they verified first (onboarding prepared and proof-required results) or of the retained faucet advertisement (faucet), bound to the same authority; then the server signature | existing verification failures |
 | `AccountFaucetAdvertisement` (`iroha_torii_shared/src/account_faucet_policy.rs`) | `authority_public_key` | `PublicKey` | after `authority` | not signed: clients retain the advertisement and pin the authority ID | `AccountId::new(authority_public_key) ==` pinned faucet authority; the prepared claim envelope's signature then verifies under that key | the existing prepared-envelope verification failure |
 | POS manifest in the example apps (`examples/android/retail-wallet/.../PosManifest.kt`, `examples/ios/NoritoDemo/Sources/PosManifest.swift`) | `operator_public_key` | 32-byte Ed25519 key | next to the operator signature | no | `AccountId::new(key) ==` operator ID; signature | the example parser's error |
 | JavaScript contract deployment manifest (`smartContractDeployment.js` `authorityDetails`, `smartContractDeploymentSubmit.js` `buildSignedManifestRegistrationStep`) | `signerPublicKey` | Ed25519 key in the deployment input | next to the manifest signature | no | `AccountId.new(key) ==` authority; manifest signature; provenance signer equals the key | the existing deployment-input error |
 | Torii canonical requests | `X-Iroha-Public-Key` or the multisig policy in `X-Iroha-Witness` | | headers | no | section 6.3 | section 6.3 |
 | Iroha Connect approval | `account_public_key` | `PublicKey` | after `account_id` | **yes** | section 6.4 | section 6.4 |
 | KAGEMUSHA enrollment and account authorization | `account_public_key` | `PublicKey` (Ed25519) | after `account` | **yes** (originals digest) | section 6.5 | section 6.5 |
-| DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest receives the verified controller from canonical auth (section 6.3) | section 7.1 |
+| DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest compares the signers with the keys canonical auth verified (section 6.3), and has no policy source for a multisig owner authenticated by an off-chain signing key (open item 22) | section 7.1 |
+
+Only tests verify `TicketEnvelopeV1` and `AliasAttestation` signatures.
+Core's stream-ticket registration checks the commitment only (`streaming.rs`
+`register_stream_ticket`). `verify_alias_attestation` (Core `alias/mod.rs`) is
+`#[cfg(test)]`, and only tests construct `AliasService`. Their rows bind any
+verifier that is added.
+
+**Gateway Check rule.** At the cutover the stateless
+`StreamTokenGatewayCheckV1::validate_binding` keeps only
+`expected_operator != expected_observer` and drops the disjointness of the two
+accounts' keys: it runs inside `StreamTokenGatewayRequestV1::validate()` before
+any policy is read, and an ID no longer yields its controller. The property is
+carried by the stateful path, because every Check route in Core
+(`evaluate_check` and `evaluate_current_rows`,
+`query/stream_token_gateway/check.rs`) reads the current policy right after
+the stateless validation, `roles()` refuses with `BindingMismatch` unless the
+expected observer is in the policy's `observers` and the expected operator in
+its `operators`, and `StreamTokenGatewayPolicyV1::validate()`, run when a
+policy is configured and whenever a stored policy is read back, refuses a key
+shared between the two maps. No controller is carried in the Check, no second
+copy is stored, and `roles()` gains no check.
+
+- Observable change: a Check naming two different accounts that share a key
+  (for example a single-key operator and a threshold-one multisig observer over
+  that key) is refused today by the stateless check:
+  `StreamTokenGatewayRequestV1::validate()` returns
+  `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`, which Core maps to
+  `TransitionError::Invalid` before it reads the policy, so the instruction fails
+  with `InvalidParameter(SmartContract("stream-token gateway rejected:
+  Invalid"))`. After the cutover the stateless check accepts the pair and Core
+  refuses it at `roles()` with `TransitionError::BindingMismatch` ("stream-token
+  gateway rejected: BindingMismatch"), or earlier with whichever stateful
+  refusal precedes `roles()` on that route (execution binding, floor or network
+  `BindingMismatch`, `Unavailable` for a missing policy, `Conflict` for a stale
+  policy revision or digest). The rejection reason is part of the transaction
+  result, so this is declared under `execution_semantics` (section 9.1). The
+  other callers of `request.validate()`, `iroha_wallet` gateway setup and
+  irohad's native gateway runtime, validate only Configure and Admit actions
+  and see no change.
+- Tests at the cutover: the data-model test
+  `gateway_check_rejects_distinct_accounts_with_shared_controller_keys`
+  (`native/request/tests/check.rs`) is inverted to assert that the stateless
+  check accepts such a pair and still refuses equal IDs. `iroha_core` gains one
+  test that such a Check is refused through the policy route (`evaluate_check`
+  against an installed valid policy, refused with `TransitionError::BindingMismatch`
+  by `roles()`) and one that a policy whose `operators` and `observers` share a
+  key cannot be installed (its Configure is refused through
+  `StreamTokenGatewayPolicyV1::validate()`), so the argument is pinned by
+  tests, not by reading.
 
 Objects whose verifier already holds the key only change the comparison to
 `AccountId::new(key) == id`: configuration parsers that pair an account with a
 configured key pair (`iroha_config` VPN operator, account-onboarding and faucet
-signers, stream-token admission and signer), `iroha_wallet` configuration,
-SoraFS provider-ingest signer qualification, the client direct-signer guards
+signers), irohad's stream-token runtimes, which load the operator and observer
+keys from the credential paths that `iroha_config` holds
+(`signer_operation/stream_token/native/runtime.rs` and `transactions.rs`,
+`sorafs_stream_token_gateway_runtime/native/transactions.rs`), `iroha_wallet`
+configuration, SoraFS provider-ingest signer qualification, the client
+direct-signer guards
 (`iroha/src/client/kagemusha/finality.rs`, `client/data_availability.rs`) and
 validator-to-peer lookups (section 6.10).
+
+The final-promotion observer signer
+(`irohad/src/signer_operation/final_promotion/observer_transaction.rs`
+`FinalPromotionObserverTransactionsV1`) verifies the provider's signature
+against `self.observer.try_signatory()`. The observer ID comes from
+`FinalPromotionCheckExpectedV1.observer`
+(`iroha_core/src/query/final_promotion_authority/observation.rs`), an input the
+caller trusts. No configuration item or provider holds the key today: the only
+implementation of the signer trait `FinalPromotionObserverCheckSignerV1` is a
+test type, nothing outside tests constructs `FinalPromotionCurrentCheckRuntimeV1`
+or calls `observer_transactions`, and `iroha_config` has no final-promotion
+section. Rule: `FinalPromotionObserverTransactionsV1::new` takes the observer's
+Ed25519 public key and binds it once with `bind_signer_key`, before any key
+I/O; `sign` verifies against that key. Production wiring, when it exists, takes
+the key from configuration in the shape of the stream-token observer's
+`authority.public_key` (`iroha_config` `SorafsStreamTokenAuthorityConfig`).
 
 ### 6.3 Torii
 
@@ -744,6 +1085,24 @@ validator-to-peer lookups (section 6.10).
   3,456 characters, ML-DSA-65 (1,952) 2,604 and Ed25519 44. A decoded length
   that is not a valid key of the algorithm is refused as invalid signature
   material before verification.
+- **Before the requirement** (phase 1, section 9.4) the header is optional.
+  Canonical HTTP auth neither reads nor refuses it:
+  `validate_canonical_request_singleton_headers` (`app_auth.rs`) names five
+  headers (`X-Iroha-Account`, `X-Iroha-Signature`, `X-Iroha-Timestamp-Ms`,
+  `X-Iroha-Nonce`, `X-Iroha-Witness`), and nothing refuses an unknown one. MCP
+  does refuse it: the target authentication header map admits only those five
+  names (`mcp.rs` `is_canonical_account_auth_header`; "unexpected ... in target
+  authentication header map") until that list names it. Clients and SDK
+  transports outside a browser may send the header before Torii reads it; the
+  Rust client does (`canonical_request_public_key_header_value`,
+  `client/canonical_request_auth.rs`). A browser transport (for example
+  JavaScript `toriiBrowserClient.js`) sends it only once the CORS allow-lists
+  listed below name `x-iroha-public-key` and are deployed: a browser sends a
+  custom header only after a preflight whose `Access-Control-Allow-Headers`
+  names it, and today's lists do not, so the request fails at the preflight.
+  The Taira edge answers the preflight itself (`return 204` for `OPTIONS`, with
+  its own list), so the edge list and Torii's `[torii.cors]` list must both
+  name it (section 9.2).
 - **Multisig:** `CanonicalRequestWitnessV1` (`soracloud/schema.rs`) gains
   `policy: MultisigPolicy`, and its signature entries become
   `{member: u16, signature}`; `X-Iroha-Signature` and `X-Iroha-Public-Key` are
@@ -753,15 +1112,70 @@ validator-to-peer lookups (section 6.10).
   fits the largest configurable head (1 MiB). The default `max_header_bytes`
   (64 KiB) admits about 48 KB of decoded witness; a 2-of-3 ML-DSA-65 witness is
   about 12.5 KB (16.7 KB in base64). Larger policies need an operator-raised
-  head budget or the body form, which carries the same fields.
-- `app_auth` hands the verified controller (or signing key) to handlers, so DA
-  ingest (`da/ingest.rs`) needs no extra field.
+  head budget or the body form, which carries the same fields (open item 28).
+- **Proxies in front of Torii.** Torii's head budget is
+  `torii.transport.http.max_header_bytes` (`iroha_config`
+  `defaults::torii::transport::http::MAX_HEADER_BYTES`, 64 KiB, configurable
+  from 8 KiB to 1 MiB). It bounds the whole HTTP/1 request head, and Taira's
+  `config.toml` keeps the default. A proxy that admits less refuses requests
+  Torii would admit. nginx's default `large_client_header_buffers 4 8k` limits
+  one header field, name included, to one 8 KiB buffer and answers 400 above
+  it. The repository's Taira edge configuration and its renderer set neither
+  `large_client_header_buffers` nor `client_header_buffer_size`, and the edge
+  hosts' main `nginx.conf` is not in the repository. Against 8 KiB:
+  - `X-Iroha-Public-Key`: Ed25519, ML-DSA-65 and ML-DSA-87 values fit. Values
+    above about 8,170 characters do not: an SM2 key whose distinguishing
+    identifier exceeds about 6,060 bytes, up to the 11,012-character bound.
+  - `X-Iroha-Witness`: a witness above about 6.1 KB of canonical bytes does
+    not fit. Today's witness with two ML-DSA-65 signatures already exceeds it:
+    each entry carries the signer key (1,952 bytes) and the signature (3,309
+    bytes), so the two entries alone are 10,522 bytes (14,032 base64
+    characters) before the subject account adds the policy it embeds. After
+    the cutover two ML-DSA-65 signatures alone are 6,618 bytes (8,824
+    characters), and the 2-of-3 ML-DSA-65 witness above is 16.7 KB in
+    base64.
+
+  Every proxy on the path to Torii therefore needs a header buffer of at least
+  Torii's `max_header_bytes` for those requests to reach Torii (section 9.2
+  for Taira).
+- **Witness layout and order.** `policy` is the last field, after
+  `signatures`, as policy witnesses are in section 6.2. The signing preimage
+  (`iroha_torii_shared/src/canonical_request_witness.rs`
+  `encode_signing_message`) is unchanged: version, subject account, timestamp,
+  nonce and canonical request hash. It excludes `signatures` and `policy`; the
+  policy is bound through `subject_account`, as the transaction witness is
+  through the payload's authority (section 5.2). Torii's bounded decoder
+  mirror (`app_auth.rs` `BoundedCanonicalRequestWitnessWireV1`, with the schema
+  wrapper `BoundedCanonicalRequestWitnessV1`) gains the field in the same
+  position. Canonical auth checks, in order: the subject account is multisig
+  (single-key accounts use `X-Iroha-Signature`); the binding
+  `AccountId::bind_signer_policy(Some(&policy))`, before any signature; the
+  entries as a bundle's (section 5.4): at least one, at most 64, `member`
+  strictly increasing and below the member count; each signature under its
+  member's key; the weight at least the threshold. Refusals use the existing
+  canonical-auth `NotPermitted` errors.
+- `app_auth` hands handlers the keys it verified
+  (`VerifiedCanonicalRequest`: `account`, `signer`, `verified_signers`,
+  `offchain_signing_key`), not a controller. DA ingest
+  (`da/ingest.rs` `authenticate_da_ingest_request`) requires every DA
+  authorization signer to be one of `verified_signers`, which works for both
+  classes. For an owner authenticated by its off-chain signing key it instead
+  requires each signer to be a member of the owner's controller
+  (`is_controller_member`), which for a multisig owner reads the policy from
+  the ID; after the cutover that request carries no policy (open item 22).
 - **Account inspection** (`POST /v1/accounts/inspect`, `account_inspection.rs`)
-  returns `account_id` (I105), `account_id_hex` (`0x` hex of the ID bytes),
-  `kind` (`single_key`, `multisig` or `protocol`, from the header), `curve_id`
-  and `algorithm` (from the clear curve byte; `null` unless single key, and
-  `algorithm` also `null` for an unassigned curve) and
-  `controller` (`AccountController` JSON from the record, `null` when none).
+  returns `account_id` (I105), `account_id_hex` (`0x` hex of the ID bytes; it
+  replaces `canonical_hex`), `kind` (`single_key`, `multisig` or `protocol`,
+  from the header; it replaces `controller.kind`, `single` or `multisig`),
+  `curve_id` and `algorithm` (from the clear curve byte; `null` unless single
+  key, and `algorithm` also `null` for an unassigned curve) and `controller`
+  (`AccountController` JSON from the record, `null` when none; it replaces
+  `controller.algorithm` and `controller.public_key_hex`). The `controller`
+  field makes the endpoint read State: the handler reads the record from the
+  committed State view, and the module documentation, which says the endpoint
+  never queries ledger data, is amended to name the record as its one read. The
+  response bound `MAX_RESPONSE_BYTES` (64 KiB) must fit that JSON (open item
+  23).
 - `iroha tools address convert --format public-key` (`iroha_cli/src/address.rs`)
   is removed.
 
@@ -797,12 +1211,13 @@ later only together with that contract.
   path in `lib.rs`; `amx_approval_proof.rs`, `sorafs/api.rs`,
   `sorafs/hedging_billing_api.rs`; MCP `canonical_auth` schemas and header
   constants in `mcp.rs` (`canonical_signature_tuple_headers_schema`,
-  `vpn_canonical_auth_account_header_value`); the OpenAPI security
-  requirements generated into `crates/iroha_torii/assets/openapi/torii.json`,
+  `vpn_canonical_auth_account_header_value`,
+  `is_canonical_account_auth_header`); the OpenAPI security requirements
+  generated into `crates/iroha_torii/assets/openapi/torii.json`,
   `artifacts/openapi/torii.json` and `artifacts/openapi/versions/current/torii.json`.
-- CORS allow-lists: `configs/soranexus/taira/config.toml`,
-  `configs/soranexus/taira/taira-explorer.nginx.conf`,
-  `scripts/render_taira_edge_nginx_conf.py`.
+- CORS allow-lists: `configs/soranexus/taira/config.toml` (`[torii.cors]`
+  `allowed_headers`), `configs/soranexus/taira/taira-explorer.nginx.conf`,
+  `scripts/render_taira_edge_nginx_conf.py` (`PUBLIC_TORII_CORS_HEADERS`).
 - Rust client: `account_signed_request` and its call sites in
   `iroha/src/client.rs`, `client/canonical_request_auth.rs`,
   `client/operator_request_auth.rs`, and the request builders in `client/nexus.rs`,
@@ -820,16 +1235,19 @@ later only together with that contract.
   the mock verifier `mochi/mochi-integration/src/mock_stream_auth.rs`.
 - SDKs: Kotlin `CanonicalRequestSigner.kt`, `OperatorRequestSigner.kt`,
   `TransportSecurity.kt`, `transport/TransportRequest.kt`,
-  `AnonymousBallotApiV1.kt`, `ToriiCanonicalRequestAuth.kt`; Swift
+  `AnonymousBallotApiV1.kt`, `ToriiCanonicalRequestAuth.kt`,
+  `HttpClientTransport.kt`, `DaToriiClient.kt`, `ConfidentialAssetToriiClient.kt`,
+  `MusubiToriiClientV1.kt`, `AtomicPrivateSettlementToriiClientV1.kt`,
+  `stream/ToriiEventStreamClient.kt`; Swift
   `CanonicalRequest.swift`, `ToriiCanonicalRequest.swift`, `ToriiClient.swift`,
   `TransportSecurity.swift`, `MusubiToriiClientV1.swift`,
   `AtomicPrivateSettlementToriiClientV1.swift`; JavaScript `canonicalRequest.js`
-  and `canonical-request.d.ts`, `operatorRequest.js`,
+  and `canonical-request.d.ts`, `canonicalPublicKeyHeader.js`, `operatorRequest.js`,
   `operatorRequest.browser.js`, `applicationPostAuth.js`,
   `atomicPrivateSettlement.js`, `toriiClient.js`, `toriiBrowserClient.js`;
-  Python `iroha_torii_client/canonical_transport.py`, `client.py`,
-  `parliament_api.py`, `iroha_python/client.py`, `connect_transport.py`,
-  `torii_client_iso20022.py`; C# `Http/CanonicalRequestHeaders.cs`,
+  Python `iroha_torii_client/canonical_transport.py`, `canonical_request_v1.py`,
+  `client.py`, `parliament_api.py`, `iroha_python/client.py`, `tx.py`,
+  `connect_transport.py`, `torii_client_iso20022.py`; C# `Http/CanonicalRequestHeaders.cs`,
   `CanonicalRequest.cs`, `CanonicalRequest.ExactPath.cs`, `Torii/ToriiClient*.cs`;
   the `java/iroha_android` duplicates follow `specs/jvm_consolidation_inventory.md`.
 
@@ -840,12 +1258,17 @@ later only together with that contract.
 `connect_sdk::build_approve_preimage` adds
 `push_tagged(b"account_public_key", <canonical Norito PublicKey bytes>)`
 immediately after the `account_id` field, so the key is inside the signed
-preimage. Verification (`verify_wallet_approval_signature`, relay `connect.rs`)
-checks, in order: the account literal parses and is single key; the key is
-canonical; `AccountId::new(account_public_key) == account`; the `sig_wallet`
-algorithm equals the key's algorithm; the signature over the preimage. The
-existing stable error codes apply. Multisig accounts cannot approve a session,
-as today.
+preimage. Verification (relay `connect.rs`, then
+`connect_sdk::verify_wallet_approval_signature`) checks, in order: the account
+literal parses and is single key; the key is canonical (it is decoded with the
+frame); the app key and the wallet ciphertext are valid; the `sig_wallet`
+algorithm equals the key's algorithm (`connect_wallet_signature_algorithm_mismatch`);
+`AccountId::new(account_public_key) == account`
+(`connect_wallet_account_key_mismatch`); the signature over the preimage
+(`connect_wallet_signature_invalid`). This is the code's order: both middle
+checks act on an already canonical `PublicKey`, so no key is decoded before the
+binding, and the stable error codes keep their precedence. Multisig accounts
+cannot approve a session, as today.
 
 Encoders and decoders: Rust `connect.rs`; bridge
 `connect_norito_encode_control_mlkem768_approve_with_alg`, a new
@@ -856,6 +1279,17 @@ Kotlin `ConnectFrameCodec.kt`, `ConnectCrypto.kt`; Swift `ConnectFrames.swift`
 (`decodeConnectControl`, `buildApprovalPreimage`, `verifyApproval`) and
 `nexusApp.js`; Python `connect.py` (`ConnectControlApprove`) and
 `iroha_python_rs/src/connect_key_bindings.rs`.
+
+At the native bridge the key is one canonical Norito `PublicKey` frame, passed
+right after `account_id`. The encoder
+`connect_norito_encode_control_mlkem768_approve_with_alg` refuses, before it
+produces a frame, a key frame that is not canonical (`-3`, its account-input
+code), a key that does not bind `account_id` and an `alg` that is not the key's
+algorithm (both `ERR_CONNECT_APPROVAL`, `-411`). The verifier keeps its own
+checks in the order above. `connect_norito_decode_control_approve_public_key`
+returns the key frame of an Approve frame: `-1` for a null input, `-2` for a
+frame that does not decode, `-3` for an allocation failure and `-4` for a frame
+that is not Approve. No code number is new.
 
 ### 6.5 KAGEMUSHA
 
@@ -872,6 +1306,14 @@ into the originals digest. Account authorization (`kagemusha_wallet_intake_v1.rs
 64-byte signature over the challenge. Failures use the existing
 `Error::Authority("existing single Ed25519 account")` and
 `Error::Original("existing account")`.
+
+Each native export that reaches account authorization takes the 32-byte key and
+runs these checks itself (section 6.7). The open finish and Spartan authorize
+calls also refuse a key that differs from the one their pending challenge
+retained from begin, with the same errors; neither trusts the retained key
+alone. The objects, the eight-frame originals digest, the runtime methods and
+the five exports land in series step 3 with the object witnesses of section 6.2
+(section 9.4).
 
 The circuits bind only the 32-byte `kagemusha_wallet_account_digest_v1` of the
 canonical account frame, so their shapes are unchanged and only digest values
@@ -890,14 +1332,36 @@ payload to the witness.
   decodes it with the bounded decoder (failure: `VmTrap::DecodeError`) and
   queues `ProposeAccountRecovery { new_controller }`, whose handler validates the
   controller. `NoritoBytes` is the existing carrier of structured syscall
-  arguments (51 signatures use it), and the instruction already takes a
-  controller. The Kotodama builtin `AccountRecoveryPropose` changes its source
-  signature from `(string, AccountId, int)` to `(string, NoritoBytes, int)`
-  (`kotodama_surface/src/builtins.rs`, `builtin_docs.rs`, `semantic.rs`; lowering
-  in `kotodama_lang/src/ir.rs`).
-- `ADD_SIGNATORY` and `REMOVE_SIGNATORY` (0x17, 0x18) keep their arguments
-  (`&AccountId`, `&Json` carrying a public key). The handlers take the current
-  policy from the multisig account's controller record (section 7.3).
+  arguments, and the instruction already takes a controller. The Kotodama
+  builtin `AccountRecoveryPropose` (`ledger::account::recovery::propose`)
+  changes its source signature from `(string, AccountId, int)` to
+  `(string, bytes, int)`; `bytes` is the source spelling of a `&NoritoBytes`
+  argument, as in `AxtTouch`'s `(DataSpaceId, bytes)`. Kotodama has no
+  controller constructor, so a contract receives the controller bytes as an
+  entrypoint argument from its caller. An entrypoint `bytes` argument
+  arrives as a `Blob` pointer (`ivm_abi/src/arguments.rs`), and the generic
+  direct-helper lowering passes registers through untyped, so the host's typed
+  decode of r11 would refuse it. The builtin therefore passes r11 through
+  `SYSCALL_NORMALIZE_NORITO_BYTES` before the call, as `PresentX509` and
+  `VrfVerify` do (`kotodama_lang/src/compiler.rs`); the generation stays
+  argument 2. The normalizer is metered, so the call's gas grows by its charge.
+  Files: the syscall row in `crates/ivm/spec/syscalls.toml`, the signature in
+  `kotodama_surface/src/builtins.rs`, the diagnostic in
+  `kotodama_lang/src/semantic.rs`, the lowering in `kotodama_lang/src/ir.rs`
+  and `compiler.rs`, the sources that call it
+  (`kotodama_lang/src/compiler/fixtures/v1/c110.ko` and `c114.ko`,
+  `kotodama_lang/src/ir/test_sources/recovery_syscalls_lower_generation_as_checked_unsigned_scalar_1.ko`;
+  their `AccountId replacement` parameters become `bytes replacement`), and
+  the tests in `kotodama_lang/src/compiler/tests.rs` that hold the old
+  signature: the expected diagnostic for `c114.ko`, the call-form case with
+  `replacement: account`, and `native_control_and_recovery_builtins_emit_typed_syscalls`,
+  which compiles `c110.ko`.
+- `ADD_SIGNATORY`, `REMOVE_SIGNATORY` and `SET_ACCOUNT_QUORUM` (0x17 to 0x19)
+  keep their arguments. The host (`iroha_core/src/smartcontracts/ivm/host.rs`)
+  only decodes them and queues the instruction; it reads no controller. The
+  handlers (`smartcontracts/isi/multisig.rs`, through `multisig_spec_strict`)
+  take the current policy from the multisig account's controller record
+  (section 7.3).
 - `compute_abi_hash` is built from names, IDs and signature strings and binds
   no pointer payload layout. So the payload change alone would leave the hash
   unchanged; it moves here only because the `ACCOUNT_RECOVERY_PROPOSE`
@@ -910,7 +1374,12 @@ payload to the witness.
   `baseline.rs`, `profile.rs`, `ivm_abi/tests/fixtures/axt_golden.rs`,
   `ivm/src/prebuilt_fixtures.rs`, `ivm/tests/baseline_v1_fixtures.rs`,
   `ivm/tests/baseline_v1_differential.rs`, `ivm/tests/fixtures/baseline_v1/`
-  (README and `oracle/oracle.jsonl`), `iroha_data_model/tests/fixtures/abi_v1_hash.rs`,
+  (README, `manifest.json`, `descriptors/frozen_values.json`,
+  `descriptors/abi_v1.descriptor.bin`, whose hash is the ABI hash,
+  `descriptors/host_profile_abi_v1.descriptor.bin`, the `.to.bin` artifacts
+  under `artifacts/` whose headers carry the hash, and `oracle/oracle.jsonl`;
+  `descriptors/gas_schedule_v1.descriptor.bin` does not move),
+  `iroha_data_model/tests/fixtures/abi_v1_hash.rs`,
   `iroha_core/src/release_identity.rs`,
   `iroha_core/src/snapshot/byte_accounting_tests.rs`,
   `scripts/ivm_baseline_v1/capture.py`, `ivm/docs/syscalls.md` (ABI Evolution
@@ -923,34 +1392,155 @@ payload to the witness.
   `fixtures/sumeragi/native-finality/c10-mixed/README.md` and `status.md`.
   `ivm/tests/abi_hash_versions.rs` is re-run for stability and version
   separation; `abi_syscall_list_golden.rs` is unchanged (no number changes).
+- The hash also sits, by class, in:
+  - the generator input `crates/ivm/spec/syscalls.toml`, which
+    `gen_syscalls_doc` renders into `syscalls_doc_gen.rs` and
+    `ivm/docs/syscalls.md`;
+  - two byte-array pins: `iroha_core/src/runtime/catalog.rs`
+    `BASELINE_HOST_PROFILE_ABI_HASH`, which builds the baseline HostProfile,
+    and `iroha_core/src/state/trigger_lifecycle_tests.rs`;
+  - five manifests that write it in uppercase hex
+    (`demo/{authority_probe,irohaswap,ivm_smoke,prediction_market}.manifest.json`,
+    `crates/iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json`);
+  - 356 binaries that carry its 32 raw bytes: the 296 baseline_v1 artifacts,
+    the HostProfile descriptor, `defaults/executor.to` (the genesis executor,
+    generated by `ivm_fixture_export`) and the 58 Kotodama goldens listed in
+    `scripts/ivm_artifacts.tsv` (generated by
+    `scripts/regenerate_kotodama_goldens.py`, with the manifests above).
+
+  The HostProfile id `d50c38a8…` moves with the hash, and the baseline
+  selection `56c23286…` moves with the hash and the account layout. Core pins
+  them in `runtime/catalog/tests.rs`, `smartcontracts/ivm/profile.rs`,
+  `runtime/catalog/ivm_c10/tests.rs` and
+  `runtime/catalog/parliament_runtime_enactment.rs`. The fixture readers
+  `kotodama_lang/tests/baseline_v1_corpus.rs` and `ivm_artifact_admission`
+  (`baseline_profile_tests`) read moved bytes.
+- `scripts/ivm_baseline_v1/capture.py` cannot regenerate the baseline_v1 set
+  at a later commit by changing `ANCHOR` and `EXPECTED`. It patches the
+  anchor's `ivm_abi/src/syscalls.rs` (`anchor_accessors.patch`), builds its
+  capture program (`capture/*.rs`) against the anchor's APIs, and extracts
+  `pub(crate) fn validate_header_policy(` from the anchor's Core, which this
+  tree no longer has. Regenerating at a later commit means porting the capture
+  program. What moves among the 499 oracle cases:
+  - 493 through the ABI hash. The 251 assembler cases that run change only in
+    the artifact hash, the code hash and the code hash quoted in fault frames
+    (and `asm/sys_scall_execution_summary` in its output, which returns its own
+    summary), because the header that holds the hash lies outside the loaded
+    code region `artifact[49..]`. The 26 assembler load refusals change in the artifact
+    hash, and 2 refusals quote the runtime hash. The 214 Kotodama cases change
+    also in their memory roots, because their contract-interface section,
+    which holds the hash, is loaded into memory, so they must be re-executed.
+  - 56 to 58 of those also through account bytes.
+  - 6 are untouched.
+
+  How the evidence is carried through the cutover is open item 25.
 - Kotodama has no literal form built from a key: account literals are I105
   only, and compile to the 50-byte ID. The test driver's raw-key form
   (`kotodama_toolchain/src/koto_test_driver.rs` `parse_account_literal`) keeps
   calling `AccountId::new`, which now computes the commitment. Code hashes,
-  access-hint strings and state-map paths of artifacts with account literals
-  change value; their fixtures regenerate.
+  access-hint strings and state-map paths (`ivm/src/host.rs`
+  `canonical_state_map_path`, `canonical_typed_state_map_path`) of artifacts
+  with account literals change value; their fixtures regenerate.
+- Retired-layout account literals in the IVM toolchain regenerate as
+  commitment IDs: the `ACCOUNT` constant that `ivm/src/core_host.rs` returns
+  for `SYSCALL_GET_AUTHORITY` and `SYSVAR_AUTHORITY`, `DEFAULT_CALLER` in
+  `kotodama_toolchain/src/koto_test_driver.rs`, the account in
+  `ivm/examples/entrypoint_argument_record_v1_fixture.rs` with its checked
+  output `fixtures/kotodama/entrypoint_argument_record_v1.json` (listed in
+  `generated-files.toml`), and the account in `ivm/examples/dump_syscalls.rs`.
 
 ### 6.7 Native bridges and SDKs
 
 `PRIVACY_BRIDGE_ABI_VERSION_V1` (`iroha_data_model/src/privacy/protocol.rs`,
 exported as `CONNECT_NORITO_BRIDGE_ABI_VERSION`) moves from 33 to 34, with every
 loader check, packaging script and README that names ABI 33 (about 160 files).
-Finalizers that gain a parameter:
+It moves once, at series step 6. Each export below changes in the series step
+that needs it to compile, and by step 6 at the latest (section 9.4).
+`NATIVE_SIGNER_JNI_CONTRACT_REVISION` (`connect_norito_bridge/src/lib.rs`)
+stays 7: it counts JNI descriptor changes that the bridge-wide ABI cannot
+distinguish, and ABI 34 distinguishes these. Exports and native functions that
+gain a parameter:
 
 | Export | Gains |
 | --- | --- |
-| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key (`SignedQuery.authority_key`) |
-| `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
-| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export and JNI `nativeFinalizeAccountReadPermissionMultisig` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
-| Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key; `PyAccountId.public_key_hex` is removed |
-| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` | the 32-byte Ed25519 account public key |
-| JavaScript host `iroha_js_host` `finalize_signed_transaction`, `build_transfer_asset_payload`, `transaction_signing_algorithm` | the signer public key |
+| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
+| `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key, one canonical Norito `PublicKey` frame after `account_id` (section 6.4) |
+| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy, one canonical Norito `MultisigPolicy` frame right after `authority` (C `authority_policy`, `authority_policy_len`; JNI `authorityPolicy`), and no signer key: the signer is the policy's member at index 0 |
+| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy, in the same place; the private key's public key must equal the policy's member at index 0 |
+| Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key, and it builds with `try_build_with_signature`; `PyAccountId.public_key_hex` (Python `AccountId.public_key_hex`) and its helper `require_single_signatory` are removed, and its callers in `iroha_python/client.py` (`_verify_prepared_transaction_authentication_v1`, `_copy_account_onboarding_proof_required_v1`) take the key that section 6.2 names for prepared payloads |
+| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `NativeSpartanBridge` `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` (JNI `KagemushaWalletNativeV1` `openBegin`, `openFinish`, `enrollment`) | the 32-byte Ed25519 account public key; each call runs the section 6.5 checks, and open finish and Spartan authorize refuse a key other than the one begin retained (series step 3) |
+| Python native Connect glue (`iroha_python_rs/src/connect_key_bindings.rs` `build_connect_approve_preimage`, `verify_connect_approval_signature`) | the account public key frame after `account_id`, decoded and bound before the preimage or the signature, in place of `require_single_signatory`; the Approve dict glue in `iroha_python_rs/src/lib.rs` carries `account_public_key` both ways (section 6.4) |
 
-Exports that sign with a private key derive the witness from it and gain no
-parameter. A native key-admission export replaces the SDK uses of account
-construction as a key validator (Swift `ValidatorStakingNoritoV1`,
-`ToriiSumeragiModels`, `TransactionFeePaymentValidation`; Kotlin
-`AccountAddressNative.validateSingle`).
+Swift calls the Connect approval encoder (`NativeBridge.swift`
+`encodeControlApproveFrame`), so its `ConnectApprove` gains `accountPublicKey`,
+and its Approve decoder (`decodeControlApproveFrame`) reads the key through
+`connect_norito_decode_control_approve_public_key`. No SDK calls the preimage
+or verify exports.
+
+Single-key exports that sign with a private key derive the witness from it and
+gain no parameter; a multisig export also takes the policy, which a private key
+does not give. The read-permission exports share
+`account_read_permission_multisig_builder`, which binds the policy with
+`authority.bind_signer_policy(Some(&policy))` before it builds and admits only
+a threshold-1 policy with one member; the member key comes from that policy,
+not the ID. The signer is the policy's member at index 0, and no export takes a
+separate signer key, which would only be another input that can disagree with
+the bound policy. If the builder is widened beyond 1-of-1 policies, the caller
+names the signing member's index, not a key, and the key is the policy's member
+at that index. The policy frame is at most 4,096 bytes, a bound that covers the
+only admitted shape (1-of-1 with an Ed25519 member). Every check runs before
+any signature, and no code number is new:
+- a null policy gives `-1`;
+- an empty, oversized or non-canonical policy frame, an authority that is not a
+  multisig account and a policy that is not 1-of-1 give `ERR_AUTHORITY_PARSE`
+  (`-4`);
+- a policy that does not bind the authority gives `ERR_TRANSACTION_SIGN`
+  (`-32`), the code the single-key signing exports give a private key that does
+  not control the authority (`transaction_layout::sign_builder` maps the
+  builder's `AuthorityKeyMismatch` to it);
+- in the signing forms, a private key that is not the policy's member at index
+  0 gives `-32` as well, for the same reason (today it gives `-4`).
+
+The JavaScript host (`crates/iroha_js_host`) gains two inputs:
+`JsAccountFaucetPreparedVerification` (`settlement_lifecycle.rs`) gains
+`policy_authority_public_key`, the retained faucet advertisement's
+`authority_public_key`, which `verify_account_faucet_prepared_transaction_v1`
+(`iroha/src/client.rs`) binds to `policy_authority` before it verifies the
+envelope (section 6.2, series step 3); and `accountPublicKeyAdmit`, the
+key-admission export below (series step 6). Its transaction finalizers gain
+nothing: `finalize_signed_transaction` already receives the signer's
+`publicKey`, which becomes the witness, and it and
+`build_transfer_asset_payload` and `transaction_signing_algorithm` take the
+algorithm from the authority's clear curve byte and the binding from
+`AccountId::new` in place of `try_signatory`.
+
+The Python onboarding receipt mirror (`iroha_python_rs/src/lib.rs`
+`PythonAccountOnboardingPlanReceiptV1`) gains `authority_public_key` with the
+section 6.2 receipt, in series step 3.
+
+**Key admission.** `CurveId::admit_public_key(self, key: &[u8]) ->
+Result<PublicKey, AccountAddressError>` (`iroha_data_model/src/account/curve.rs`)
+admits a key for a curve without building an account: the curve's algorithm
+must implement public-key parsing, then the key decodes canonically, at most
+`MAX_PUBLIC_KEY_PAYLOAD_BYTES`, as the account codec's private
+`decode_public_key` does. It lands in preparation. The exports over it land at
+series step 6: C `connect_norito_account_public_key_admit_v1(curve_id, key)`
+(0 when admitted, `-1` for a null key, otherwise `ERR_ACCOUNT_ADDRESS`, `-200`,
+with the address error JSON), JNI `nativeAdmitAccountPublicKey` and the
+JavaScript host's `accountPublicKeyAdmit`, whose refusals keep the `CODE: `
+prefix that `address.js` parses. They replace every SDK use of account
+construction as a key validator:
+- Swift `ValidatorStakingNoritoV1`, `ToriiSumeragiModels`,
+  `TransactionFeePaymentValidation`;
+- Kotlin `AccountAddressNative.validateSingle`;
+- JavaScript `address.js` `assertNativePublicKey`, which wraps each key in a
+  retired `0x02` address for the native renderer to admit (through
+  `validatePublicKeyForCurve`, eight call sites in five modules), and
+  `sumeragiTyped.js`, which builds an account to admit a key;
+- Python `address.py`, through a function of its own native module
+  (`iroha_python_rs`) over `CurveId::admit_public_key`.
+
+C# has no such use.
 
 SDK multisig types carry the policy: Kotlin `MultisigSpec.kt`, JavaScript
 `buildRegisterMultisigInstruction` (the ID is derived from the policy), Swift,
@@ -961,14 +1551,136 @@ JavaScript `AccountAddress.controllerInfo` and `multisigPolicyInfo` and the
 Python `_multisig_account_id_archive`. Account ordering helpers (Swift
 `musubiNormalizedAccountV1`, `musubiMaintainerAccountOrderKey`; JavaScript
 `noritoStakingCodecs.accountOrder`; Python `validator_staking._account_order`)
-use ID byte order. BLAKE2b with personalization and 48-byte output is needed in
-Kotlin (`Blake2b.kt`), Swift (`Blake2b.swift`, currently private) and C#
-(`Norito/Blake2b.cs`, currently unkeyed 32-byte only).
+use ID byte order. BLAKE2b with personalization and 48-byte output exists in
+Kotlin (`Blake2b.digest(message, outLen, personalization)`) and Swift (the
+public `Blake2b.hash384(_:personal:)`); C# needs it (`Norito/Blake2b.cs` is
+unkeyed and 32-byte only).
 
-Pre-existing defects fixed on the way: C# `CurveId` and Python's multisig curve
-table lack identifiers `0x10` (ML-DSA-87) and `0x11` (AIGIS-sig2-SM3); Kotlin
-`Signer.publicKey()` returns an SPKI encoding, so witnesses must use the raw key
-(`TransactionBuilder.kt`).
+**SDK canonical-request auth.** The request's auth object carries the signer's
+public key, and the signer stays a pure signing callback. No SDK reads the key
+from the account literal. In Python (`ToriiCanonicalRequestAuth.public_key`,
+`iroha_torii_client/client.py`) and Kotlin (`ToriiCanonicalRequestAuth.publicKey`)
+the key is optional until series step 6 and required for single-key requests
+after it. Every SDK classes `X-Iroha-Public-Key` as it classes
+`X-Iroha-Account`: the same reserved, credentialed and precomputed-header lists,
+and refusal on multisig witness requests. The Rust client and the JavaScript
+Node `ToriiClient` send the header. Python and Kotlin send it when the auth
+object holds the key. Remaining SDK items:
+
+1. JavaScript atomic private settlement (`atomicPrivateSettlement.js`
+   `SPONSOR_HEADER_NAMES`): the caller's sponsor header provider returns
+   exactly four headers, and a fifth is refused. It admits
+   `x-iroha-public-key` as a fifth header: strict padded base64 of 1 to 8,258
+   bytes, optional until series step 6 and required after it. The module also
+   runs in browsers, so its browser use waits for item 3.
+2. JavaScript signing callbacks: `buildCanonicalJsonRequest({ sign })`
+   (`canonicalRequest.js`) and `ToriiBrowserClient`'s
+   `canonicalRequestAuth: { accountId, sign }` gain an optional `publicKey`
+   (canonical key bytes) beside `sign`. It becomes required for single-key
+   requests at series step 6. The `privateKey` paths derive the key and change
+   no API.
+3. JavaScript browser transports send the header once Taira's CORS allow-lists
+   name it and are deployed (section 9.2). They are `toriiBrowserClient.js`,
+   `applicationPostAuth.js`, `atomicPrivateSettlement.js`, and direct browser
+   callers of `buildCanonicalRequestHeaders`, whose `includePublicKeyHeader`
+   defaults to false. Then `buildCanonicalJsonRequest` sends it, and the
+   `includePublicKeyHeader` switch is removed, so the header is unconditional
+   for single-key requests.
+4. Swift: `ToriiCanonicalRequest.buildHeaders` and every list that names
+   `X-Iroha-Account` gain the header, with the ABI 34 bridge build (series step
+   6). `CanonicalRequest.signingHeaders` sends the canonical key bytes. For SM2
+   `SigningKey.publicKey()` returns only the 65-byte point, so the private
+   `AccountAddress.canonicalPublicKeyPayload` (identifier length, identifier,
+   point) is exposed internally for it.
+5. C#: `CanonicalRequestHeaders` gains the key and `ToDictionary` the header
+   (`Http/CanonicalRequest.cs`, `CanonicalRequest.ExactPath.cs`,
+   `CanonicalRequestHeaders.cs`, `Torii/ToriiClient*.cs`). `BuildHeaders` holds
+   the Ed25519 seed and derives the key, so no API changes.
+6. Python and Kotlin: the key becomes required for single-key requests at
+   series step 6. Python's own call sites (SoraFS reputation, hedging billing,
+   onboarding current state) pass the auth object's key, and the fee quote
+   (`iroha_python/tx.py`) passes the key pair's. Kotlin builds no auth object
+   itself; applications pass the key. Its KAGEMUSHA enrollment request
+   (`HttpClientTransport.kt` `buildKagemushaWalletEnrollmentRequestV1`) takes
+   the key from `ToriiCanonicalRequestAuth.publicKey`, not from the account.
+
+**SDK hand codecs.** Every SDK writes or reads `SignedTransaction` and the
+Norito `AccountId` itself, without the native bridge. The site list, with line
+numbers, is the SDK inventory of 2026-12-10 (`flip-sdk-inventory.md`, kept with
+the cutover working notes outside this repository); this section names the
+modules. Rules:
+
+1. A hand encoder of `SignedTransaction` writes the witness as the fourth and
+   last field (section 5.2) and the bundle in the section 5.4 layout, and
+   writes only a witness that binds the authority (section 5.1). A hand decoder
+   reads the witness before it requires the end of the frame. Every such
+   decoder is strict today, so until it changes it refuses a transaction that a
+   node or an ABI 34 bridge built.
+2. A hand codec of the Norito `AccountId` writes and reads the controller enum
+   (`AccountController`), built from the controller it reads out of the ID,
+   until the flip, and the 50 ID bytes from the flip (section 2.3).
+3. After a native parse an SDK reads nothing more out of the ID bytes. The
+   controller decode that follows today's native parse becomes the exact
+   50-byte parse at the flip; until then it refuses every commitment ID.
+4. The `SignedTransaction` codecs change at series step 6 with the native
+   bridge build, and the `AccountId` codecs and parses at the flip.
+
+| SDK | `SignedTransaction` | Norito `AccountId` | Controller decode after the native parse |
+| --- | --- | --- | --- |
+| Kotlin (`core-jvm`, under `org/hyperledger/iroha/sdk/`) | `tx/norito/SignedTransactionEncoder.kt`, `tx/TransactionBuilder.kt`, `tx/MultisigSignature.kt`, `tx/SignedTransactionHasher.kt`; the prepared-transaction intake of `alias/AccountOnboardingPreparedVerifier.kt` and `alias/AccountFaucetPreparedVerifier.kt` | `tx/norito/TransactionPayloadAdapter.kt` (`AccountIdAdapter`); `core/model/instructions/TransferWirePayloadEncoder.kt` (`encodeAccountIdPayload`, `decodeAccountIdPayload`, shared by about 12 files); `offline/KagemushaWalletAccountOriginalV1.kt` | `address/AccountAddress.kt`, after `AccountAddressNative.validateCanonical` |
+| Swift (`IrohaSwift/Sources/IrohaSwift/`) | `TransactionEncoder.swift` (`encodeSignedTransaction`), `InstructionTransactionV1.swift`, `ToriiCanonicalTransactionDraft.swift` (`finalize`, `inspectSignedTransaction`) | `AccountAddress.swift` (`noritoAccountControllerPayload` and the compact decoder, 12 call sites); `CanonicalNoritoEncoding.swift` (`encodeAccountId`, 64 call sites); `KagemushaWalletAccountOriginalV1.swift` | `AccountAddress.swift` `fromCanonicalBytes`, `parseCanonicalI105` |
+| JavaScript (`javascript/iroha_js/src/`) | the browser `transactionCodec.js` (`bareSignedTransaction`, `signedTransactionParts`) | `noritoValueCodecs.js` (`encodeAccountIdValue`, `decodeAccountIdValue`, public API); `transactionCodec.js` (`accountArchive`, `validateAccountArchive`); `toriiClient.js` (`identifierAccountIdPayload`) | `address.js` `fromCanonicalBytes`, `fromI105`, `fromAccountId`, `parseEncoded` |
+| Python | a decoder only: `iroha_python/privacy_exact12.py` (`_validate_signed_transaction_v1`) | `iroha_torii_client/identifier_receipts.py` (`_identifier_account_id_payload`); `iroha_python/validator_staking.py` (`_account_encode`, `_account_decode`); `iroha_torii_client/client.py` (`_multisig_account_id_archive`, removed above) | none |
+| C# (`csharp/src/Hyperledger.Iroha.Sdk/`) | `Transactions/TransactionWireCodec.cs` (`EncodeSignedTransaction`, `DecodeSignedTransaction`); `Transactions/SignedTransactionEnvelope.cs` (`ValidateSignedTransactionFields`, `FromNativeSignedBytes`); `Torii/ToriiClient.cs` (`ValidatePreparedWire`) | `Transactions/TransactionWireCodec.cs` (`EncodeAccountController`, `DecodeAccountController`); `Transactions/TransactionEncodingContext.cs` (`ToWireController`) | none |
+
+**Preparation in the SDKs.** The SDKs prepare as the Rust crates do (section
+9.4, phase 1), with every byte unchanged before the flip:
+- One module per SDK owns account ID encoding and every read out of an ID
+  (class, curve, key, policy); the hand codecs above and every other reader call
+  it. At the flip it moves to the SDK's 50-byte codec: Kotlin
+  `AccountIdCommitment.kt`, Swift `AccountIdCommitment.swift`, JavaScript
+  `accountIdCommitment.js` and Python `iroha_torii_client/account_id_commitment.py`
+  exist today and are unused; C# gains one.
+- A check whose meaning would invert at the flip without failing moves to that
+  module's class accessor. JavaScript `governanceProposalV1.js` and Python
+  `iroha_torii_client/governance_proposals.py` test byte 1 of each reference
+  provider account as the single-key controller tag. From the flip byte 1 is
+  the curve identifier, non-zero for a single key and `0x00` for multisig and
+  protocol IDs, so the same test would refuse every single-key provider and
+  admit multisig and protocol IDs. The class accessor tests byte 0 for `0x04`
+  from the flip.
+
+**C# hand encoders.** Beyond the table, the C# SDK writes these frames itself
+(`csharp/src/Hyperledger.Iroha.Sdk/`):
+
+- `Queries/SignedQueryBuilder.cs` and `Queries/SignedIterableQueryBuilder.cs`
+  (`BuildSigned`) write the `signature` and `payload` fields of `SignedQuery`.
+  They add `authority_key` after `payload`: the `Single` witness (section 5.2)
+  of the seed's Ed25519 public key (`Ed25519Signer.GetPublicKey`).
+- `Queries/SignedQueryEnvelope.cs` (`ValidateSignedQueryFields`) reads
+  `signature` and `payload`, then requires the end of the frame. It reads
+  `authority_key` before the end.
+- `Transactions/TransactionWireCodec.cs` (`EncodeSignedTransaction`) writes the
+  signature, the payload and an absent multisig bundle. It adds the transaction
+  witness (section 5.2).
+- `Transactions/TransactionEncodingContext.cs`:
+  `EnsureAuthorityMatchesPrivateKey` compares the seed's key with the key it
+  reads from the authority (`AccountAddress.PublicKey`); it compares
+  `AccountAddress.FromPublicKey(key)` with the authority instead.
+  `ToWireController`, through which the encoder writes every account, rebuilds
+  the controller from the ID (`GetMultisigPolicy`, removed above); from the
+  flip it writes the 50 ID bytes (section 2.3).
+
+The query and transaction frames change at series step 6, with the other SDK
+changes. Until then the SDK frames lack the witnesses; no series commit is
+deployable (section 9.4). The account encoding changes at the flip.
+
+Pre-existing defect fixed on the way: C# `CurveId`
+(`csharp/src/Hyperledger.Iroha.Sdk/Address/CurveId.cs`) lacks identifiers
+`0x10` (ML-DSA-87) and `0x11` (AIGIS-sig2-SM3). Python's multisig curve table
+(`python/iroha_torii_client/client.py`) lists every assigned curve. Kotlin
+`Signer.publicKey()` returns the algorithm's canonical key bytes (32 raw bytes
+for Ed25519), the bytes a witness carries.
 
 ### 6.8 SCCP
 
@@ -1010,16 +1722,39 @@ regenerates.
   the hash-to-point derivation (`CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1`),
   `try_subject_key_bytes` and its work-admission callback are deleted, with the
   SDK mirrors (Kotlin `ContractAddressValidator.kt`, Swift
-  `ContractAddressV1.swift`, JavaScript `smartContractDeployment.js`).
-- Genesis: `authenticate_genesis_block_intents` (`block.rs`) receives the
-  configured genesis public key from its callers (irohad `main.rs`,
-  `startup_preparation.rs`, `replay_check.rs`) and checks
-  `AccountId::new(genesis_key) == genesis authority`;
-  `genesis_public_key_from_genesis_block` (irohad `main.rs`) becomes the same
-  comparison, as do the bridge (`kagemusha_wallet_ffi/installed/selection.rs`,
-  `selection/universal.rs`, `kagemusha_wallet_artifacts.rs`) and
-  `iroha_contract_deploy/src/expiry.rs`. Genesis transactions carry the witness
-  like any other.
+  `ContractAddressV1.swift`). JavaScript has no subject mirror; its
+  `deriveContractAddress` (`smartContractDeployment.js`) mirrors
+  `ContractAddress::derive` and changes value with the ID bytes.
+- Genesis: `authenticate_genesis_block_intents` (`iroha_core/src/block.rs`)
+  keeps its `genesis_account: &AccountId` parameter, and no public signature on
+  its path changes. Today it reads the genesis key from that account
+  (`try_signatory`). After the cutover it takes the key from the first genesis
+  transaction's single-key authority witness, after checking that the witness
+  binds the configured genesis account, and verifies the block signature under
+  that key. A multisig or protocol genesis authority is refused with the
+  existing `InvalidGenesisError::GenesisAuthorityNotSingleKey`. The data
+  model's genesis authenticator follows the same rule:
+  `sumeragi_finality/genesis.rs` `authenticated_genesis` (through
+  `authenticate_with_policy`) takes the signer from the first transaction's
+  bound witness (`bound_authority_witness()`, then `view().single_public_key()`,
+  section 4) and checks every genesis
+  authority with `bind_signer_key`, and `authenticate_signed_genesis_v1`
+  checks every authority with `bind_signer_key` against its pinned genesis
+  key. The node's trust input stays the configured genesis account, which
+  irohad derives as `AccountId::new(config.genesis.public_key)` (`main.rs`,
+  `startup_preparation.rs`, `replay_check.rs`); because the ID commits to the
+  key, a witness that binds that account carries that key. The one observable
+  difference: for a genesis that is invalid in two ways at once, no
+  transactions or a first authority other than the genesis account together
+  with a bad block signature, the reported error can change from
+  `InvalidSignature` to `BadTransactionsAmount` or `UnexpectedAuthority`,
+  because the key now comes from the first transaction, which today is
+  examined only after the block signature.
+  `genesis_public_key_from_genesis_block` (irohad `main.rs`) compares
+  `AccountId::new(genesis_key) == genesis authority`, as do the bridge
+  (`kagemusha_wallet_ffi/installed/selection.rs`, `selection/universal.rs`,
+  `kagemusha_wallet_artifacts.rs`) and `iroha_contract_deploy/src/expiry.rs`.
+  Genesis transactions carry the witness like any other.
 - Validator-to-peer lookups compare `AccountId::new(peer public key) ==
   validator` instead of extracting a key from the validator ID (for example
   `izanami/src/instructions.rs`, `sorafs_node/src/bin/sorafs-node.rs`,
@@ -1072,6 +1807,29 @@ transaction with `AccountControllerConflict` (new). Two different controllers
 bound to one ID would be a BLAKE2b-384 collision, so the check does not fail in
 practice; it makes the single-source rule checked rather than assumed.
 
+Order. A transaction passes stateless admission (section 5.3), then stateful
+admission (`StateBlock::validate_stateful_admission`, `tx.rs`) unchanged,
+including its refusal of a multisig authority's transaction other than a
+Propose, Approve or Cancel envelope (`MULTISIG_DIRECT_SIGN_REJECTION`). Then
+`execute_transaction_body` (`executor.rs`), right after
+`begin_execution_fee_meter` and before the executor's own multisig direct-sign
+refusal and any instruction, checks in order:
+
+1. a multisig authority without a record: `MultisigRegistrationRequired`;
+2. an authority with a record that its bound witness does not equal:
+   `AccountControllerConflict`;
+3. a single-key authority without a record: write 3.
+
+`take_execution_fee_settlement` (`executor_execution_fee.rs`) charges a failure
+only after instructions or the VM have recorded work. Write 3's gas joins the
+fee basis but is not recorded work, so refusals 1 and 2 and any refusal between
+write 3 and the first instruction stay uncharged, as such refusals are today,
+and persist nothing, the record included. Stateful admission lets an
+unregistered authority sign some shapes (`allows_unregistered_authority_with_selection`
+in `tx/authority_admission.rs`: a transaction that registers its own authority,
+and Propose, Approve and Cancel envelopes); for a multisig authority without a
+record, check 1 refuses them.
+
 Writes 2 to 4 are metered as gas `BASE_ACCOUNT_CONTROLLER_RECORD +
 PER_BYTE_ACCOUNT_CONTROLLER_RECORD × len(canonical controller)`, new constants
 in `crates/iroha_core/src/gas.rs` set to 64 (the `BASE_SET_KV` key-value write)
@@ -1080,6 +1838,21 @@ writes are fee-free like the rest of genesis. Write 3's gas is charged before
 the instructions and joins the retained fee basis, so a charged rejection that
 keeps the record also pays for it. The schedule is declared under
 `execution_semantics` (section 9.1).
+
+Instruction gas stays a function of instruction payloads. Write 3's charge is
+not instruction gas: it is a transaction-level executor charge, outside the
+per-instruction schedule, that depends on whether the authority has a record.
+The `gas.rs` module documentation's goal "Independent of WSV contents (only
+instruction payloads are considered)" is amended to name this charge as the
+one State-dependent component. A fee quote (`evaluate_nexus_fee_admission_payload`,
+which reads the State it quotes against) adds the charge to the gas it prices
+when the authority is single key and that State has no record for it. Records
+are never removed, so a record written between the quote and execution only
+leaves the charge below the quoted bound. Write 2 takes the controller from
+`NewAccount`, and write 4 from `ReplaceAccountController`; `AddSignatory`,
+`RemoveSignatory`, `SetAccountQuorum` and `FinalizeAccountRecovery` compute it
+from State, so their write-4 gas is not a function of the payload (open item
+21).
 
 Every multisig account therefore has a record (none is created implicitly),
 protocol accounts never have one, and a single-key account lacks one only while
@@ -1105,10 +1878,17 @@ deterministic typed error, never a fallback:
 | AXT issuer binding (`iroha_core` `nexus/space_directory.rs` `resolve_axt_issuer_binding`; callers `smartcontracts/ivm/host.rs`, `state.rs`, `state/axt_spend_issuer.rs`) | the UAID-bound issuer | Class multisig: `AxtIssuerResolutionError::MultisigIssuer` (existing, no read). Class protocol: `ProtocolIssuer` (new, no read). Single key: the record's key; no record: `IssuerControllerUnrevealed` (new) |
 | DA pin authorizations of multisig owners (`block.rs` `validate_da_proposal_pins`; `da/mod.rs` `validate_pin_intent_authorizations`, `witnesses_satisfy_controller`) | the pin owner | Single-key owner: no read; exactly one signer with `AccountId::new(signer) == owner`, else `DaPinIntentValidationError::UnauthorizedOwner`. Multisig owner: the record; none (the owner is unregistered): `UnknownOwner`. Protocol owner: `UnauthorizedOwner` |
 | Soracloud audit signer (`isi/soracloud.rs` `single_signatory_authority`, 25 call sites) | the executing authority when it is a trigger or contract authority that did not sign | Transaction signer: its bound witness. Other single-key authority: the record; none: `FindError::AccountController(id)` (new). Multisig or protocol authority: the existing "Soracloud provenance requires a single-signatory transaction authority" refusal, decided from the class |
+| Manifest signer authority (`isi/world.rs` `ensure_manifest_signer_authority`, both C10 code registration paths) | the executing authority | Single key: `AccountId::new(provenance.signer) == authority`, no read. Multisig: `provenance.signer` is a member of the authority's policy, taken from its bound witness when it signed the transaction and otherwise from the record; none: `FindError::AccountController(id)`. Protocol: the existing "manifest signer is not authorised" refusal. The function, which takes no State today, gains the state transaction |
+| Streaming overlay metadata (`pipeline/overlay.rs` `resolve_streaming_metadata`; callers `executor.rs`, `state.rs`, `pipeline/overlay.rs`), node-local and outside the State root | the transaction authority | Single key: the peers whose `AccountId::new(peer key)` equals the authority, no read. Multisig: the peers whose key is a member of the record's policy; an executing multisig authority always has one (section 7.1, order). Protocol: no candidate peer |
+| Off-chain signing key (`isi/account_signing_key/execute.rs` `SetAccountSigningKeyV1`, `controller_contains`) | the account whose signing key is set | Single key: refused when `AccountId::new(signing key) == account`, no read. Multisig: refused when the key is a member of the record's policy; none: `FindError::AccountController(id)`. Protocol: no member to compare |
 
 Rekey and recovery events no longer read a controller (section 6.10), Musubi
 quorum checks use the records' policy witness (section 6.2), and multisig
-handlers and syscalls 0x17/0x18 read the policy from the record (section 7.3).
+handlers read the policy from the record (section 7.3); syscalls 0x17 to 0x19
+only queue those handlers. The other execution sites that inspect an
+authority's controller today read only its class or clear curve byte, compare
+`AccountId::new(key)` with the ID, or use the carried transaction witness, and
+read no record.
 
 The frozen relation specifications that charge work by account controller
 geometry (`frozen_account_identity_relation.md`, `frozen_account_alias_relation.md`,
@@ -1156,8 +1936,10 @@ symbols).
   `embedded_user`). Only user-authored transfers (`transaction_user`), NFT and
   RWA transfers reach `ensure_receiving_account`. `ensure_custody_account` keeps
   accepting an existing row, which now only genesis or the owner can have
-  created. Genesis validation requires every profile custody and keyless-role
-  account a profile names (`iroha_config/src/profile.rs`) to be registered in
+  created. Genesis validation gains a check, which no code makes today, that
+  every profile custody and keyless-role account a profile names
+  (`iroha_config/src/profile.rs` `protocol_custody_account` and
+  `keyless_role_account`, already `AccountId::protocol` IDs) is registered in
   that genesis, so no profile role relies on implicit receive.
 - **Multisig registration is permissionless.** Anyone may register a multisig
   account by presenting a policy that binds to its ID:
@@ -1169,24 +1951,32 @@ symbols).
   - Permission rule: no permission token, and the registering authority need
     not be a member. Today the initial executor already lets any authority
     execute `Register<Account>`, refusing only reserved native metadata
-    (`executor_initial_permission_authority.rs`), and `MultisigRegister`
-    checks only that the named ID is the one its spec derives
-    (`runtime/multisig_registration.rs`) and that an existing account's state
-    matches. `CanRegisterAccount { domain }` stays the domain-scoped token it is
-    and is not consulted.
+    (`executor_initial_permission_authority.rs`). `MultisigRegister`
+    (`isi/multisig.rs` `execute_register`) checks that an existing account's
+    state matches; only when the root's selection contains the successor
+    registration definition (`runtime::multisig_registration::selected`) does
+    it also refuse a named ID other than the one its spec derives. Under the
+    baseline selection it registers the named ID and then rekeys it to the
+    derived ID. After the cutover the binding below refuses every named ID
+    that the policy does not commit to, under every selection, so no
+    registration rekeys. `CanRegisterAccount { domain }` stays the
+    domain-scoped token it is and is not consulted.
   - Checks, in order: binding, `policy.account_id() == id`
     (`AccountControllerMismatch`); full policy validation,
     `validate_canonical_members` and every member key decoded canonically
     (`InvalidAccountController`, new); every member's algorithm in the
     committed `CryptoAdmissionPolicyV1` (`AlgorithmNotAllowed`) and implemented
-    by the build
-    (`UnsupportedImplementation`); then the limits and fees of implicit
+    by the build (a node without the implementation defers the transaction
+    locally with `ExecutionDeferral::CryptoImplementationUnavailable`, as
+    execution does for every missing implementation, and never rejects it);
+    then the limits and fees of implicit
     creation: the implicit-creation fee charged to the registering authority
     (`apply_implicit_creation_fee`), the per-transaction creation count
     (`max_implicit_creations_per_tx`) and the record write's gas (section 7.1).
   - An already registered ID keeps today's behaviour: `Register<Account>`
     refuses the duplicate, and `MultisigRegister` reconciles only an identical
-    policy (a TTL change only by the account itself).
+    policy. Under the successor selection only the account itself may change
+    the transaction TTL; under the baseline selection any authority may.
 - **Rekey** keeps its semantics: `ReplaceAccountController`
   (`iroha.account.controller.replace`) carries the new controller, and the new
   ID is its commitment. `AccountRekeyRecord` keeps linking old and new IDs
@@ -1196,7 +1986,8 @@ symbols).
   `world.smart_contract_state` under `multisig_account_state_key`, and as a copy
   of the spec in the account's metadata under `spec_key()`
   (`isi/multisig.rs` `persist_multisig_account_state`), and handlers read the
-  stored spec (`AddSignatory`, `RemoveSignatory`). After the cutover:
+  stored spec (`AddSignatory`, `RemoveSignatory`, `SetAccountQuorum`, through
+  `multisig_spec_strict`). After the cutover:
   - The record (`world.account_controllers`) holds the `MultisigPolicy`
     (member keys, weights, threshold). It is the only stored copy.
   - `MultisigAccountState` keeps `account_id`, `home_domain` and
@@ -1215,9 +2006,10 @@ symbols).
   Consequences:
   - Registration takes the spec and registers the account with
     `controller: Multisig(policy)`, writing the record (checks above).
-  - `AddSignatory` and `RemoveSignatory` (and syscalls 0x17/0x18) compute the
-    new policy from the record and the given key; the result is a new ID, so
-    they rekey as today, writing the new ID's record.
+  - `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (and syscalls
+    0x17 to 0x19, which only queue them) compute the new policy from the record
+    and the given key or quorum; the result is a new ID, so they rekey as
+    today, writing the new ID's record.
   - Fee proposals (`multisig_fee_proposal.rs`) and proposal approvals compare
     approver IDs with the derived member IDs.
   - Torii's spec binding (`routing.rs` `validate_multisig_spec_account_binding`)
@@ -1227,8 +2019,8 @@ symbols).
   - `iroha multisig inspect` (`iroha_cli/src/main_shared.rs`) fetches the
     controller through Torii and checks `policy.account_id() == id` before
     printing members and threshold; it no longer prints a CTAP2 digest.
-  - `TransactionBuilder::try_sign_multisig` and the client builder take the
-    policy (section 4); the SDK multisig types follow (section 6.7).
+  - `TransactionBuilder::try_sign_multisig_with_policy` and the client builder
+    take the policy (section 4); the SDK multisig types follow (section 6.7).
 
 ## 8. Display and QR
 
@@ -1277,33 +2069,89 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `state_layout` | `fresh_genesis` | Every storage, event and instruction definition containing `AccountId` (including `world.accounts`, so the pinned baseline `specs/runtime_baseline_catalog.json` is regenerated), the new `world.account_controllers`, `NewAccount`, and `MultisigAccountState` and `MultisigSpec` without stored policy fields (section 7.3) |
 | `execution_root` | `fresh_genesis` | World keys, order and root |
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
-| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3) |
+| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, inside Taira's fresh genesis and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
 | `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
 
 Regenerate in the same change: `fixtures/account/address_vectors.json` (format
 version 2) and `multisig_wire_v1.json`, `offchain_signing_vectors.json`, SDK
-fixtures and bindings, `norito.md` where it shows account bytes, schema
+fixtures and bindings, the provider literals of `fixtures/oracle/` (the price
+and twitter-follow fixtures by the ignored `regenerate_follow_reference_fixtures`
+in `iroha_data_model/tests/oracle_reference_fixtures.rs`, the social-follow
+fixtures by hand), `norito.md` where it shows account bytes, schema
 identities and OpenAPI, the pinned baseline catalog, the pinned first-release
 history and its `history_sha256`, deployment genesis files and profile literals,
 Kotodama goldens and fixtures, the ABI hash goldens of section 6.6, the SCCP
 vectors of section 6.8, FASTPQ transfer-statement and balance-key fixtures, the
-gas goldens and schedule hash, the re-measured transaction constants, the
-account byte limits pinned in `specs/zk_resource_contract.json`
-(`ASSET_TRANSFER_MAX_ACCOUNT_LITERAL_BYTES`, `ACCOUNT_FAUCET_POLICY_MAX_BYTES`,
-the account-inspection bounds, `MAX_TRANSACTION_SIGNER_BYTES` and
-`MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES`; section 6.3; `MAX_TAIRA_ACCOUNT_BYTES`
-stays with the SCCP owner, section 6.8), checked with
-`scripts/check_zk_resource_contract.py`, the Lean
+Core gas goldens (the `gas.rs` unit tests and `iroha_core/tests/isi_gas_fees.rs`;
+the IVM schedule hash, `ivm::gas::schedule_hash_for`, covers opcodes only and
+does not move), the re-measured transaction constants, the account byte limits
+that change and are pinned in `specs/zk_resource_contract.json`
+(`ACCOUNT_FAUCET_POLICY_MAX_BYTES`, `MAX_TRANSACTION_SIGNER_BYTES` and
+`MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES`; section 6.3 lists the limits that
+stay; `MAX_TAIRA_ACCOUNT_BYTES` stays with the SCCP owner, section 6.8), checked
+with `scripts/check_zk_resource_contract.py`, the retired-layout account
+literals in `iroha_config/src/parameters/defaults.rs`
+(`pipeline::GAS_TECH_ACCOUNT_ID`, which `nexus::fees::FEE_SINK_ACCOUNT_ID`
+reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
-and `specs/sumeragi.md` Appendix E.
+and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
+Taira's fresh genesis invalidates.
+
+Two of these are also inputs. `fixtures/account/address_vectors.json` and
+`multisig_wire_v1.json` (written by `kotlin-fixture-gen multisig-accounts-v1`)
+hold retired-layout IDs written by the Rust codec, and three programs read them:
+- `scripts/account_id_commitment_vectors.py` takes two section 10 keys from the
+  members of the `all-eleven-algorithms` policy of `multisig_wire_v1.json`, each
+  pinned by SHA-256, and before it writes anything reproduces the 31
+  retired-layout encodings of both files (section 10);
+- `scripts/account_rekey_vectors.py` takes the 21 retired-layout IDs of both
+  files as `R` inputs (section 10);
+- `kotlin-fixture-gen fastpq-balance-keys-v1` (`src/fastpq_balance_keys.rs`)
+  compiles `multisig_wire_v1.json` in, decodes each `account_id_frame_hex` as an
+  `AccountId` and writes `fixtures/fastpq/balance_key_v1.json` from them.
+
+Regenerated in the commitment layout, the two files fail the first program's
+retired-layout self-check, and so both programs' `--check`. The pinned keys
+survive only if regeneration keeps the policy members byte for byte, which the
+pins detect. The balance-key generator writes the regenerated balance keys once
+`multisig_wire_v1.json` is regenerated, so it runs after it. Deleting either
+file instead stops both programs, and deleting `multisig_wire_v1.json` stops
+`kotlin-fixture-gen` from compiling. Open item 31 asks how the two programs keep
+their retired-layout inputs.
+
+Pinned frames that fail from the series step that changes their layout until
+phase 4 regenerates them (section 9.4):
+
+| Artifact | Checked by | Fails from | Generator |
+| --- | --- | --- | --- |
+| `fixtures/norito_rpc/transaction_fixtures.manifest.json` | `iroha_data_model/tests/norito_chain_layout.rs`; `connect_norito_bridge/src/transaction_layout/tests.rs`; `iroha_data_model/src/transaction/dense_fixture_tests.rs` and `signed_norito_rpc_fixture_tests.rs` | series step 1 (the witness field and the `MultisigSignature` layout) | `norito_codegen_exporter` (`tools/norito_codegen_exporter/src/norito_rpc.rs`), run through `xtask/src/norito_rpc.rs` |
+| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1 | `kagami advanced schema` |
+| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` | `tests/manual_frame_identity/query_time.rs` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
+| `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs` | series step 2 | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
+| `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, first its `SubmitOracleObservation` and `OpenVpnLeaseEscrow` rows (later section 6.2 objects and the flip change more), and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests | series step 3 | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for both records |
+
+The defaults themselves are built from keys, so they take the build's layout:
+`pipeline::gas_tech_account()` (from `governance::bond_escrow_account()`),
+`nexus::fees::fee_sink_account()` (the same account), which
+`governance::sorafs_pin_fee::treasury_account()` and `Gas::default` read, and
+`nexus::fees::sponsor_vault_custody_account_id()`. The three literals remain as
+retired-layout values with named readers.
+`account_defaults_built_from_keys_are_the_retired_literals`
+(`defaults_tests.rs`) pins each one against its built default. Only tests read
+`FEE_SINK_ACCOUNT_ID` and `SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`.
+`GAS_TECH_ACCOUNT_ID` is still read in `iroha_core` (`kiso.rs`, `state.rs`,
+`state/deserialize_world.rs`, `pipeline/overlay.rs`,
+`pipeline_gas_policy/gas_admission.rs`) and `iroha_torii` (`test_utils.rs`).
+Those readers move to `gas_tech_account()`. The literals and the pin go with
+the regeneration.
 
 Networks:
 
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
-| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | none in this record |
-| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 20 |
+| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | open items 25 and 26 |
+| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 17, 19, 20, 24 and 27 |
 
 ### 9.2 Owner decision and Taira
 
@@ -1332,6 +2180,40 @@ Consequences:
   for that network's lifetime except through new definitions for everything
   that names it.
 
+Taira deployment requirements, in the order they are needed. Both are
+additive, deployable to the current chain, and live in Taira's node
+configuration and edge renderer:
+
+1. **Proxy header buffers, now.** Every nginx server on the path to Torii (the
+   public edge and the listeners that `render_validator_listeners_conf` and
+   `render_private_backend_listeners_conf` emit) admits one header field of
+   Torii's `max_header_bytes` (section 6.3). Today's canonical requests with a
+   multisig witness carrying two ML-DSA-65 signatures already exceed nginx's
+   default 8 KiB buffer, and after the cutover so do larger witnesses and the
+   longest SM2 keys in `X-Iroha-Public-Key`.
+2. **CORS allow-lists, before any browser transport sends
+   `X-Iroha-Public-Key`.** Torii's `[torii.cors]` `allowed_headers`
+   (`configs/soranexus/taira/config.toml`) and the edge's
+   `Access-Control-Allow-Headers` (`taira-explorer.nginx.conf`, rendered from
+   `PUBLIC_TORII_CORS_HEADERS` in `scripts/render_taira_edge_nginx_conf.py`)
+   name `x-iroha-public-key` and are deployed (section 6.3). This is at the
+   latest before the fresh genesis, from which Torii requires the header.
+
+Inventory: what Taira's fresh genesis invalidates beyond the regeneration
+list of section 9.1, and the decision each needs. Nothing here is decided.
+
+| Item | Why it is affected | Decision needed |
+| --- | --- | --- |
+| `specs/runtime_baseline_storage_layouts.tsv` (generator `capture_runtime_baseline_storage_layouts`, which refuses to overwrite, so the file is removed first) and `specs/runtime_baseline_instruction_layouts.tsv` (`print_baseline_instruction_layouts`, which prints to stdout) | pinned by `baseline_storage_layouts_stay_frozen` and `baseline_instruction_layouts_stay_frozen`; layouts containing `AccountId` change | regenerate |
+| `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | its predecessor is the baseline selection `56c23286…` | regenerate, or retire with the Ironwood transition if that is Taira-only history |
+| Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
+| The live-selection reconstruction tests (`this_release_reconstructs_the_selection_taira_runs` in `taira_activation` and `taira_keyed_state`) | they rebuild selections observed on the current chain | as the row above |
+| The network-identity gates: `runtime/sorafs_repair.rs` `TAIRA_NETWORK` (today's genesis hash), `taira_activation.rs` `is_taira`, `keyed_state.rs` `is_taira_time_ironwood` | a `NetworkId` is the genesis hash, so they never match the new chain | as the row above |
+| Continuity fixtures and their readers: `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt`, `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | their readers decode retired-layout account bytes | keep the bytes as history that no test executes; retire or rewrite the readers |
+| The baseline record's gates (`runtime/ivm_baseline_and_c10_profiles.md`, phase 4 and step 6: both `taira_activation` reconstruction tests and unchanged `7531b45d…` and `d50c38a8…` goldens) | they cannot hold after the cutover | amend the baseline record |
+| `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
+| Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
+
 ### 9.3 Minamoto
 
 **Decision (owner, 2026-12-09):** Minamoto's State is re-keyed in its one-time
@@ -1358,7 +2240,7 @@ history. Blocks at or below `H` are the predecessor's history, verified only
 with the archived predecessor releases. State crosses the boundary only through
 the import.
 
-The import follows §13, with one amendment:
+The import follows §13, with one amendment to its mapping:
 
 1. **Proof, unchanged.** The import reads the predecessor's State at `H`,
    written by the release Minamoto runs then. It proves the World against block
@@ -1389,6 +2271,21 @@ layout, so the record binds the two. Each validator recomputes the import and
 the table `T` (section 9.3.2) from its own store before signing its statement.
 The record that authorizes Minamoto's adoption names `T`'s digest.
 
+The amendment needs three code changes beyond the mapping:
+
+- The import decodes every table that holds an account with the predecessor's
+  types, and proves the World under the predecessor's root rule, both
+  reproduced in the adoption import module (section 9.3.6).
+- `AdoptionRecordV1.authorization` (`iroha_data_model/src/runtime/lifecycle.rs`)
+  names the governance record that authorizes Minamoto's adoption.
+  `adoption_record` (`iroha_core/src/runtime/checkpoint.rs`) sets it to zero
+  today, as a network authorized by node configuration alone (Taira) requires.
+- `attest_anchor` (same file) refuses a record whose `authorization` is not
+  zero; it must accept Minamoto's.
+
+Whether `T`'s digest is named through the authorizing record or through a new
+`AdoptionRecordV1` field is open (open item 24).
+
 §13 says accounts, assets, contracts and block history survive. On Minamoto:
 
 - **Accounts** keep their controllers, balances, permissions, roles, aliases,
@@ -1404,22 +2301,38 @@ The record that authorizes Minamoto's adoption names `T`'s digest.
 - **Signed transactions** do not carry. Every transaction signed before
   adoption names a retired authority, so it is refused at decode. Queued
   transactions are dropped, and pre-signed envelopes must be signed again.
+- **Signed queries** under a retired ID read nothing: the ID is refused at
+  decode (section 2.1); every Torii signed-query path refuses a 50-byte ID
+  without an account row (Core query validation, `executor.rs`
+  `validate_builtin_native_query_permission`, repeated for a stored cursor on
+  every continuation, and the transaction-details read,
+  `lib_pipeline_handlers.rs` `pipeline_transaction_details_response`); and the
+  key of a retired single-key ID binds only that key's commitment, the
+  account's new ID (section 9.3.2), except for a derived account, whose key no
+  one can sign with.
 
 #### 9.3.2 Re-keying function and table
 
 `R` maps a retired-layout ID (`account_structure.md` §2.3) to a 50-byte ID.
 
 - **Derived protocol accounts, first.** For every domain in
-  `protocol_domains::ALL`, its owner enumerates from State at `H` the derivation
-  fields of every account it derived. For each, the import computes two IDs:
+  `protocol_domains::ALL`, the import enumerates from State at `H` the
+  derivation fields of every account its owner derived, using the sources in
+  the table below. For each, it computes two IDs:
   - the old ID, as the predecessor derived it:
     `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`,
     or, for contract subjects, the hash-to-point derivation of section 6.10;
-  - the new ID, `AccountId::protocol(domain, fields)`.
+  - the new ID, the adoption release's owner function applied to the imported
+    row, that is, to the row's fields after `R`, encoded with the adoption
+    release's codec. The owner function calls `AccountId::protocol(domain,
+    fields)`. In today's tree `AccountId::protocol` still returns the old ID,
+    and `AccountIdBytes::protocol` (`account/commitment.rs`) computes the new
+    one.
 
   These pairs form the derived table `D`, and `R(old) = D(old)` for every old ID
   in `D`. A derived ID cannot be recognized from its bytes: it is an ordinary
   single-key ID of a derived point. Only this enumeration finds it.
+
 - **Single key and multisig, otherwise.** `R(old)` validates the controller
   that the old ID carries, under the rules of section 3.2, and returns its
   commitment:
@@ -1431,13 +2344,72 @@ The record that authorizes Minamoto's adoption names `T`'s digest.
   This works because section 3.2's preimages are the existing controller
   payloads. This step reads no State.
 
+`D`'s sources, read from Minamoto's build `00583776df`. At that build each
+owner holds its own domain literal, equal byte for byte to its
+`protocol_domains::ALL` entry:
+
+| Domain (`protocol_domains`) | Owner function at `00583776df` | Fields, in order | State source at `H` |
+| --- | --- | --- | --- |
+| `ESCROW_CUSTODY` | `iroha_core` `isi/escrow.rs` `escrow_custody_account_id` | network ID, escrow ID hash, asset definition text | `asset_escrows` (`AssetEscrowRecord`, which stores `custody`). It holds every escrow: openings, partitions, orderbook locks, conditional escrows and contract-controlled locks |
+| `VPN_LEASE_CUSTODY` | `isi/vpn.rs` `vpn_lease_custody_account_id` | network ID, lease ID, asset definition text | `vpn_leases` (`VpnLeaseRecordV1`, which stores `custody_account_id`, not the network) |
+| `BOND_VAULT` | `iroha_data_model` `bond.rs` `bond_vault_account_id` | bond asset definition bytes; no network | `bonds` keys |
+| `PROFILE_PROTOCOL_CUSTODY` | `iroha_config` `profile.rs` `protocol_custody_account` | profile ID text | None. Candidates: the 3 compiled `ProfileId`s |
+| `PROFILE_KEYLESS_ROLE` | `profile.rs` `keyless_role_account` | profile ID text, role configuration key | None. Candidates: 3 profiles × the 7 `KeylessRole`s |
+| `GAME_CUSTODY` | `isi/game.rs` `game_custody_account_v1` | network ID, session hash, asset definition text | `game_sessions` (`GameSessionRecordV1`, which stores the fields and `custody`) |
+| `NFT_CUSTODY` | `isi/nft_custody.rs` `nft_custody_account_v1` | network ID, reservation ID, Norito purpose, Norito NFT ID | `nft_custody_records` (`NftCustodyRecordV1`, which stores the fields and `custody`) |
+| `NATIVE_AMX_CUSTODY` | `sumeragi/amx/native.rs` `custody` | network ID | `sumeragi_amx_participant` (`canonical().custody`), installed only by a private data space root's signed genesis |
+| `FX_CORRIDOR_ESCROW` | `iroha_data_model` `isi/settlement.rs` `fx_corridor_escrow_account_id_v1` | network ID, Norito `FxCorridorId`, Norito asset definition ID | Custom parameter `iroha:fx_corridor_policies`. A corridor's identity and owner never change, and no path removes a policy |
+| `SCCP_ROUTE_ESCROW` | `iroha_data_model` `sccp/escrow.rs` `sccp_route_escrow_account_id_v1` | network ID, route ID, asset ID text | None. Candidates: the 3 routes of `SCCP_ROUTE_NETWORKS_V1` with asset `xor` |
+| `LOCALNET_GAS_CUSTODY` | `iroha_deploy` `localnet/genesis.rs` `gas_account_id` and `sora_network.rs` `localnet_gas_account_id` | genesis public key text | None: State does not hold the genesis key (open item 14) |
+| `LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY`, `LOCALNET_STREAM_TOKEN_RESERVE_TREASURY` | `iroha_deploy` `localnet/service_authorities.rs` `reserve_accounts` | `norito::encode_canonical` of the reserve operations account | The SoraFS reserve policy (`ReserveAuthorityPolicyV1`: `operations_authority`, `custody_account`, `treasury_account`) under the `smart_contract_state` prefix `sorafs_reserve_`. Core stores these accounts and never derives them |
+| `CONTRACT_SUBJECT` | `iroha_data_model` `smart_contract.rs` `ContractAddress::subject_id`, by hash-to-point; the domain is used only by the new ID | old: contract address text; new: as section 6.10 | `contract_subject_bindings`, kept for every address ever activated (stores `subject`) |
+
+- The network ID is State's `network_id`, which equals `AdoptionRecordV1.network`.
+- The import reads the persisted tables. The indexes `bond_vaults`,
+  `game_custody_by_account`, `nft_custody_by_nft`, `nft_custody_owner_refs` and
+  `contract_subject_addresses` are `#[norito(skip)]` and rebuilt at load.
+- No production path removes rows from `asset_escrows`, `vpn_leases`, `bonds`,
+  `game_sessions`, `nft_custody_records` or `contract_subject_bindings`, so
+  these tables name every account their owners derived.
+- For a domain with no State source, the import computes every candidate and
+  enters in `D` those whose old ID occurs in State.
+- Test-only domains (`iroha:sorafs:test-reserve-custody:v1`,
+  `iroha:sorafs:client-reserve-custody-test:v1`,
+  `iroha:localnet:service-manifest-codec-test:v1`) have no `D` entry.
+
+The new ID comes from the adoption release's owner function because these
+owners recompute a derived account from stored fields and refuse on mismatch:
+
+- `isi/escrow.rs` (orderbook locks and partitions);
+- `isi/asset.rs` (escrow funding and partitions, game, VPN and FX corridor
+  movements);
+- `ivm/host/controlled_asset_locks.rs` (the contract subject);
+- `sumeragi/amx/native.rs` `original`;
+- `iroha_deploy` `localnet/service_authorities.rs` and
+  `managed/provider_capacity.rs` (the reserve accounts).
+
+After adoption these run on the adoption release, so the imported State passes
+their checks only if `D` uses their function. The two forms differ where a
+field is a Norito encoding (NFT custody, FX corridor escrow), where a field is
+an account (the reserve accounts: `encode_canonical(R(operations))`, open item
+14) and for contract subjects (the new domain). The reserve accounts' field
+needs `R` of the operations account, the single-key or multisig step, which
+reads no State, so the import computes it inline and derived accounts still
+come first.
+
 The import refuses adoption, and lists each case, when:
 
 - an old ID's controller fails the validation of section 3.2;
 - an owner cannot recover from State the derivation fields of an account it
   derived (open item 14);
+- a row's stored derived account differs from the old ID derived from its
+  fields;
 - `R` is not injective over the IDs in State, meaning two old IDs map to one new
-  ID. Only a non-canonical retired encoding could cause this.
+  ID. Once the first condition has refused every controller that fails
+  validation, distinct old IDs have distinct preimages (headers `0x02` and
+  `0x0A` map one-to-one to `0x04` and `0x0C` over the same remaining bytes), so
+  only a BLAKE2b-384 collision, or a `D` entry whose old ID an owner enumerates
+  with two different field sets, can cause this. The import keeps the check.
 
 The table `T` lists:
 
@@ -1456,7 +2428,7 @@ and the validators check it as described in section 9.3.1.
 
 Normative. "Typed" means that the predecessor schema decodes the value as
 `AccountId` or as a type containing one: `AssetId`, instructions, event filters,
-parameters and records. In today's code, 48 `WorldData` fields are typed with
+parameters and records. In today's code, 42 `WorldData` fields are typed with
 `AccountId` and 6 with `AssetId`. Occurrences nested inside record types count
 as well.
 
@@ -1494,6 +2466,11 @@ as well.
   Pending proposals carry. Their instructions and approver sets map, and their
   state keys, which hash account frames, are recomputed. Approvals are recorded
   by account, not as stored signatures, so nothing signed breaks.
+
+  Multisig signatory role IDs embed the member's canonical I105 literal, or its
+  hash when the literal is longer than 128 characters (`isi/multisig.rs`
+  `multisig_role_for`). They are keys computed from account bytes, so the
+  import recomputes them with that function, with the roles' grants.
 - **I7. Rekey records.** Both IDs of each `AccountRekeyRecord`, and of its
   by-account index, map. The old ID's controller record (section 9.3.1, step 3)
   keeps its controller resolvable (section 6.10).
@@ -1519,6 +2496,13 @@ as well.
   Adoption is refused while any contract instance, or its protocol subject
   account, holds a balance or non-empty state, so nothing is stranded. Owners
   drain and export these before `H` (open item 19).
+
+  A contract's state is its rows under `sc/<hex(H(contract address text))>/`
+  (`ivm/host.rs` `durable_state_scope_prefix`) that are not native rows of
+  I11. Validation-fee reward rows are native rows under a contract's prefix,
+  `sc/<digest>/ValidationFeeRewards/<scope>/<leaf>`, where `<scope>` hashes
+  the treasury and reward-pool accounts (`validation_fee_rewards.rs`
+  `validation_fee_reward_state_key`). They follow I11, not I10.
 - **I11. Native rows in `smart_contract_state`.** Native subsystems keep typed
   rows under their own path prefixes in this opaque table. Examples are oracle
   reference observations, multisig, the stream-token gateway, retail fees and
@@ -1527,13 +2511,16 @@ as well.
   - Its path is re-derived wherever the path hashes account bytes.
 
   Telling native rows from contract rows needs a registry of native prefixes,
-  which the code does not have (open item 15).
+  which the code does not have (open item 15). The import refuses any row that
+  is neither a registered native row nor contract state.
 - **I12. Free-form values.** Metadata (the `Json` values on accounts, assets,
   definitions, domains, NFTs and triggers) and other untyped bytes are carried
   unchanged. The import never searches untyped data for account literals,
   because that would be a heuristic decoder. Instead, `T` lists every free-form
   JSON string that is exactly a valid retired literal, with its mapped ID. Owners
-  then update those values with ordinary transactions after adoption.
+  then update those values with ordinary transactions after adoption. Some
+  untyped values cannot wait for that, because execution decodes them as
+  accounts and snapshot load checks them; open item 15 lists them.
 
 #### 9.3.4 Signed and digested records
 
@@ -1546,26 +2533,35 @@ definition, so no verifier gains a branch.
 
 | Record (State) | Account bytes under a signature or digest | After re-keying | Import |
 | --- | --- | --- | --- |
-| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained observations and allocations become predecessor evidence, with their keys re-derived. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), so windows ending at or below `H` are proved only with the archived release. Open item 16 |
-| `AliasAttestation` | attester and record | Not in State | Nothing to import: it lives in Torii's in-memory `AliasStorage` (Core `alias/mod.rs`). Alias bindings follow I4 |
-| Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. The query (`isi/musubi/query_execution.rs`), the instruction (`isi/musubi.rs`) and snapshot load (`state/deserialize_world.rs`, through `archive_validation.rs`) re-verify them | Cannot be drained. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. Open item 16 |
+| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable. Every conversion attempt and allocation after `H` copies the retained reference observations of its binding's providers (`validation_fee_rewards.rs` `reference_observations`), and `FeeEvidenceWindowProofV1::verify` checks each copy's signature (`fee_evidence.rs` `verify_reference_observation`), so a re-keyed retained observation makes every window that holds such an attempt unprovable. A carried `provider_key` taken from the old single-key ID binds the new ID, but the signature still covers the old body | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained allocations become predecessor evidence. Proposed: the retained reference observations (the `Oracle/` rows) are not carried; the import deletes them, and `reference_minimum` yields no minimum until providers resubmit. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), and `fee_evidence_window_proof` reads every block from the opening checkpoint, so windows ending at or below `H` are proved only with the archived release, and a window that contains `H` by neither. Open item 16 |
+| `AliasAttestation` | attester and record | Not in State | Nothing to import: `AliasStorage` (Core `alias/mod.rs`) is in memory, and only tests construct it. Alias bindings follow I4 |
+| Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. Snapshot load recomputes each record's digest (`iroha_data_model` `musubi/archive_validation.rs`), and its live phase (`state/deserialize_world_musubi_live.rs`) verifies the signatures of the attestations at non-retired locations, as the instruction (`isi/musubi.rs`, through `isi/musubi/attestation_records.rs`) and the query (`isi/musubi/query_execution.rs`) do | Cannot be drained: nothing removes the rows. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. On Minamoto's build, rows need a provider owner, which only bootstrap configuration (`governance.sorafs_provider_owners`) or a provider-governance proposal sets, because `RegisterProviderOwner` is retired. Open item 16 |
 | Musubi seed-ingress receipts (`musubi_archives`, `staging_receipt`) | `publisher`, `ingress_broker` | Verifiable as used | The signature is checked only at registration. Later checks are on shape and on `publisher == registered_by`, which still hold once both fields are re-keyed by `R`. Carried |
 | Musubi namespace delegations | owner, delegate | Not in State | These are instruction arguments only |
 | Stream-token gateway policies (`smart_contract_state`, gateway scope: policy record, head, mutation chain) | `operators`, `observers`; `instruction_digest` covers the authority | Verifiable after re-derivation | Re-keyed. The policy, record and chain digests are recomputed in order. `instruction_digest` values are kept, because nothing recomputes them. `T` publishes the new policy digests, and `iroha_deploy` (`managed/service_policies.rs`) and every client that pins `expected_policy_digest` re-pin |
-| Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load re-verifies the bundle digest and certificates (`state/deserialize_world.rs`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are open item 16. Proposed: predecessor evidence under their original `bundle_id`. Nullifiers and the recipient index are opaque (`PrivacyRecipientIdV1`), not account bytes, so they carry unchanged |
-| KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Recomputed and compared in `iroha_core` `kagemusha_wallet_v1/storage.rs` and `ledger.rs` | Proposed: drain outstanding offline value before `H`; issuers re-issue credentials for the new IDs. How the ledger records outstanding value and payout keys is open item 16 |
+| Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load verifies every receipt and checks that the finalization references held by nullifiers, outputs and the recipient index name an existing receipt by `bundle_id` and `receipt_digest` (`private_settlement/global_state.rs` `validate_private_settlement_persisted_state_v1`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are permanent, and predecessor evidence in a separate storage definition does not work: the references that load checks would no longer resolve. The recipient index's keys (`PrivacyRecipientIdV1`) and note commitments hold no account bytes. Open item 16 |
+| KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Snapshot load recomputes each row's account digests and compares them with the signed bodies (`iroha_core` `kagemusha_wallet_v1/storage.rs` `validate_snapshot`, `validate_row`), as `ledger.rs` does | No production path removes ledger rows, so under today's load validation any row at `H` blocks adoption, whatever is drained. Outstanding offline value must be unloaded before `H` in any case, and issuers re-issue credentials for the new IDs. Open item 16 |
+| VPN leases (`vpn_leases`, permanent) | the stored `VpnSignedQuoteV1` body's `client_account_id` and `operator_account_id` under the operator's signature; `lease_id` and `session_id` hash the client's ID (`derive_vpn_lease_id_v1`, `derive_vpn_session_id_v1`), and the custody account hashes the lease ID | Not verifiable. `put_vpn_lease` and snapshot load (`rebuild_vpn_lease_indexes`, called from `state/deserialize_world.rs`) re-check each lease's static quote and operator signature (`state/vpn_lease_validation.rs` `validate_vpn_lease_quote_projection`) | No production path removes rows, so under today's load validation any lease at `H` blocks adoption, whatever is drained. Open item 16 |
 | Asset-UID enrollments, multisig state, retail fees (`smart_contract_state`) | keys from the account's text digest or `HashOf<AccountId>`; no signature | Verifiable after re-derivation | Re-keyed, and their keys re-derived (`state/asset_uid_enrollment.rs` `validate_persistence` rebuilds them from the stored account) |
 | DA pin intents (`da_pin_intents_by_ticket`) | the `DaIngestAuthorizationV1` signing digest covers the owner | Not re-verified in State | Verified only when an intent enters a block (`da/mod.rs`). Carried re-keyed, with the stored signatures kept as predecessor evidence. Exported State no longer verifies them offline |
 | FASTPQ balance keys and transfer digests | `transfer_balance_key(asset, account)` | Not in State | Per-block proofs in Kura's sidecar are predecessor history |
-| Rows checked against transactions in pre-`H` blocks | final promotion authority rows compare a digest over the source transaction's authority (`query/final_promotion_authority/observation/reserved_source.rs`, `completed_source.rs`); provider admission re-reads the genesis block (`query/provider_admission/originals.rs`) | Not verifiable: the foundation release does not decode predecessor blocks | Open item 17 |
-| SCCP outbound records, Parliament anonymous-ballot board records | `SccpOutboundMessageRecordV1.sender`; board credentials | Unsettled | Open item 18 |
+| Rows checked against transactions in pre-`H` blocks | final promotion authority rows compare a digest over the source transaction's authority (`query/final_promotion_authority/observation/reserved_source.rs`, `completed_source.rs`), as do the stream-token sources (`query/stream_token_gateway/observation/history.rs`, `query/stream_token_authority/historical_execution.rs`); provider admission re-reads the genesis block (`query/provider_admission/originals.rs`, `provider_admission.rs`) | Not verifiable: the foundation release does not decode predecessor blocks | Open item 17 |
+| SCCP outbound records (`sccp_outbound_messages`) and the SCCP history (`sccp_block_leaves`, `sccp_block_commitments`, `sccp_history`, `sccp_history_leaves`) | `SccpOutboundMessageRecordV1.sender`: `sender_bytes` (`isi/sccp/outbound.rs`) puts its canonical account bytes into the transfer payload (`iroha_sccp` `v1/payload.rs`), whose hash reaches the message ID, the transfer leaf, the block commitment (`isi/sccp/commitment.rs`) and the `history_root` of signed certified results | Not verifiable: past certified results sign the history root | Refused unless the outbound and leaf tables are empty and the history is at its initial value. On Minamoto's build, `RegisterRoute` is refused (`parliament_binding_ballot_available` and `sccp_reconciliation_available` are `const false`) and an outbound message needs a route, so the tables are expected empty (open item 19) |
+| Parliament anonymous-ballot records (`state/parliament_anonymous_tables.rs`) | `AssignmentId::derive_v1` hashes the member's `AccountId` (`governance/types.rs`); the roster root hashes the members, and the board record's `roster_root`, `body_instance_id` and `registration_mapping_digest` carry it (`anonymous_ballot/board_record.rs`); the credential's `auth` binds the member's account (`iroha_parliament_ballot_proof`) | Not verifiable. `auth` and the nullifier need the member's secret key, so the import cannot recompute them | Refused unless empty. Expected empty on Minamoto, which has no proposal and no citizen (open item 19) |
+| Validation-fee policy registry (custom parameter `iroha:validation_fee_policy_registry_v1`, canonical JSON of `ValidationFeePolicyRegistryV1`) | each entry's `parliament_authorization.proposal_fingerprint` hashes `proposal_operator` and the policy, which names accounts (`iroha_data_model` `validation_fee.rs`) | Not verifiable. Snapshot load re-checks every fingerprint (`validation_fee.rs` `validate_persisted_policy_registry_governance_v1`) | The registry is typed and maps under I9, but its fingerprints and the Parliament records they bind stop matching. An entry needs an enacted Parliament proposal, so a chain with no proposal has no entry. The validation-fee reward rows are reported to need one too (unconfirmed). Open item 16 |
+| Retail DAY identity attestations (`smart_contract_state`, `retail_daily_limit_state.rs`) | the issuer-signed body's `account_id`; the row key is derived from it | Not verifiable. Snapshot load verifies each attestation against its policy (`validate_persistence`) | Open item 16 |
+| SoraFS orderbook orders (`sorafs_orderbook.rs`) | the owner-signed canonical order, which carries the owner's literal | Not verifiable. `read_order` verifies the stored signature and compares the signed literal with the record's owner | Proposed: drain; orders expire. Open item 16 |
+| SoraFS repair certificate (`smart_contract_state` `sorafs/repair/certificate`) | four committee signatures over the repair plan, whose bootstrap payload names `compliance_operators` (`runtime/sorafs_repair.rs`, `sorafs/bootstrap.rs`) | Not verifiable | Open item 16 |
+| Pending sealed transaction commitments (`smart_contract_state` `sealed_tx_commitment_`) | the stored payload's `authority`; the commitment hashes a sealed transaction that names its authority | Not revealable: the reveal is a transaction signed before adoption, which section 9.3.1 refuses | Proposed: drain; adoption waits until every pending commitment's `reveal_deadline_height` has passed. Open item 16 |
+| Further records reported and not yet re-read: retail fee receipts (`intent_hash`), FI receipts (`uid_policy_hash`), SoraFS moderation commitments and PoP bindings, multisig terminal-execution and approval-outcome keys (`tx_call_hash`), faucet claim markers (`faucet_claim_consumed_v1/`, keyed by authority), fee-sponsor allocations, reward exposure archives and journals | reported to hash account bytes | Unconfirmed | Open item 16 |
 | Settlement receipts, Soracloud runtime receipts, citizenship records | no signature or digest over account bytes | Unaffected | Re-keyed |
 
 Accumulators:
 
 - The World root is recomputed as the imported-State root.
-- Private-settlement note commitments and nullifiers do not contain account
-  bytes.
+- Private-settlement note commitments and nullifier keys do not contain account
+  bytes. The finalization references stored with nullifiers name receipts by
+  `bundle_id` and `receipt_digest`, which do (see the table).
 - KAGEMUSHA circuit shapes stay unchanged; their statements bind the new
   account digests (section 6.5).
 
@@ -1583,22 +2579,40 @@ only):
   - From SORA 2 block 25,867,650, each burned XOR reserves one Minamoto XOR.
   - The page's validator, `normalizeSoraNexusAccountId`, accepts only
     retired-layout single-key and multisig literals. It rejects every
-    commitment-form literal: in a single-key ID the second byte is a non-zero
-    curve byte, not a controller tag; in a multisig ID it is `0x00`, not
+    commitment-form literal: in a single-key ID it reads the curve byte as a
+    controller tag and refuses every value except `0x00` and `0x02`, and it
+    reads `0x02` (ML-DSA-65's curve) as the extended tag and refuses it on the
+    length check (vector RL9); in a multisig ID the second byte is `0x00`, not
     `0x01`; and the protocol class is refused.
+  - It reads only the extension bit and the class of the header, validates no
+    key, and skips the multisig policy version and checks no policy rule (it
+    accepts a policy with no members). It accepts the curves `0x01`, `0x02`,
+    `0x04` and `0x0A` to `0x0F`, so it refuses BLS (`0x03`, `0x05`),
+    ML-DSA-87 (`0x10`) and AIGIS-sig2-SM3 (`0x11`) recipients. Remarks
+    written outside the page can carry those recipients, and `R` maps them
+    (vectors R8, R9, R20, R25 and R28).
   - The indexer's version 1 parser takes the recipient string without
     validating it.
 - **The claim.** On Minamoto, an authority listed in the root fee policy's
   `successful_claim_fee_exempt_authorities` submits one `Mint` of the network
-  XOR to the recipient, with transaction metadata `sora_v2_claim_tx_hash`
-  (64 hex digits) and `sora_nexus_claim_recipient` (an account literal).
-  Execution exempts it from fees when the mint's destination equals the parsed
-  recipient (`crates/iroha_core/src/executor.rs`,
+  XOR to the recipient, with transaction metadata `sora_v2_claim_tx_hash` and
+  `sora_nexus_claim_recipient`. Execution exempts it from fees when the mint's
+  destination equals the parsed recipient (`crates/iroha_core/src/executor.rs`,
   `successful_claim_fee_exempt_instructions`).
+  - `metadata_string` requires each value to be a JSON string and trims it
+    with Rust's whitespace set (`str::trim`). The hash is 64 hex digits of
+    either case after an optional lowercase `0x` (`is_sora_v2_tx_hash_literal`),
+    so one SORA 2 transaction has several accepted spellings.
+  - The recipient is an I105 literal or an account alias resolved at block time
+    (`parse_account_id_literal`, through `block.rs`
+    `parse_account_literal_with_world` and `resolve_active_account_alias`).
+  - A claim names only the SORA 2 transaction hash, not a burn within it.
+  - Minamoto's build (`00583776df`, open item 19) reads claims with the same
+    functions as this tree.
   - The claim application signs claims, not the recipient.
   - The repository's Nexus genesis template lists no exempt authority
-    (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list was
-    not read.
+    (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list is
+    not readable through its public routes (open item 19).
 - **What is not on chain.** The chain does not verify the SORA 2 burn, its
   amount or its remark, and it does not refuse a second claim of the same SORA 2
   transaction. Consumed burns are therefore recorded only as claim transactions
@@ -1619,8 +2633,12 @@ only):
      automatically:
      - a recipient in `D`, which is a derived account and maps to a protocol ID
        that nobody can spend from;
-     - a remark the parser refuses: a malformed literal, an invalid key, or a
-       curve the page accepted but section 3.2 does not.
+     - a remark the parser refuses. The page lets through a non-canonical
+       header, an invalid key and a multisig policy that breaks section 3.2.
+       An unassigned curve, a malformed literal and a commitment-form literal
+       are possible only in remarks written outside the page;
+     - a SORA 2 transaction with several burns, because a claim names only the
+       transaction hash.
    - A multisig recipient without a controller record is first registered with
      its policy (permissionless, section 7.3). This needs its own transaction,
      because the claim exemption covers exactly one mint.
@@ -1635,7 +2653,11 @@ only):
    - The consumed set is every committed claim transaction at or below `H` with
      `sora_v2_claim_tx_hash` metadata, with its SORA 2 hash, recipient and
      amount. It is extracted from the certified blocks with the archived
-     predecessor release and published with `T`.
+     predecessor release and published with `T`. It is keyed by the normalized
+     hash: trimmed, without `0x`, 64 lowercase hex digits. Its recipient is the
+     mint's destination account, not the metadata string. Claims whose
+     metadata recipient is an alias are listed as well, for resolution against
+     State at `H` (open item 20).
    - The consumed set is reconciled with the claim application's own store, and
      any SORA 2 hash claimed twice is listed.
    - After adoption, the claim application refuses any hash in that set or
@@ -1684,11 +2706,16 @@ only):
 
 #### 9.3.6 Policy fit
 
-- The import's retired-layout decoder, its old derivation functions (for
-  example `protocol_key.rs` and the contract-subject hash-to-point) and the
-  predecessor types exist only in the adoption release. They are deleted after
-  adoption, as `AGENTS.md` requires of every bridge or import used up to and
-  including adoption.
+- The cutover deletes the data model's retired-layout decoder. The adoption
+  release recreates it inside the adoption import module, under
+  `predecessor_…` names, which the retired-name pattern `COMPATIBILITY_NAME`
+  of `scripts/check_first_release_history.py` does not match, and tests it
+  against the re-keying vectors `fixtures/account/rekey_vectors.json`
+  (`scripts/account_rekey_vectors.py`), generated before the cutover. That decoder, the import's old derivation
+  functions (for example `protocol_key.rs` and the contract-subject
+  hash-to-point) and the predecessor types exist only in the adoption release.
+  They are deleted after adoption, as `AGENTS.md` requires of every bridge or
+  import used up to and including adoption.
 - The version 1 remark parser decodes the retired layout after adoption. The
   rule against fallback decoders (`first_release_history_cutover.md`,
   "Deliberately incompatible change", rule 1, and `AGENTS.md`) is why it is
@@ -1708,6 +2735,113 @@ only):
 - The frozen table maps literals that appear in SORA 2 records. It is not an
   account alias, and no Minamoto component reads it.
 
+### 9.4 Landing order
+
+Every commit compiles, and its logic tests pass, except the SDK suites that
+need a native bridge built from the commit, which run from series step 6
+(native bridge, below). The pinned-byte fixtures and goldens of section 9.1
+cannot pass throughout: the transaction frame changes at series step 1, when
+the witness field is added, and again at the flip, and they regenerate once, in
+phase 4. Each is expected to fail from the series step that changes its layout
+(section 9.1 lists the transaction and query frames) until regeneration, and no
+series commit is deployable. The cutover lands in four phases.
+
+1. **Preparation.** Additive changes, each deployable to Taira's current chain:
+   - consumers move off the APIs that section 4 deletes wherever the
+     replacement needs nothing the series adds. This includes every caller of
+     `build_with_signature(signature)`, `try_sign_multisig(signers)` and
+     `sign_multisig(signers)` that can use `try_build_with_signature`,
+     `try_sign_multisig_with_policy` or `sign_multisig_with_policy`, which
+     exist today. A remaining caller moves in the series commit that adds what
+     it needs, for example `try_build_with_multisig_signatures` (series step
+     1);
+   - `AuthorityWitness`, `AuthorityWitnessPolicy` and
+     `AuthorityWitnessMember` gain their Norito codec, schema and JSON form
+     (section 5.2), and `AuthorityWitnessRef::check_structure` gives step W3
+     (section 5.3). `AuthorityWitnessRef` is a borrowed view with no codec of
+     its own. The section 6.2 object fields arrive with their objects in
+     phase 2, step 3;
+   - the Core fee sites bill `fee_metered_bytes` (section 5.8);
+   - Torii accepts an optional `X-Iroha-Public-Key` (section 6.3): canonical
+     HTTP auth already ignores it, and the MCP target-header list names it.
+     Clients and SDK transports outside a browser may send it from this
+     phase; a browser transport sends it only once Taira's CORS allow-lists
+     name it and are deployed (section 9.2);
+   - `CurveId::admit_public_key` admits a key without building an account
+     (section 6.7, key admission);
+   - in each SDK one module owns account ID encoding and every read out of an
+     ID, and the two reference-provider checks that would invert move to its
+     class accessor (section 6.7, preparation in the SDKs).
+2. **Cutover series.** A declared series of compiling commits carries and
+   checks every witness while the ID still embeds the controller. The binding
+   helpers (`account/signer_binding.rs` `bind_signer_key`, `bind_signer_witness`
+   and `bind_signer_policy`; `account/witness.rs` `binds`;
+   `AccountId::is_bound_to`) compare a witness with the embedded controller
+   until the flip and with the commitment after it, so every check in the
+   series is enforced before the flip. In order:
+   1. the transaction witness and the admission order (sections 5.2 to 5.4;
+      the fee basis gains its witness term at the flip, section 5.8);
+   2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
+   3. the object witnesses of section 6.2 and the KAGEMUSHA account key of
+      section 6.5 (its objects and the originals digest), with the native
+      inputs they need: the five KAGEMUSHA exports, the JavaScript host's
+      faucet key input and the Python onboarding receipt mirror (section 6.7);
+   4. the controller record, with registration, rekey and the multisig single
+      source (sections 7.1 and 7.3);
+   5. the IVM ABI change (section 6.6);
+   6. the Torii header requirement, with Connect (section 6.4), the native
+      bridge ABI's one move to 34 (`PRIVACY_BRIDGE_ABI_VERSION_V1`, from which
+      the bridge constant derives), the key-admission exports and the SDKs,
+      including their hand codecs of `SignedTransaction` and C#'s of
+      `SignedQuery` (sections 6.3 and 6.7).
+
+   Series step 1 is one commit. It spans the data model (the carried witness
+   and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
+   admission path of section 5.3, and the consumers that the changed types
+   break at compile time. It cannot be split. Once the transaction carries a
+   witness, an admission path that uses the witness without the binding check
+   verifies the signature under a key the sender chose, so the sender could
+   name any authority. The single-Ed25519 fast paths
+   (`has_single_ed25519_signature`, `parsed_single_ed25519_key`), for example,
+   verify without calling `verify_signature`. Each takes its key from the
+   checked accessor of section 4 (section 5.3, checked accessor on every fast
+   path).
+
+   In series step 2, `SignedQuery::authority_key()` and
+   `SignedSealedTransactionCommitment::authority_key()` bind the carried field
+   with `bind_signer_witness`. The crate-private
+   `AccountId::embedded_signer_witness`, whose last users they were, is
+   deleted. `embedded_signer_key` stays until the flip for the other section
+   6.2 accessors.
+
+   Native bridge. An export's signature changes in the series step that needs
+   it to compile: the committed-query finalize export and its JNI form
+   (section 6.7) in step 2, when `SignedQuery` gains its field, and the five
+   KAGEMUSHA exports and their JNI forms in step 3, with the runtime methods
+   they call. Every other change in the section 6.7 table lands by step 6. The ABI constant
+   (`PRIVACY_BRIDGE_ABI_VERSION_V1`) moves from 33 to 34 once, at step 6, so
+   ABI 34 names one set of exports. From step 1 the bridge's transaction frames
+   differ from those of an ABI 33 artifact, and from step 2 its exports do, so
+   no ABI 33 artifact is built from a series commit. The SDK suites that load
+   the bridge (the native-dependent Kotlin `core-jvm` tests, the Android
+   host-native tests and the Swift package tests) need one built from the
+   commit under test, so they run from step 6. Their pinned-byte fixtures fail
+   until phase 4, as the others do.
+
+   The first series commit adds the section 9.1 declaration to
+   `first_release_history_cutover.md` and `first_release_history_cutover.json`.
+   No series commit is deployable to Taira's current chain.
+3. **Flip.** One change swaps the `AccountId` representation for the 50-byte
+   commitment (section 2), switches the accessors that derive a controller
+   from the ID to the carried witness or the controller record, and deletes the
+   embedded layout. In the same change `fee_metered_bytes` adds the witness term
+   (section 5.8), and `build_with_signature(signature)`,
+   `try_sign_multisig(signers)` and `sign_multisig(signers)` are deleted
+   (section 4).
+4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
+   section 9.1 regenerate, the deleted APIs and the retired-layout code are
+   removed (section 9.3.6), and Taira takes its fresh genesis (section 9.2).
+
 ## 10. Test vectors
 
 Normative. Provenance: `scripts/account_id_commitment_vectors.py`, a Python 3
@@ -1723,6 +2857,31 @@ when an input key changes; `pytests/scripts/account_id_commitment_vectors_test.p
 runs it and also recomputes every vector with Appendix A. The independent review
 recomputed the first revision's vectors with its own program and found them
 correct.
+
+The QR code of each literal is pinned as well (section 8).
+`fixtures/account/id_commitment_qr_vectors.json` holds the symbol that the
+in-tree encoder renders at level M for every literal below, under both
+sentinels. `account_id_qr_vectors_match_the_fixture` in
+`crates/iroha_torii_shared/src/qr.rs` writes and checks it, and requires each
+symbol's version to equal the one stated here; regenerate it with
+`IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` when the vectors change.
+`scripts/account_qr_roundtrip.py`, a standard-library reader that shares no code
+with the encoder, decodes each symbol back to the exact UTF-8 bytes of its
+literal (`pytests/scripts/account_qr_roundtrip_test.py`). The same program
+checks a running node: `--torii URL --account LITERAL` fetches
+`GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
+version and the level with the response.
+
+The re-keying function `R` of section 9.3.2 has its own vectors.
+`scripts/account_rekey_vectors.py` writes `fixtures/account/rekey_vectors.json`
+and its `--check` mode fails when that file differs from a fresh computation:
+30 `R` vectors, 23 refusals with their `ERR_*` codes and section 9.3.2 or 9.3.5
+reasons, and 4 `D` pairs. `pytests/scripts/account_rekey_vectors_test.py`
+recomputes every re-keyed ID from the sentence of section 9.3.2 and from
+Appendix A. `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes
+every vector with the Rust codec: today's retired-layout decoder and the
+commitment module. At the flip that test moves with the retired-layout decoder
+into the adoption import module (section 9.3.6).
 
 Before producing these the generator reproduced the 31 retired-layout
 encodings of `fixtures/account/address_vectors.json` and
@@ -1816,13 +2975,14 @@ starts `04c2d1279ab6af2c`).
 With sentinel `test` each literal keeps the same body (for example V1 is
 `testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1`).
 
-Negative vectors. ID bytes are V1's unless stated (`0401e8e8…6e10`); `V1[k:]`
+Negative vectors. The fixture holds 22 cases: N1 to N21, with N2 split into
+N2a and N2b. ID bytes are V1's unless stated (`0401e8e8…6e10`); `V1[k:]`
 means V1's bytes from offset `k`.
 
 | Case | Input | Expected |
 | --- | --- | --- |
 | N1 | Empty input | `ERR_INVALID_LENGTH` |
-| N2 | V1 with its last byte removed (49 bytes) or a zero byte (`0x00`) appended (51 bytes) | `ERR_INVALID_LENGTH` |
+| N2 | N2a: V1 with its last byte removed (49 bytes); N2b: V1 with a zero byte (`0x00`) appended (51 bytes) | `ERR_INVALID_LENGTH` |
 | N3 | Header `0x05` · `V1[1:]` (`ext` set) | `ERR_UNEXPECTED_EXTENSION_FLAG` |
 | N4 | Header `0x06` · `V1[1:]` (`norm_version` 3) | `ERR_INVALID_NORM_VERSION` |
 | N5 | Header `0x24` · `V1[1:]` (`version` 1) | `ERR_INVALID_HEADER_VERSION` |
@@ -1867,6 +3027,183 @@ implicit protocol creation (7.3) and the negative vectors (10).
 Closed by the owner's Minamoto decision of 2026-12-09: 12, Minamoto's State is
 re-keyed in its adoption import (section 9.3).
 
+Closed by the 2026-12-10 code reading: 18, SCCP outbound records and
+Parliament anonymous-ballot records commit to account bytes, in the SCCP
+history leaves behind the signed history root and in the assignment IDs, roster
+root and credential authorization (section 9.3.4).
+
+Decided during implementation (2026-12-10), for owner review:
+
+- L counts signatures as `signature_count` does (section 5.3).
+- Both bundle-presence refusals move before step A on every path (section 5.3).
+- Draft fee quotes take the witness or its length as an explicit input
+  (section 5.8).
+- The record checks run at execution start after the fee meter opens and before
+  the executor's direct-sign refusal; write 3's gas is not recorded work, so
+  refusals before the first instruction stay uncharged (section 7.1, order).
+- Write 3's gas is a transaction-level executor charge, priced by quotes from
+  the State they read (section 7.1).
+- The homes of the new errors (section 4).
+- Torii's prepared-payload verifiers keep their configured signer keys, and
+  clients take the server key from the plan receipt or faucet advertisement
+  they verified first; the prepared envelopes gain no key (section 6.2).
+- The multisig canonical-request witness: `policy` last, outside the signing
+  preimage, and its check order (section 6.3).
+- Account inspection's renamed fields and its record read (section 6.3).
+- Multisig registration binds the named ID under every selection, and the TTL
+  rule stays selection-dependent (section 7.3).
+- Genesis validation checks that every profile custody and keyless-role
+  account is registered (section 7.3).
+- Three more record readers: manifest signer authority, streaming overlay
+  metadata and off-chain signing keys (section 7.1).
+- The final-promotion observer signer takes and binds the observer's public key
+  (section 6.2).
+- A SORA 2 transaction with several burns goes to manual review (section
+  9.3.5, plan step 1).
+- The Kotodama recovery-propose builtin passes r11 through
+  `SYSCALL_NORMALIZE_NORITO_BYTES`, as `PresentX509` does, rather than the host
+  accepting a `Blob` for r11 unlike every other `&NoritoBytes` row (section
+  6.6).
+- Core genesis authentication takes the genesis key from the first genesis
+  transaction's witness, bound to the configured genesis account, instead of
+  threading the key (section 6.10). Threading it would change the public
+  signatures of `validate_genesis_block`, `validate_signed_genesis`,
+  `check_genesis_block`, `check_genesis_block_intents` and
+  `with_authenticated_genesis_crypto_policy`, which kagami, deploy,
+  `iroha_test_network`, the CLI, irohad and the integration tests call, and the
+  `genesis_account` fields of `PrepareInputs`, `NodeInputs` and
+  `ReplayCheckInputs`, for no gain in what is verified.
+- The claim consumed set is keyed by the normalized SORA 2 hash and records the
+  mint destination as the recipient (section 9.3.5).
+- The retired-layout decoder is deleted at the cutover and recreated in the
+  adoption import module under `predecessor_…` names (section 9.3.6).
+- The witness follows its types as written (section 5.2): `algorithm` is the
+  derived `Algorithm` enum, a framed four-byte tag that takes 5 bytes with its
+  length prefix, where an unframed one-byte curve identifier would take 1. That
+  costs 4 bytes per key, so 4 bytes for a single-key transaction and 4 per
+  member for a multisig one, which section 5.8's per-byte fee bills.
+- `D`'s new ID is the adoption release's owner function applied to the
+  imported row, and a row whose stored derived account differs from the
+  predecessor derivation of its fields refuses adoption. Domains with no State
+  source enter the code-constant candidates whose old ID occurs in State
+  (section 9.3.2).
+- Native rows under a contract's prefix, such as validation-fee reward rows,
+  are not that contract's state for I10, and the import refuses a
+  `smart_contract_state` row that is neither a registered native row nor
+  contract state (section 9.3.3).
+- Multisig signatory role IDs are recomputed as keys computed from account
+  bytes (section 9.3.3, I6).
+- The SCCP outbound and history tables and the Parliament anonymous-ballot
+  tables must be empty at `H` (section 9.3.4).
+- The multisig read-permission exports take the bound policy and no separate
+  signer key; the signer is the policy's member at index 0, as the builder
+  admits only 1-of-1 policies, and a wider builder takes a member index, not a
+  key (section 6.7). The policy is one canonical Norito `MultisigPolicy` frame
+  right after `authority` (C and JNI), at most 4,096 bytes, which covers the
+  only admitted shape (1-of-1 with an Ed25519 member). A policy that does not
+  bind gives `ERR_TRANSACTION_SIGN` (`-32`), the code the single-key signing
+  exports give a private key that does not control the authority, and so does a
+  signing key that is not member 0 (today `-4`); malformed, oversized and
+  not-1-of-1 inputs give `ERR_AUTHORITY_PARSE` (`-4`). No code number is new
+  (section 6.7).
+- The fee basis's witness term is the bare canonical Norito length of the
+  `AuthorityWitness` value (50 bytes for an Ed25519 single key), without the
+  envelope's field prefix. `fee_metered_bytes` adds it at the flip, and step
+  L's envelope bound counts the controller twice from series step 1 until the
+  flip (section 5.8).
+- The fee payment intent check keeps its place before L and W1 (section 5.3).
+- The surviving signing APIs are `try_sign_multisig_with_policy` (with
+  `sign_multisig_with_policy`) and `try_build_with_signature`.
+  `build_with_signature`, `try_sign_multisig` and `sign_multisig` are deleted
+  at the flip. Preparation moves every caller whose surviving form needs
+  nothing the series adds, and the series commit that adds what a remaining
+  caller needs moves it (sections 4 and 9.4).
+- `MalformedAuthorityWitness` carries diagnostic text, which no stored, hashed
+  or event output contains. MCP gains one closed code per new admission
+  variant of `TransactionSignatureError` (section 4).
+- Logic tests pass at every commit, except the SDK suites that need a native
+  bridge built from the commit. Each pinned-byte fixture and golden fails from
+  the series step that changes its layout until regeneration; section 9.1
+  lists the transaction and query frames with their generators. Series step 1
+  is one commit across the data model, Core's W1 to W4 on every path and the
+  compile-time consumers (section 9.4).
+- No API on `SignedTransaction` yields a key, an algorithm or a policy member
+  before W1 to W4 pass. `authority_witness()` is removed for
+  `bound_authority_witness()`, `BoundAuthorityWitness::authorizing_keys()` and
+  `carried_authority_witness()`, which yields only the encoding and its length.
+  Every fast path that accepts without full verification takes its key from
+  the checked accessor, and a test with the forgery input pins each one
+  (sections 4 and 5.3).
+- Core's algorithm admission (step A) runs after W1 to W4 and the bundle
+  checks, on the keys `authorizing_keys()` returns (section 5.3).
+- `try_build_with_multisig_signatures(policy, signatures)` builds a multisig
+  transaction from external signatures. It runs the section 5.4 bundle checks,
+  attaches the policy and verifies no signature (section 4).
+- `AuthorityPolicyMismatch` is raised only by the builder. A total map that
+  needs a rejection code gives it `AuthorityWitnessMismatch`'s code (section
+  4).
+- The witness JSON decoder refuses an unknown field in the envelope, the policy
+  and each member (section 5.2).
+- Query signing attaches the signing key and does not refuse a key that does
+  not bind the authority. A query signed with such a key is refused as
+  `AuthorityKeyMismatch` rather than `InvalidSignature` (section 5.5). Series
+  step 2 deletes the crate-private `AccountId::embedded_signer_witness`
+  (section 9.4).
+- The carried query key is private to the `query` module, and
+  `SignedQuery::new` assembles a query unchecked, as a decoder does.
+  `authority_key()` is the key's only source, and `carried_authority_key()`
+  yields only its encoding and length, on `SignedQuery` and
+  `SignedSealedTransactionCommitment` alike (section 5.5).
+- An export of the native bridge changes in the series step that needs it to
+  compile (the committed-query finalize export in step 2, the KAGEMUSHA exports
+  in step 3), and every section 6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
+  ABI 33 artifact is built from a series commit, so the SDK suites that load
+  the bridge run from step 6 (sections 6.7 and 9.4).
+- The SDK canonical-request auth object carries the public key and the signer
+  stays a signing callback. The key is optional until series step 6 and
+  required for single-key requests after it, and every SDK classes
+  `X-Iroha-Public-Key` as it classes `X-Iroha-Account` (section 6.7).
+- The SDK hand codecs of `SignedTransaction` (every SDK) and of `SignedQuery`
+  (C#) gain the witnesses at series step 6, and the SDK hand codecs of the
+  Norito `AccountId` change at the flip (sections 6.7 and 9.4).
+- Nothing covers an `Observation`'s carried `provider_key`, and nothing needs
+  to: only one key binds a provider, so a substituted key fails
+  `provider_key()` before any signature is read, and on submission the
+  provider is the transaction authority, whose signature covers the
+  instruction bytes (section 6.2).
+- The new binding errors read "ticket issuer key does not match the issuer",
+  "relay bandwidth proof verifier key does not match the verifier" and "VPN
+  quote operator key does not match the operator account". The ticket and
+  relay variants also report a multisig or protocol signer (section 6.2).
+- No producer emits an object whose witness does not bind: transactions,
+  sealed commitments, Connect approvals and the section 6.2 objects with a
+  `try_sign`. Query signing is the one exception (sections 5.1 and 5.5).
+- The Connect approval key is one canonical Norito `PublicKey` frame after
+  `account_id`. The encoder refuses a key that does not bind `account_id` or
+  whose algorithm differs from `alg` before it produces a frame, the verifier
+  keeps its own checks, and a new export returns the key of an Approve frame
+  (sections 6.4 and 6.7).
+- Key admission is `CurveId::admit_public_key`, which lands in preparation;
+  C `connect_norito_account_public_key_admit_v1`, JNI
+  `nativeAdmitAccountPublicKey` and the JavaScript host's
+  `accountPublicKeyAdmit` call it from series step 6 (section 6.7).
+- The five KAGEMUSHA exports take the 32-byte key, and each runs the section
+  6.5 checks itself; open finish and Spartan authorize also refuse a key other
+  than the one their pending challenge retained. The section 6.5 objects and
+  originals digest land in series step 3 with the other object witnesses, and
+  the five exports change there because they must to compile (sections 6.5 and
+  9.4).
+- `NATIVE_SIGNER_JNI_CONTRACT_REVISION` stays 7, because ABI 34 distinguishes
+  the changed descriptors (section 6.7).
+- The JavaScript host's faucet key input and the Python onboarding receipt
+  mirror are section 6.2 objects and land in series step 3;
+  `PRIVACY_BRIDGE_ABI_VERSION_V1` moves from 33 to 34 at step 6 with the bridge
+  constant (sections 6.7 and 9.4).
+- The SDKs prepare as the Rust crates do: one module per SDK owns account ID
+  encoding and every read out of an ID, with bytes unchanged before the flip,
+  and the two reference-provider checks that would invert silently move to its
+  class accessor in preparation (section 6.7).
+
 Still open:
 
 7. SCCP codec 3 exact-length tightening, owned by the SCCP workstream (section
@@ -1887,59 +3224,415 @@ Still open:
     how the burn and its remark are verified against SORA 2, which authority
     signs claims (Minamoto's live `successful_claim_fee_exempt_authorities`),
     and whether the application can pause at a height and load the consumed
-    set (section 9.3.5).
-14. Derivation fields of every derived account: for each
-    `protocol_domains::ALL` entry, the State table from which the import
-    recovers its fields (section 9.3.2). Read the owners: `isi/escrow.rs`,
-    `isi/vpn.rs`, `iroha_data_model` `bond.rs` with `bond_vaults`,
-    `iroha_config/src/profile.rs`, `isi/game.rs`, `isi/nft_custody.rs`,
-    `sumeragi/amx/native.rs`, `isi/settlement.rs`, `sccp/escrow.rs`,
-    `iroha_deploy/src/sora_network.rs` and `smart_contract.rs` (contract
-    subjects). An owner whose fields State does not hold blocks adoption.
-15. Native `smart_contract_state` prefixes (I11): the code registers the table
-    as opaque bytes (`state/authority_registry/world.rs`) and each subsystem
-    owns its prefix (`validation_fee_rewards.rs`, `isi/multisig.rs`,
-    `retail_fee.rs`, `state/asset_uid_enrollment.rs`,
-    `stream_token_gateway/storage.rs`). The import needs one registry of
-    native prefixes and their types. Also confirm that no execution path parses
-    an account literal from stored free-form State (I12); the paths checked
-    parse literals only from query predicates and the claim's transaction
-    metadata.
-16. Stored records that stop verifying (section 9.3.4): for Musubi
-    provider-bundle attestations, finalized private-settlement receipts,
-    retained oracle reference observations and allocations, and KAGEMUSHA
-    credentials and ledger records, choose between predecessor evidence in a
-    separate storage definition, re-issuance after adoption and draining
-    before `H`. Read `isi/musubi/query_execution.rs`, `isi/musubi.rs`,
-    `state/deserialize_world.rs` (attestation and receipt loading),
-    `fee_evidence.rs` (`FeeEvidenceWindowProofV1::verify`),
-    `validation_fee_rewards.rs`, and `kagemusha_wallet_v1/storage.rs` and
-    `ledger.rs`.
-17. Readers of pre-checkpoint blocks: final promotion authority rows
-    (`query/final_promotion_authority/observation/reserved_source.rs`,
-    `completed_source.rs`, through `query/signer_check.rs`) and provider
-    admission originals (`query/provider_admission/originals.rs`, which
-    re-reads the genesis block) re-verify transactions that, on Minamoto, are
-    predecessor history in the retired layout. The startup re-validation of the
-    signed genesis policy that `live_runtime_upgrades.md` §13 keeps for Taira
-    has the same problem: Minamoto's signed genesis names accounts in the
-    retired layout. Before Minamoto adopts, each must read the adoption record
-    instead, or its rows must be drained.
-18. Unsettled: whether SCCP outbound records (`SccpOutboundMessageRecordV1.sender`,
-    `sccp/outbound.rs`, and the SCCP history commitment code) and Parliament
-    anonymous-ballot board records (`governance/anonymous_ballot/board_record.rs`)
-    commit to account bytes in stored leaves, digests or credentials.
+    set (section 9.3.5). The read-only inventory of 2026-12-10T02:52Z (open
+    item 19) could not read the exempt-authority list or the claim
+    transactions: they need operator access.
+14. Derived accounts (section 9.3.2). Settled from the tree: the owner function,
+    fields and State source of every domain (the table in section 9.3.2), and
+    the owners that recompute a derived account and compare it.
+    Needs Minamoto's State (open item 19): which domains have instances
+    (escrows, VPN leases, bonds, game sessions, NFT custody, FX corridor
+    policies, SCCP initialisation, the native AMX participant, the reserve
+    policy, contract subject bindings, profile and keyless-role accounts, gas
+    custody), and whether the current reserve policy's `operations_authority`
+    is the account its custody and treasury accounts derive from. Native AMX
+    custody exists only on a private data space root, and Minamoto reports only
+    `universal` and `nexus`, so none is expected (unconfirmed until State is
+    read). Decisions needed:
+    - Gas custody (`LOCALNET_GAS_CUSTODY`): its field, the genesis public key,
+      is not in State. Block 1 carries it as the genesis signer, and node
+      configuration as `genesis.public_key`; Minamoto's build authenticates
+      block 1 in `CertifiedChain` (`authenticate_genesis`). In State the
+      account appears as values, for example the staking policy's
+      `stake_escrow_account_id` and `slash_sink_account_id` (`sora_network.rs`).
+      Options: (a) the import takes the key from block 1, authenticated
+      against the predecessor's trust anchor, and enters gas custody in `D`
+      only if the derived old ID occurs in State; (b) gas custody blocks
+      adoption. Unconfirmed: whether the genesis account,
+      `AccountId::new(<genesis public key>)` at that build, occurs in State, in
+      which case `R` already reads the key from its old ID.
+    - Reserve custody and treasury: whether the new ID's field is
+      `encode_canonical(R(operations))`, the re-keyed operations account, as
+      section 9.3.2's rule gives and as `iroha_deploy` recomputes after
+      adoption (`localnet/service_authorities.rs`,
+      `managed/provider_capacity.rs`), or the predecessor's encoding. Core
+      stores these accounts in the policy and never derives them. If a policy
+      revision changed `operations_authority`, State no longer holds the field
+      and the import refuses (unconfirmed).
+    - Oracle reward pool and slash receiver
+      (`iroha_config/src/parameters/defaults.rs` `oracle`): each is
+      `AccountId::new` of a public-only key, the first canonical prime-order
+      Ed25519 point of `SHA-256(<tag> || counter_le_u32)` (counter 12 for
+      `REWARD_POOL_PUBLIC_KEY`, 0 for `SLASH_RECEIVER_PUBLIC_KEY`). That is not
+      the `derive_non_signing_ed25519_public_key` transcript, so `D`'s old-ID
+      formula does not produce them. They reach State as
+      `state.oracle.economics` (`OracleEconomicsV1`, part of
+      `execution_policy_digest_v1`), and the oracle and asset instructions
+      move value through them. (A) They stay single-key IDs that no one can
+      sign for: no code change, `R` maps them by the single-key rule, W1 and
+      `ProtocolAccountNotCreated` do not apply, and they are an explicit
+      exception to section 2.2, resting on the discrete-log assumption that
+      section 2.2 gives as the reason for the protocol class. (B) They become
+      protocol accounts of two new domains with no fields, owned by
+      `defaults.rs` `oracle`: the two `*_PUBLIC_KEY` constants and their test
+      go, `D` needs two named entries whose old IDs are the predecessor's
+      `AccountId::new(<constant>)`, the accounts must exist before value moves
+      into them (section 7.3), and operator configurations that set either key
+      change. `execution_policy_digest_v1` changes under both.
+15. Native `smart_contract_state` rows and untyped account values (I11, I12).
+    Settled from the tree:
+    - No registry of native prefixes exists. Partial lists are `ivm/host.rs`
+      `OPAQUE_SYSTEM_CONTRACT_STATE_PREFIXES`, `contract_state_namespace.rs`,
+      `validation_fee.rs` `is_consensus_fee_state_key` and
+      `state_table_inventory_domains.rs`. Reported, not re-read: the native
+      families and owners are multisig (`isi/multisig.rs`), validation-fee
+      rewards (under a contract's prefix, section 9.3.3 I10), retail fees and
+      retail DAY limits, asset UID, FI, escrow and lock keys
+      (`state/asset_context_keys.rs`), the SoraFS market, authority and
+      custody rows, and `faucet_claim_consumed_v1`, `sealed_tx_commitment_`,
+      `da_ingest_quota_v1`, fee-sponsor allocations, `sns/records/`, `lc/` and
+      `runtime/taira_*` certificates; several prefixes are reserved with no
+      writer.
+    - Untyped stored values that execution reads as accounts. The first three
+      make snapshot restore fail after a re-key, not only execution:
+      - Data-trigger scope grantee: a JSON string with the I105 literal under
+        trigger metadata `__data_scope_authorization_grantee_v1`, beside the
+        mode key `__data_scope_authorization_v1`. `isi/triggers/mod.rs`
+        `decode_data_trigger_scope_authorization` decodes it with
+        `.try_into_any_norito::<AccountId>().ok()?`, so a retired ID makes the
+        whole authorization absent. The trigger then never
+        fires, snapshot load refuses it in both the current and the
+        predecessor trigger images (`isi/triggers/set.rs`,
+        `state/deserialize_world.rs`), and a re-key must rewrite both images.
+      - IVM gas technical account: custom parameter `ivm_gas_tech_account_id`,
+        a JSON string, parsed at parameter ingress
+        (`pipeline_gas_policy/gas_admission.rs`), which snapshot restore runs
+        (`state/deserialize_core.rs` `take_parameters_cell`). When the
+        parameter is absent, ingress uses the code default
+        `GAS_TECH_ACCOUNT_ID` (open item 27).
+      - SoraFS provider owner: `sorafs.owner_account_id` in the capacity
+        declaration record's metadata and in its canonical
+        `CapacityDeclarationV1` entry, which must stay equal
+        (`isi/sorafs.rs` `validate_stored_capacity_declaration`). Restore
+        compares it as a string with the typed `provider_owners` entry
+        (`state/deserialize_core.rs` `validate_capacity_declarations`).
+        `RecordCapacityTelemetry` is refused; `RegisterCapacityDeclaration`
+        builds a fresh record from the new declaration's metadata and is not.
+      - Further values that the import would carry unchanged as strings or
+        free-form metadata, read: the lane policy's `routes[].account`
+        (`SumeragiLanePolicy`, a custom parameter; a pattern that does not
+        parse never matches, `queue/router.rs`
+        `account_matches_literal_or_encoded`, so routing changes silently),
+        the account metadata `multisig/spec` (a JSON copy of `MultisigSpec`,
+        `isi/multisig.rs` `spec_key`), asset metadata
+        `iroha:asset_issuer_usage_policy_v1` (`AssetIssuerUsagePolicyV1`,
+        keyed by account) and the subscription metadata keys
+        (`subscription_plan`, `subscription`, `subscription_invoice`,
+        `subscription_ref`; `iroha_data_model` `subscription.rs`).
+    - The validation-fee policy registry is not untyped: it is canonical JSON
+      of `ValidationFeePolicyRegistryV1` and maps under I9. Its Parliament fingerprints are a digested record (section 9.3.4).
+
+    Needs Minamoto's State (open item 19): whether any of these values is set.
+    Decision needed for each value: the import decodes it with its owner's
+    type and re-keys it, as a named exception to I12, or it is removed before
+    `H` and set again after adoption. Before `H` the chain parses only retired
+    literals, so removal is the only rewrite available then.
+16. Stored records that stop verifying (section 9.3.4). Settled from the tree:
+    what load and read verify for each class and which account bytes they
+    cover (the table in section 9.3.4). Musubi attestations, KAGEMUSHA
+    ledger rows and VPN leases are permanent; private-settlement predecessor
+    evidence does not work without changing load validation; KAGEMUSHA value
+    must be unloaded before `H` in any case; retained oracle reference
+    observations are re-verified by every later window proof that copies
+    them, so the table proposes deleting them at import. Reported, not re-read: `ActivatePrivateSettlementPoolV1`
+    needs genesis or `CanEnactGovernance` rather than a proposal, and
+    `CanManageKagemushaWallet` is granted by an asset definition's owner, so
+    both classes are reachable without Parliament.
+    Needs Minamoto's State (open item 19): whether each class is empty. The
+    reads are `musubi_archives`, `musubi_provider_bundle_attestations`,
+    `private_settlement_governance` (no pool implies no receipts),
+    `private_settlement_staged_locks`, `governance_proposals`,
+    `parliament_attempts`, the validation-fee registry parameter and any
+    `ValidationFeeRewards` keys, `kagemusha_wallet_ledger`, `vpn_leases`, the
+    retail DAY identity rows, orderbook orders, `sorafs/repair/certificate`
+    and pending sealed commitments. Bound: at 2026-12-10T02:52Z Minamoto had 44 blocks
+    and 54 approved transactions, so at most 54 signed inputs created any of
+    these rows; Musubi rows can also come from bootstrap configuration.
+    Decision needed for every class found non-empty: its remedy. The
+    unconfirmed row of the section 9.3.4 table needs re-reading first.
+17. Readers of blocks at or below `H` and of the signed genesis. Section 9.3.1
+    keeps those blocks in the retired layout, so an adoption-release reader
+    that decodes one fails. Settled from the tree:
+    - `CertifiedChain` (`sumeragi/certified_chain.rs`): `from_source` reads
+      block 1 and `authenticate_genesis` returns its epoch context, instance
+      and root scope. Production readers include snapshot restore
+      (`state/deserialize_world.rs`), keyed-state recovery, validator
+      committee and native execution tip reads, signer finality and the
+      signer-check walk, provider admission, runtime retirement, snapshot
+      floors and the checkpoint history behind `adoption_record` and
+      `attest_anchor` (`runtime/checkpoint.rs`).
+    - Kura's startup audit (`kura.rs` `validate_committed_block_prefix`)
+      decodes every committed block.
+    - Final promotion authority sources (`reserved_source.rs`,
+      `completed_source.rs`, through `query/signer_check.rs`; at most 4,096
+      blocks back) and the stream-token sources
+      (`stream_token_gateway/observation/history.rs`,
+      `stream_token_authority/historical_execution.rs`).
+    - Provider admission originals, at startup
+      (`query/provider_admission/originals.rs`) and at query time
+      (`provider_admission.rs`, whose genesis instruction digest covers the
+      providers' owners).
+    - irohad's startup genesis checks (`startup_preparation.rs`
+      `read_stored_genesis_block`, the trust-anchor check and
+      `require_authenticated_genesis_crypto_implementations`) and the replay
+      check.
+
+    Needs Minamoto's State (open item 19): pending final-promotion and
+    stream-token rows at `H`, and whether Minamoto's genesis ran
+    `InitializeSorafsProviderAdmissionV1`.
+    Decision needed, with open item 24: what `AdoptionRecordV1` carries. It
+    has `network`, `height`, `block_hash`, `predecessor_world_root`,
+    `imported_state_root`, `committee`, `selection` and `authorization`. It
+    lacks the epoch context, instance and root scope that
+    `authenticate_genesis` returns, and the schedule, crypto policy and
+    consensus mode. Either it carries them, or each reader takes them from
+    State. Proposed, not decided: `CertifiedChain` authenticates the adoption
+    record against the configured trust anchor in place of block 1, and its
+    certificate prefix starts at `H`; Kura does not decode bodies at or below
+    `H`; startup compares the durable hash of block 1 with
+    `genesis.expected_hash` and reads the crypto policy from State; adoption
+    waits until no final-promotion or stream-token row references a block at
+    or below `H`; providers are re-admitted before `H`, or the record carries
+    the provider-admission projection.
 19. Minamoto's inventory at `H`, taken read-only by the adoption owner: the
     release Minamoto runs (the import is written against its types and root
     rule); its contract instances, their balances and state (I10; typed atoms
-    in `ivm_abi/src/state_value.rs`, map keys in `ivm/src/core_host.rs`
-    `state_map_path`); IVM triggers; whether it runs a user-provided executor;
-    and which classes of section 9.3.4 are non-empty.
+    in `ivm_abi/src/state_value.rs`, map keys from `ivm/src/host.rs`
+    `canonical_state_map_path` and `canonical_typed_state_map_path`); IVM
+    triggers; whether it runs a user-provided executor;
+    and which classes of section 9.3.4 are non-empty. A read-only inventory at
+    2026-12-10T02:52Z established from `GET https://minamoto.sora.org/status`:
+    release `2.0.0-rc.2.0`, commit `00583776dff70713c1549aec1233cbb96f7eff01`
+    (an ancestor of this branch, with the same claim path as this tree), 44
+    blocks, 54 approved and 0 rejected transactions, last block
+    2026-12-08T04:06:28Z, data spaces `universal` and `nexus`, and zero
+    governance proposals and manifest admissions. `/v1/mcp` and
+    `/v1/sumeragi/status` return 404, so the exempt-authority list, contracts,
+    triggers, the executor and the claim transactions were not readable and
+    need operator access. Open items 14 to 17 list the further reads they
+    need, and section 9.3.4 expects the SCCP and anonymous-ballot tables to be
+    empty.
 20. Owner decisions for the claim plan (section 9.3.5): the claim pause height,
     the version 1 issuance end, how manual review is carried out, the
     treatment of version 1 remarks made after the issuance end, and whether
     claim consumption becomes consensus state (a registry keyed by SORA 2
-    transaction hash).
+    transaction hash). Also the four calls the claim tool
+    (`scripts/sora2_claim_recipient_table.py`) makes conservatively until the
+    owner decides: only applied claim transactions at or below `H` count as
+    consumed, and rejected ones are listed separately; malformed remarks always
+    go to review; BLS, GOST and SM2 recipients go to review until their keys
+    are confirmed with the Rust codec; and how alias recipients are resolved at
+    `H`.
+21. Write-4 gas for instructions that compute the new controller from State:
+    `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (from the record)
+    and `FinalizeAccountRecovery` (from the stored proposal). Section 7.1's
+    per-byte record gas would make their instruction gas depend on State,
+    which `gas.rs` excludes for instruction gas. Decision needed: a
+    payload-independent bound for these instructions, or a transaction-level
+    charge like write 3's.
+22. DA ingest by an off-chain signing key for a multisig owner (section 6.3):
+    `da/ingest.rs` `authenticate_da_ingest_request` checks that every DA
+    authorization signer is a member of the owner's controller
+    (`is_controller_member`), which it reads from the ID today; after the
+    cutover the request carries no policy. Facts that bear on the decision: the
+    off-chain signing key signs only the canonical HTTP request, which
+    canonical auth has verified before this function runs; each DA
+    authorization entry is signed by a controller member and carries its
+    signer's key, and `request.verify_signatures()` checks each entry against
+    its own key; so the membership check authorizes entries of an already
+    authenticated request rather than authenticating it. The handler
+    (`handler_post_da_ingest`) holds `app.state`. Options: Torii reads the
+    owner's record from the committed State view for this membership check,
+    with no wire change, a missing or non-multisig record giving the existing
+    403 (the coordinator's recommendation, for owner review, not decided); the
+    request carries the owner's policy, bound with `bind_signer_policy`; or
+    off-chain-key ingest is refused for multisig owners.
+23. Account inspection response size (section 6.3): a multisig controller has
+    up to 65,535 members, so its `AccountController` JSON can exceed
+    `MAX_RESPONSE_BYTES` (64 KiB). Decision needed: a bound that fits the
+    largest record, or a response that returns a large controller only through
+    `FindAccountController`.
+24. Where Minamoto's adoption names `T`'s digest (section 9.3.1): through the
+    governance record that `AdoptionRecordV1.authorization` names, or a new
+    `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
+    (`iroha_core/src/runtime/checkpoint.rs`) change, because both require
+    `authorization` to be zero today.
+25. How the frozen `baseline_v1` evidence (`crates/ivm/tests/fixtures/baseline_v1/`,
+    captured at anchor `77600a4840`) is carried through the cutover (section
+    6.6). Options:
+    - (i) Hybrid. A deterministic substitution rewrites the hash where only the
+      hash moves (the hand-assembled artifacts and their records). The
+      Kotodama cases and the cases that read account bytes are re-executed on
+      the cutover tree's baseline engine, and each re-executed record must
+      equal the anchor record in every field outside an allowlist (memory
+      roots, code hash, artifact hash, fault-site hash; the account cases
+      differ freely). Provenance is recorded per record. Keeps: the 6
+      untouched cases verbatim, the assembler records equal to the anchor up
+      to an auditable substitution, and a one-time anchor check of every
+      non-allowlisted field of the account-free Kotodama cases. Costs: the 56
+      to 58 account cases and the 9 recompiled literal artifacts become
+      regression pins of the cutover engine, and the README's claim that
+      nothing is generated from the in-tree interpreter is qualified.
+    - (ii) Full recapture from the cutover commit by a ported capture program.
+      Keeps the tests' shape. Costs: the oracle then records the in-tree engine
+      and is a self-referential regression pin, not anchor evidence; the
+      anchor capture survives only in git history.
+    - (iii) The fresh genesis selects the C10 profile only and the baseline
+      engine is retired. The question disappears, but it is blocked by the
+      open baseline-retirement question
+      (`runtime/ivm_baseline_and_c10_profiles.md`), unfinished C10
+      qualification, the activation and bootstrap authority for a genesis
+      selection, raw `Executable::Ivm` being baseline-bound, the Kotodama
+      default target being the baseline, and the BOI lab network recorded in
+      `specs/boi_independent_canary_commission.md` as founded on the current
+      selection `56c23286…`.
+
+    The coordinator's recommendation, for owner review, not decided: (i).
+    Owner questions beside it: whether an oracle partly generated in-tree is
+    acceptable; whether Taira's fresh genesis keeps the chain id
+    `fc56984b-2be7-431d-840e-21514d1883f0` (section 9.2 inventory); and
+    whether the BOI lab network is a root that blocks deleting the baseline
+    engine (`live_runtime_upgrades.md` §7.4).
+26. Retiring the code, tests and fixtures that exist only for the current
+    Taira chain (section 9.2 inventory): retire them with the fresh genesis, or
+    keep them as history that no test executes. Owner decision.
+27. Owner question, not a defect report: code-default accounts with no
+    recorded protocol derivation. `GAS_TECH_ACCOUNT_ID`
+    (`iroha_config/src/parameters/defaults.rs` `pipeline`), which
+    `FEE_SINK_ACCOUNT_ID` reuses and parameter ingress uses when
+    `ivm_gas_tech_account_id` is absent (`pipeline_gas_policy/gas_admission.rs`),
+    is the single-key ID of the published sample key (`iroha_test_samples`
+    ALICE), as are the code defaults of the keyless roles (the `KeylessRole`
+    documentation in `iroha_config/src/profile.rs`). The `iroha-dev-v1` profile
+    uses the same ID as its fee sink, stake escrow and slash sink.
+    `SPONSOR_VAULT_CUSTODY_ACCOUNT_ID` (`defaults.rs` `nexus::fees`, and
+    `sponsor_vault_custody_account_id()`) is a single-key ID whose key appears
+    nowhere else in the tree and whose derivation is not recorded; the same ID
+    is the `iroha-dev-v1` profile's sponsor-vault custody and appears in
+    `configs/soranexus/nexus/genesis.template.json`. None of these equals a
+    profile protocol custody or keyless-role account. Questions: should these
+    defaults become protocol or profile accounts, and what is the sponsor-vault
+    key's provenance? Which of them Minamoto's genesis committed needs State
+    (open item 19).
+28. The body form of the canonical-request witness (section 6.3) is not
+    specified, and Torii has none: `app_auth.rs` reads the witness only from
+    `X-Iroha-Witness`, and the canonical request hash covers the body. A
+    witness above about 6.1 KB reaches Torii only through proxies whose header
+    buffers are raised (section 9.2), and one above about 48 KB only with a
+    raised `max_header_bytes`. Decision needed: specify a body form, or drop it
+    and require every deployment to size its proxies and Torii head budget for
+    the largest witness it admits, with or without a smaller limit at the
+    public edge.
+29. Nothing signals the wire change to SDKs. `DATA_MODEL_VERSION`
+    (`iroha_data_model/src/lib.rs`) stays 4. Torii advertises it in
+    `GET /v1/node/capabilities` (`runtime.rs` `NodeCapabilitiesResponse`) and
+    in the governance capabilities (`gov.rs`). The clients compare it with
+    their own constant:
+    - Rust `evaluate_node_compatibility` (`iroha/src/client.rs`);
+    - Kotlin `ToriiTransactionCompatibility.EXPECTED_DATA_MODEL_VERSION`
+      (`ToriiTransactionCompatibility.kt`);
+    - JavaScript `EXPECTED_DATA_MODEL_VERSION` (`toriiCompatibility.js`);
+    - Python `iroha_python/client.py` `DATA_MODEL_VERSION` and
+      `parliament_api.py`;
+    - Swift `ToriiNodeCapabilities.expectedDataModelVersion`
+      (`ToriiClient.swift`);
+    - C# `ToriiNodeCapabilities.ExpectedDataModelVersion`
+      (`Torii/ToriiNodeCapabilities.cs`).
+
+    The same response's `signed_transaction_schema_hash_hex` is
+    `norito::schema::identity::frame_hash::<SignedTransaction>()`, a hash of
+    the declared frame name (`norito.md`, "Schema Hash Details"). Neither the
+    added witness field nor the changed layout of the types that contain
+    `AccountId` changes it. The Rust client, Kotlin, Swift and JavaScript
+    `smartContractDeployment.js` compare it. Kotlin
+    (`EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX`), Swift
+    (`expectedSignedTransactionSchemaHashHex`) and C#
+    (`ExpectedSignedTransactionSchemaHashHex`, `ToriiNodeCapabilities.cs`) pin
+    its value, so a changed frame name changes those constants too. `norito.md` also says a frame name
+    must not be reused for a different layout. No peer handshake reads either
+    value. The handshake binds the `NetworkId` and the host profiles
+    (`first_release_history_cutover.md`). Taira's fresh genesis changes its
+    `NetworkId`; Minamoto keeps its `NetworkId` through the adoption.
+    Recommendation (coordinator, for owner
+    review): bump `DATA_MODEL_VERSION` once, at the flip, together with every
+    SDK constant, so that an SDK and a node from opposite sides of the flip
+    refuse each other. Decision needed: the bump, and whether the declared
+    frame names of the changed types change as well.
+30. Owner question: which key signs a query for an account with an off-chain
+    signing key. Today, for such an account and for a multisig account:
+    - Signed queries take only the controller key, because the carried witness
+      must bind the authority (section 5.5; today `verify_signature` in
+      `query/mod.rs` verifies under the key the ID embeds). A registered
+      signing key never binds, and a multisig account cannot sign a query
+      (`AuthorityNotSingleKey`).
+    - Sealed commitments take only the controller key of a single-key account
+      (section 5.6). They commit a transaction.
+    - Torii canonical requests take only the registered signing key, over the
+      off-chain envelope. Controller signatures and witnesses are refused,
+      multisig accounts included (`app_auth.rs` `verify_account_signature`,
+      `verify_multisig_witness_authorization`). Without a signing key, a
+      single-key account signs with its controller and a multisig account
+      presents a member witness.
+    - MCP checks no key itself. It dispatches into Torii's router, so
+      `iroha.queries.submit` follows the signed-query rule and the
+      `canonical_auth` tools follow the canonical-request rule.
+    - Connect: the controller signs the approval, and a multisig account cannot
+      approve (section 6.4). The signing key signs `SignRequestRaw`, which the
+      dApp checks against committed State
+      (`connect_sdk::verify_raw_request_signature`). The transaction key signs
+      `SignRequestTx`. No Connect request asks for a query signature.
+
+    `account_signing_keys.md` opens with "An account's controller ... signs
+    only transactions". Its follow-up list says that signed queries and
+    Connect approvals stay with the controller. The query rule agrees with the
+    follow-up list and contradicts the opening sentence. Options:
+    - (a) Queries stay controller-only. The opening sentence of
+      `account_signing_keys.md` is corrected to match its follow-up list.
+    - (b) Queries also accept the registered signing key. The verifier then
+      reads the key and its generation from State before the signature check,
+      so the check is no longer stateless. Today Torii checks a query's
+      signature and consumes its nonce before any State access
+      (`signed_query_execution.rs` `verify_signed_query_request`). The signing
+      key signs only off-chain envelopes, so a query would need an envelope
+      purpose of its own, and its witness would not bind by commitment.
+
+    Option (a) matches the settled rule of section 5.5: a query carries a raw
+    single-key witness, bound to its authority before the key is decoded,
+    with no State read. Under either option a multisig account signs no
+    query. A key that a rekey replaced still binds its old ID statelessly.
+    Core refuses a query for that ID because the rekey removed its account
+    row (`isi/multisig.rs` `rekey_account_id`; section 9.3.1). If someone
+    re-creates the old ID by implicit receive (section 7.3), the old key reads
+    as that new, empty account. Decision needed: (a) or (b). The edit to
+    `account_signing_keys.md` is outside this record.
+31. Retired-layout inputs after regeneration (section 9.1). Phase 4
+    regenerates `address_vectors.json` and `multisig_wire_v1.json`, which
+    `scripts/account_id_commitment_vectors.py` and
+    `scripts/account_rekey_vectors.py` read as retired-layout inputs, while the
+    re-keying vectors stay pinned until Minamoto's adoption (section 9.3.6).
+    Proposed (spec lane, for owner review):
+    - the regenerated `multisig_wire_v1.json` keeps the members of the
+      `all-eleven-algorithms` policy byte for byte, so the SHA-256 pins hold,
+      and section 10's V6 names that policy member as its key source in place
+      of byte 5 of the `ml-dsa` case;
+    - the self-check moves to the controllers and I105 literals of the
+      regenerated files, as its `TODO(account-id cutover)` says, and section 10
+      and the check output stop counting 31 retired-layout encodings;
+    - `account_rekey_vectors.py` reads its 21 retired-layout inputs from the
+      `retired_id_hex` and `retired_i105` of the committed `rekey_vectors.json`,
+      which every `R` vector records, and is deleted with the adoption import.
+
+    Decision needed: this, or a frozen retired-layout copy of the two files.
 
 ## Appendix A. Reference algorithm
 

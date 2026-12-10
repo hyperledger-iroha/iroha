@@ -9,7 +9,7 @@ use eyre::{Result, ensure};
 use iroha::{blocking::Client, client::MultisigSpecRequest};
 use iroha_data_model::{
     account::{AccountId, MultisigMember, MultisigPolicy},
-    prelude::FindAccountById,
+    prelude::{FindAccountById, Identifiable as _},
 };
 use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
 use iroha_test_network::Network;
@@ -51,7 +51,7 @@ pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
             .client()
             .query_single(FindAccountById::new(expected.clone()))?;
         ensure!(
-            account.controller() == expected.controller(),
+            account.id() == &expected,
             "validator {index} returned another account controller"
         );
         let observed = reader.client().post_multisig_spec(&request)?;
