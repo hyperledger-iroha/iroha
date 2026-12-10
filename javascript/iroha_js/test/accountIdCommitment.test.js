@@ -16,6 +16,7 @@ import {
   AccountIdCommitmentError,
   AccountIdCommitmentInputError,
   AccountIdCommitmentInputReason,
+  MAX_I105_PAYLOAD_SYMBOLS,
   accountCurveIdOf,
   accountIdDigest,
   accountIdPersonalization,
@@ -88,6 +89,13 @@ function idOf(vector) {
   });
 }
 
+function negative(caseId) {
+  const vector = FIXTURE.negative.find((entry) => entry.case_id === caseId);
+  assert.ok(vector, caseId);
+  return vector;
+}
+
+// The ID a witness commits to; throws the input error of a malformed witness.
 function witnessId(witness) {
   if (witness.kind === "single") {
     if (witness.key_from) {
@@ -98,7 +106,20 @@ function witnessId(witness) {
   }
   assert.equal(witness.kind, "multisig");
   const { controller } = positive(witness.members_from);
-  return AccountIdBytes.multisig({ version: 1, threshold: controller.threshold, members: membersOf(controller) });
+  let members = membersOf(controller);
+  if (witness.member_order) {
+    members = witness.member_order.map((name) => members.find((member) => member.algorithm === name));
+  }
+  return AccountIdBytes.multisig({ version: controller.version, threshold: controller.threshold, members });
+}
+
+function witnessClass(witness) {
+  return witness.kind === "single" ? AccountIdClass.SINGLE_KEY : AccountIdClass.MULTISIG;
+}
+
+function authorityId(name) {
+  const source = FIXTURE.positive.find((entry) => entry.case_id === name)?.id_hex ?? negative(name).input_hex;
+  return AccountIdBytes.parse(hex(source));
 }
 
 function codeOf(body) {
@@ -177,8 +198,10 @@ test("every positive vector reproduces its preimage, ID and literals", () => {
     for (const [sentinel, literal] of Object.entries(vector.i105)) {
       const discriminant = DISCRIMINANTS[sentinel];
       assert.equal(id.toI105(discriminant), literal, `${caseId} ${sentinel}`);
-      assert.ok(AccountIdBytes.fromI105(literal, discriminant).equals(id), `${caseId} ${sentinel}`);
-      assert.ok(AccountIdBytes.fromI105(literal).equals(id), `${caseId} ${sentinel}`);
+      assert.ok(AccountIdBytes.fromI105ForDiscriminant(literal, discriminant).equals(id), `${caseId} ${sentinel}`);
+      const decoded = AccountIdBytes.fromI105(literal);
+      assert.equal(decoded.discriminant, discriminant, `${caseId} ${sentinel}`);
+      assert.ok(decoded.id.equals(id), `${caseId} ${sentinel}`);
       assert.equal([...literal].length, vector.i105_chars, caseId);
       assert.equal(Buffer.byteLength(literal, "utf8"), vector.i105_utf8_bytes, caseId);
     }
@@ -259,11 +282,9 @@ test("every negative vector of the parser, text and hex layers fails with its co
         if (vector.outcome === "parses") {
           const parsed = AccountIdBytes.parse(input);
           assert.equal(parsed.accountClass, CLASS_BY_NAME.get(vector.parsed.class), caseId);
-          assert.equal(parsed.curveId, vector.parsed.curve_id ?? undefined, caseId);
-          if (vector.admission) {
-            assert.equal(witnessId(vector.admission.witness).equals(parsed), false, caseId);
-          }
+          assert.equal(parsed.curveId, vector.parsed.curve_id, caseId);
         } else {
+          assert.equal(vector.outcome, "error", caseId);
           assert.equal(codeOf(() => AccountIdBytes.parse(input)), vector.expected_error, caseId);
         }
         checked.add(caseId);
@@ -271,7 +292,7 @@ test("every negative vector of the parser, text and hex layers fails with its co
       }
       case "i105":
         assert.equal(
-          codeOf(() => AccountIdBytes.fromI105(vector.input, vector.chain_discriminant)),
+          codeOf(() => AccountIdBytes.fromI105ForDiscriminant(vector.input, vector.chain_discriminant)),
           vector.expected_error,
           caseId,
         );
@@ -282,13 +303,6 @@ test("every negative vector of the parser, text and hex layers fails with its co
         checked.add(caseId);
         break;
       case "admission":
-        // Admission steps (W1 to W4) belong to the node. The SDK's share is that the ID it computes
-        // from a mismatching witness never equals the authority.
-        if (vector.expected_error === "AuthorityWitnessMismatch") {
-          const authority = FIXTURE.positive.find((entry) => entry.case_id === vector.authority)?.id_hex
-            ?? FIXTURE.negative.find((entry) => entry.case_id === vector.authority).input_hex;
-          assert.equal(witnessId(vector.witness).equals(AccountIdBytes.parse(hex(authority))), false, caseId);
-        }
         break;
       default:
         assert.fail(`unknown layer in ${caseId}`);
@@ -321,17 +335,142 @@ test("the parser and hex decoder follow the section 2.3 order", () => {
   assert.equal(hexCode("0x0401"), "ERR_INVALID_LENGTH");
 });
 
-test("the text decoder refuses another chain and non-canonical spellings", () => {
-  const { sora } = FIXTURE.positive[0].i105;
-  assert.equal(codeOf(() => AccountIdBytes.fromI105(sora, DISCRIMINANTS.test)), "ERR_UNEXPECTED_NETWORK_PREFIX");
-  assert.equal(codeOf(() => AccountIdBytes.fromI105(`x${sora}`)), "ERR_MISSING_I105_SENTINEL");
-  assert.equal(codeOf(() => AccountIdBytes.fromI105(`sora0${sora.slice(4)}`)), "ERR_INVALID_I105_CHAR");
-  assert.equal(codeOf(() => AccountIdBytes.fromI105("soraQ")), "ERR_I105_TOO_SHORT");
-  const id = AccountIdBytes.fromI105(sora);
-  assert.ok(id.toI105(42).startsWith("n42"));
-  assert.ok(AccountIdBytes.fromI105(id.toI105(42)).equals(id));
-  assert.ok(AccountIdBytes.fromI105(id.toI105(0)).equals(id));
-  assert.ok(id.toI105(0).startsWith("dev"));
+test("admission vectors refuse their witness binding", () => {
+  // Section 5.3 steps without a transaction, as the Rust vector test checks them: W1 (the
+  // authority's class), W2 (the witness class), W3 (the witness commitment) and W4 (the binding).
+  // W2b (N18, N19) is the node's multisig bundle check on a signed transaction; here only its
+  // precondition is checked, that the witness itself binds to the authority.
+  const steps = {};
+  for (const vector of FIXTURE.negative) {
+    const admission = vector.layer === "admission" ? vector : vector.admission;
+    if (!admission) {
+      continue;
+    }
+    const caseId = vector.case_id;
+    const authority = authorityId(admission.authority);
+    const { witness } = admission;
+    steps[caseId] = admission.expected_step;
+    switch (admission.expected_step) {
+      case "W1":
+        assert.equal(authority.accountClass, AccountIdClass.PROTOCOL, caseId);
+        break;
+      case "W2":
+        assert.notEqual(witnessClass(witness), authority.accountClass, caseId);
+        break;
+      case "W3":
+        assert.throws(
+          () => witnessId(witness),
+          (error) => error instanceof AccountIdCommitmentInputError
+            && error.reason === AccountIdCommitmentInputReason.NON_CANONICAL_MEMBER_ORDER,
+          caseId,
+        );
+        assert.ok(FIXTURE.positive.every((entry) => entry.id_hex !== admission.forbidden_id_hex), caseId);
+        break;
+      case "W4":
+        assert.equal(witnessClass(witness), authority.accountClass, caseId);
+        assert.equal(witnessId(witness).equals(authority), false, caseId);
+        break;
+      case "W2b":
+        assert.ok(witnessId(witness).equals(authority), caseId);
+        break;
+      default:
+        assert.fail(`unknown step in ${caseId}`);
+    }
+  }
+  assert.deepEqual(steps, {
+    N13: "W4", N14: "W4", N15: "W3", N16: "W1", N17: "W2", N18: "W2b", N19: "W2b", N20: "W4",
+  });
+});
+
+test("sentinels round-trip and another chain is refused after decoding", () => {
+  const id = AccountIdBytes.parse(hex(positive("V1").id_hex));
+  const protocol = AccountIdBytes.parse(hex(positive("V7").id_hex));
+  const sora = id.toI105(DISCRIMINANTS.sora);
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(sora, DISCRIMINANTS.test)), "ERR_UNEXPECTED_NETWORK_PREFIX");
+  assert.ok(id.toI105(0).startsWith("devQ"));
+  const dev = AccountIdBytes.fromI105(id.toI105(0));
+  assert.equal(dev.discriminant, 0);
+  assert.ok(dev.id.equals(id));
+  for (const discriminant of [42, 421, 7, 65_535]) {
+    for (const account of [id, protocol]) {
+      const literal = account.toI105(discriminant);
+      assert.ok(literal.startsWith(`n${discriminant}`), literal);
+      const decoded = AccountIdBytes.fromI105(literal);
+      assert.equal(decoded.discriminant, discriminant, literal);
+      assert.ok(decoded.id.equals(account), literal);
+      assert.ok(AccountIdBytes.fromI105ForDiscriminant(literal, discriminant).equals(account), literal);
+    }
+    // A protocol ID's first base-105 digit is 1, spelled "2": its payload starts with a digit,
+    // which a greedy reading of the sentinel would take as one more sentinel digit.
+    assert.equal(protocol.toI105(discriminant)[`n${discriminant}`.length], "2");
+  }
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(id.toI105(421), 42)), "ERR_UNEXPECTED_NETWORK_PREFIX");
+  const { test: testLiteral } = positive("V1").i105;
+  const corrupted = testLiteral.slice(0, -1) + (testLiteral.endsWith("2") ? "3" : "2");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(corrupted, DISCRIMINANTS.sora)), "ERR_CHECKSUM_MISMATCH");
+});
+
+test("text errors follow section 2.4", () => {
+  const { sora } = positive("V1").i105;
+  const code = (literal) => codeOf(() => AccountIdBytes.fromI105(literal));
+  assert.equal(code(sora.slice(4)), "ERR_MISSING_I105_SENTINEL");
+  assert.equal(code(`x${sora}`), "ERR_MISSING_I105_SENTINEL");
+  assert.equal(code("sora"), "ERR_I105_TOO_SHORT");
+  assert.equal(code("soraQ"), "ERR_I105_TOO_SHORT");
+  // A numeric spelling with a leading zero is no sentinel.
+  assert.equal(code(sora.replace("sora", "n0753")), "ERR_MISSING_I105_SENTINEL");
+  assert.equal(code(`${sora.slice(0, -1)}0`), "ERR_INVALID_I105_CHAR");
+  assert.throws(() => AccountIdBytes.fromI105(`${sora.slice(0, -1)}0`), /"0"/u);
+  assert.equal(code(`sora${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS + 1)}`), "ERR_DECODE_RESOURCE_LIMIT");
+  // The bound is checked before the alphabet.
+  assert.equal(code(`sora${"0".repeat(MAX_I105_PAYLOAD_SYMBOLS + 1)}`), "ERR_DECODE_RESOURCE_LIMIT");
+});
+
+test("the resource bound is inclusive and counted in symbols", () => {
+  assert.equal(MAX_I105_PAYLOAD_SYMBOLS, 16_384);
+  const code = (literal) => codeOf(() => AccountIdBytes.fromI105(literal));
+  assert.equal(code(`sora${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS)}`), "ERR_CHECKSUM_MISMATCH");
+  assert.equal(code(`sora${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS + 1)}`), "ERR_DECODE_RESOURCE_LIMIT");
+  // Symbols, not UTF-8 bytes or UTF-16 units: 6,000 kana are 18,000 bytes.
+  assert.equal(code(`sora${"ｲ".repeat(6_000)}`), "ERR_CHECKSUM_MISMATCH");
+  assert.equal(code(`sora${"ｲ".repeat(MAX_I105_PAYLOAD_SYMBOLS + 1)}`), "ERR_DECODE_RESOURCE_LIMIT");
+  // A symbol outside the basic multilingual plane is one symbol, and not an I105 symbol.
+  assert.equal(code(`sora${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS - 1)}😀`), "ERR_INVALID_I105_CHAR");
+});
+
+test("numeric sentinels meet the resource bound before any conversion", () => {
+  // In "n42..." the reading n4 has the longest payload, one symbol more than n42.
+  const over = `n42${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS)}`;
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(over, 42)), "ERR_DECODE_RESOURCE_LIMIT");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105(over)), "ERR_DECODE_RESOURCE_LIMIT");
+  const atBound = `n42${"2".repeat(MAX_I105_PAYLOAD_SYMBOLS - 1)}`;
+  assert.equal(codeOf(() => AccountIdBytes.fromI105(atBound)), "ERR_CHECKSUM_MISMATCH");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(atBound, 42)), "ERR_CHECKSUM_MISMATCH");
+});
+
+test("one long reading is converted: the expected one, else the first", () => {
+  // The payload after n42 is a valid checksum over 60 bytes with the retired header 0x02; the
+  // readings n4, n429 and n4294 fail their checksum. Every reading is long, so which one is
+  // converted decides the error.
+  const literal = "n4294YGqhuﾀｿybｹｴjTﾍｹﾒﾂﾀbﾒｾﾛRVｹｷｺ1VﾂNｱC2AEｻpgPRﾀﾗfYvｵ7oﾍｶxｺｹﾆｷWｻDYGKhNBﾙﾉkpPQ9SQW";
+  assert.equal([...literal].length - 3, 77);
+  assert.equal(codeOf(() => AccountIdBytes.fromI105(literal)), "ERR_CHECKSUM_MISMATCH");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(literal, 42)), "ERR_INVALID_NORM_VERSION");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(literal, 4)), "ERR_CHECKSUM_MISMATCH");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(literal, 7)), "ERR_CHECKSUM_MISMATCH");
+});
+
+test("a numeric retired literal reports its normalization version", () => {
+  // N7 under the sentinel n123: n1 and n12 fail their checksum, n123 decodes to the retired
+  // header byte. The expected reading's text error comes first, then parser errors.
+  const retired = negative("N7").input;
+  assert.ok(retired.startsWith("sora"));
+  const respelled = retired.replace("sora", "n123");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105(respelled)), "ERR_INVALID_NORM_VERSION");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(respelled, 123)), "ERR_INVALID_NORM_VERSION");
+  assert.equal(codeOf(() => AccountIdBytes.fromI105ForDiscriminant(respelled, 1)), "ERR_CHECKSUM_MISMATCH");
+  // n753 spells the named chain sora as a number, so it is no reading.
+  assert.equal(codeOf(() => AccountIdBytes.fromI105(retired.replace("sora", "n753"))), "ERR_CHECKSUM_MISMATCH");
 });
 
 test("IDs order by their bytes and hand out copies", () => {

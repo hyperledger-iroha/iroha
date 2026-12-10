@@ -5,9 +5,10 @@
 // `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
 //
 // TODO(account-id cutover): this module is internal and nothing imports it yet. `AccountAddress`
-// still encodes the embedded-controller layout through the native host; the coordinated cutover
-// (native bridge ABI 34) moves account IDs to `AccountIdBytes`, exports it with types, and adopts
-// the section 2.3 text rules (resource bound, numeric sentinel readings) in the single codec.
+// still encodes the embedded-controller layout through the native host, with its greedy numeric
+// sentinel and no resource bound; the coordinated cutover (native bridge ABI 34) moves account IDs
+// to `AccountIdBytes`, exports it with types, and adopts its section 2.4 text rules in the single
+// codec.
 
 import { blake2b } from "@noble/hashes/blake2.js";
 
@@ -17,6 +18,8 @@ export const ACCOUNT_ID_LENGTH = 50;
 export const ACCOUNT_ID_DIGEST_LENGTH = 48;
 /** Version of the multisig policy payload. */
 export const MULTISIG_POLICY_VERSION = 1;
+/** The most symbols an I105 payload (the text after its sentinel) may have (section 2.4). */
+export const MAX_I105_PAYLOAD_SYMBOLS = 16_384;
 
 const PERSONALIZATION_TEXT = "iroha:acct:id:v1";
 const NORM_VERSION = 2;
@@ -49,6 +52,7 @@ export const AccountIdCommitmentErrorCode = Object.freeze({
   I105_TOO_SHORT: "ERR_I105_TOO_SHORT",
   INVALID_I105_CHAR: "ERR_INVALID_I105_CHAR",
   UNSUPPORTED_ADDRESS_FORMAT: "ERR_UNSUPPORTED_ADDRESS_FORMAT",
+  DECODE_RESOURCE_LIMIT: "ERR_DECODE_RESOURCE_LIMIT",
 });
 
 /** Rejection of account ID bytes or text, carrying one `AccountIdCommitmentErrorCode`. */
@@ -311,51 +315,42 @@ export class AccountIdBytes {
   }
 
   /**
-   * Parses an I105 literal, then the bytes (section 2.3), and requires the literal to be the
-   * canonical spelling of the ID. Sentinels are `sora`, `test`, `dev` and `n<decimal>`, the
-   * decimal read greedily. With `expectedDiscriminant`, a literal of another chain is refused with
-   * `ERR_UNEXPECTED_NETWORK_PREFIX`.
+   * Parses an I105 literal under the chain sentinel it carries (section 2.4) and returns
+   * `{ discriminant, id }`. A numeric sentinel (`n<decimal>`) is read with each canonical sentinel
+   * of one to five digits. Every reading whose payload is no longer than an ID literal's (66
+   * symbols) is converted to bytes; of the longer readings only the first that passes the alphabet
+   * and length checks is. Two readings that both give an ID are refused with
+   * `ERR_UNSUPPORTED_ADDRESS_FORMAT`.
+   *
+   * Errors: the text errors of section 2.4 (resource bound, alphabet, length, checksum, sentinel)
+   * or the parser's errors for the decoded bytes. For a numeric sentinel, the first parser error of
+   * a converted reading, else the first reading's text error.
    */
-  static fromI105(literal, expectedDiscriminant) {
+  static fromI105(literal) {
     if (typeof literal !== "string") {
       throw new TypeError("I105 literal must be a string");
     }
-    if (expectedDiscriminant !== undefined) {
-      requireDiscriminant(expectedDiscriminant);
+    const [discriminant, id] = decodeI105(literal, undefined);
+    return Object.freeze({ discriminant, id });
+  }
+
+  /**
+   * Parses an I105 literal that must carry the sentinel of `expected`. As `fromI105`, except that
+   * for a numeric sentinel the reading under `expected`, when the literal carries it, is the one
+   * long reading converted, and its text error is reported first. A valid literal of another chain
+   * is refused with `ERR_UNEXPECTED_NETWORK_PREFIX`; the prefix is compared only after the literal
+   * decodes.
+   */
+  static fromI105ForDiscriminant(literal, expected) {
+    if (typeof literal !== "string") {
+      throw new TypeError("I105 literal must be a string");
     }
-    const split = splitSentinel(literal);
-    if (split === undefined) {
-      throw refusal(AccountIdCommitmentErrorCode.MISSING_I105_SENTINEL, "I105 literal has no sentinel");
-    }
-    const [discriminant, payload] = split;
-    if (expectedDiscriminant !== undefined && expectedDiscriminant !== discriminant) {
+    requireDiscriminant(expected);
+    const [found, id] = decodeI105(literal, expected);
+    if (found !== expected) {
       throw refusal(
         AccountIdCommitmentErrorCode.UNEXPECTED_NETWORK_PREFIX,
-        `expected chain discriminant ${expectedDiscriminant}, found ${discriminant}`,
-      );
-    }
-    const digits = [];
-    for (const symbol of payload) {
-      const digit = SYMBOL_INDEX.get(symbol);
-      if (digit === undefined) {
-        throw refusal(AccountIdCommitmentErrorCode.INVALID_I105_CHAR, `invalid I105 symbol ${JSON.stringify(symbol)}`);
-      }
-      digits.push(digit);
-    }
-    if (digits.length <= CHECKSUM_LENGTH) {
-      throw refusal(AccountIdCommitmentErrorCode.I105_TOO_SHORT, "I105 literal is too short");
-    }
-    const data = bytesOfBase105(digits.slice(0, digits.length - CHECKSUM_LENGTH));
-    const expectedChecksum = checksum(data);
-    const actualChecksum = digits.slice(digits.length - CHECKSUM_LENGTH);
-    if (expectedChecksum.some((value, index) => value !== actualChecksum[index])) {
-      throw refusal(AccountIdCommitmentErrorCode.CHECKSUM_MISMATCH, "I105 checksum mismatch");
-    }
-    const id = AccountIdBytes.parse(data);
-    if (id.toI105(discriminant) !== literal) {
-      throw refusal(
-        AccountIdCommitmentErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
-        "I105 literal is not the canonical spelling of its account ID",
+        `expected chain discriminant ${expected}, found ${found}`,
       );
     }
     return id;
@@ -554,6 +549,7 @@ const SYMBOLS = Object.freeze([
   ..."ｲﾛﾊﾆﾎﾍﾄﾁﾘﾇﾙｦﾜｶﾖﾀﾚｿﾂﾈﾅﾗﾑｳヰﾉｵｸﾔﾏｹﾌｺｴﾃｱｻｷﾕﾒﾐｼヱﾋﾓｾｽ",
 ]);
 const BASE = SYMBOLS.length;
+const LIMB = 2 ** 32;
 const SYMBOL_INDEX = new Map(SYMBOLS.map((symbol, index) => [symbol, index]));
 const NAMED_SENTINELS = Object.freeze([
   ["sora", 0x02f1],
@@ -561,23 +557,179 @@ const NAMED_SENTINELS = Object.freeze([
   ["dev", 0x0000],
 ]);
 
+const NUMERIC_SENTINEL_PREFIX = "n";
+const MAX_NUMERIC_SENTINEL_DIGITS = 5;
+// The longest payload of an ID literal: 60 digits of a protocol ID and the checksum.
+const LONGEST_ID_PAYLOAD_SYMBOLS = 60 + CHECKSUM_LENGTH;
+
 function sentinelOf(discriminant) {
   const named = NAMED_SENTINELS.find(([, value]) => value === discriminant);
-  return named === undefined ? `n${discriminant}` : named[0];
+  return named === undefined ? `${NUMERIC_SENTINEL_PREFIX}${discriminant}` : named[0];
 }
 
-function splitSentinel(literal) {
-  for (const [name, discriminant] of NAMED_SENTINELS) {
-    if (literal.startsWith(name)) {
-      return [discriminant, literal.slice(name.length)];
+// The section 2.4 checks that need no base conversion, in order: the resource bound, the alphabet
+// and the minimum length. Returns the symbol count; symbols are Unicode code points.
+function checkPayload(payload) {
+  let symbols = 0;
+  for (const _symbol of payload) {
+    symbols += 1;
+  }
+  if (symbols > MAX_I105_PAYLOAD_SYMBOLS) {
+    throw refusal(
+      AccountIdCommitmentErrorCode.DECODE_RESOURCE_LIMIT,
+      `I105 payload has ${symbols} symbols, more than ${MAX_I105_PAYLOAD_SYMBOLS}`,
+    );
+  }
+  for (const symbol of payload) {
+    if (!SYMBOL_INDEX.has(symbol)) {
+      throw refusal(AccountIdCommitmentErrorCode.INVALID_I105_CHAR, `invalid I105 symbol ${JSON.stringify(symbol)}`);
     }
   }
-  const match = /^n([0-9]+)/u.exec(literal);
-  if (match === null) {
+  if (symbols <= CHECKSUM_LENGTH) {
+    throw refusal(AccountIdCommitmentErrorCode.I105_TOO_SHORT, "I105 literal is too short");
+  }
+  return symbols;
+}
+
+// Bytes of an I105 payload (digits, then checksum) whose checksum matches. The parser has not run
+// on them yet.
+function decodePayload(payload) {
+  checkPayload(payload);
+  const digits = Array.from(payload, (symbol) => SYMBOL_INDEX.get(symbol));
+  const data = bytesOfBase105(digits.slice(0, digits.length - CHECKSUM_LENGTH));
+  const expectedChecksum = checksum(data);
+  const actualChecksum = digits.slice(digits.length - CHECKSUM_LENGTH);
+  if (expectedChecksum.some((value, index) => value !== actualChecksum[index])) {
+    throw refusal(AccountIdCommitmentErrorCode.CHECKSUM_MISMATCH, "I105 checksum mismatch");
+  }
+  return data;
+}
+
+// Section 2.4 decoding to `[discriminant, id]`. For a numeric sentinel, `expected` selects the
+// reading that is converted and reported first.
+function decodeI105(literal, expected) {
+  for (const [name, discriminant] of NAMED_SENTINELS) {
+    if (literal.startsWith(name)) {
+      return [discriminant, AccountIdBytes.parse(decodePayload(literal.slice(name.length)))];
+    }
+  }
+  if (!literal.startsWith(NUMERIC_SENTINEL_PREFIX)) {
+    throw refusal(AccountIdCommitmentErrorCode.MISSING_I105_SENTINEL, "I105 literal has no sentinel");
+  }
+  return decodeNumericI105(literal.slice(NUMERIC_SENTINEL_PREFIX.length), expected);
+}
+
+// A canonical numeric sentinel of `digits` decimal digits at the start of `rest` (the text after
+// `n`), and the payload after it.
+function numericSentinel(rest, digits) {
+  const text = rest.slice(0, digits);
+  if (text.length !== digits || !/^[0-9]+$/u.test(text)) {
     return undefined;
   }
-  const discriminant = Number(match[1]);
-  return discriminant > MAX_U16 ? undefined : [discriminant, literal.slice(match[0].length)];
+  const discriminant = Number(text);
+  // A leading zero, or a named chain spelled as a number, is not canonical.
+  if (discriminant > MAX_U16 || sentinelOf(discriminant) !== NUMERIC_SENTINEL_PREFIX + text) {
+    return undefined;
+  }
+  return [discriminant, rest.slice(digits)];
+}
+
+// Reads `rest` under each canonical sentinel of one to five digits (shortest first, so longest
+// payload first) and resolves the readings. The resource bound is checked on every reading before
+// any conversion. Each payload no longer than an ID literal's is converted. Of the longer ones only
+// one is: the reading under `expected` when there is one, otherwise the first that passes the
+// alphabet and length checks.
+//
+// A reading is `{ discriminant, id }`, or why there is no ID: `{ discriminant, refused }` when the
+// parser refuses the decoded bytes, `{ discriminant, undecodable }` when the payload does not
+// decode, `{ discriminant, unread: true }` for a payload longer than any ID literal's that was not
+// converted.
+function decodeNumericI105(rest, expected) {
+  const candidates = Array.from({ length: MAX_NUMERIC_SENTINEL_DIGITS }, (_, index) =>
+    numericSentinel(rest, index + 1),
+  );
+  const checks = candidates.map((candidate) => {
+    if (candidate === undefined) {
+      return undefined;
+    }
+    try {
+      return { symbols: checkPayload(candidate[1]) };
+    } catch (error) {
+      return { error: textError(error) };
+    }
+  });
+  const limit = checks.find(
+    (check) => check?.error?.code === AccountIdCommitmentErrorCode.DECODE_RESOURCE_LIMIT,
+  );
+  if (limit !== undefined) {
+    throw limit.error;
+  }
+  const long = (index) => (checks[index]?.symbols ?? 0) > LONGEST_ID_PAYLOAD_SYMBOLS;
+  const preferred = candidates.findIndex((candidate) => candidate !== undefined && candidate[0] === expected);
+  const convertedLong = preferred >= 0 && long(preferred) ? preferred : checks.findIndex((_, index) => long(index));
+  const readings = candidates.map((candidate, index) => {
+    if (candidate === undefined) {
+      return undefined;
+    }
+    const [discriminant, payload] = candidate;
+    const check = checks[index];
+    if (check.error !== undefined) {
+      return { discriminant, undecodable: check.error };
+    }
+    if (long(index) && index !== convertedLong) {
+      return { discriminant, unread: true };
+    }
+    let data;
+    try {
+      data = decodePayload(payload);
+    } catch (error) {
+      return { discriminant, undecodable: textError(error) };
+    }
+    try {
+      return { discriminant, id: AccountIdBytes.parse(data) };
+    } catch (error) {
+      return { discriminant, refused: textError(error) };
+    }
+  });
+  return resolveNumericReadings(readings, expected);
+}
+
+// The result of a numeric-sentinel literal's readings, shortest sentinel first: its one ID; two IDs
+// are ambiguous; otherwise the text error of the reading under `expected`, the first parser error,
+// the first text error.
+function resolveNumericReadings(readings, expected) {
+  const present = readings.filter((reading) => reading !== undefined);
+  const decoded = present.filter((reading) => reading.id !== undefined);
+  if (decoded.length > 1) {
+    throw refusal(
+      AccountIdCommitmentErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+      "I105 literal reads as an ID under two sentinels",
+    );
+  }
+  if (decoded.length === 1) {
+    return [decoded[0].discriminant, decoded[0].id];
+  }
+  const preferred = present.find((reading) => reading.discriminant === expected);
+  if (preferred?.undecodable !== undefined) {
+    throw preferred.undecodable;
+  }
+  const refused = present.find((reading) => reading.refused !== undefined);
+  if (refused !== undefined) {
+    throw refused.refused;
+  }
+  const undecodable = present.find((reading) => reading.undecodable !== undefined);
+  if (undecodable !== undefined) {
+    throw undecodable.undecodable;
+  }
+  throw refusal(AccountIdCommitmentErrorCode.MISSING_I105_SENTINEL, "I105 literal has no sentinel");
+}
+
+// Rethrows anything other than a refusal, which no reading can produce.
+function textError(error) {
+  if (!(error instanceof AccountIdCommitmentError)) {
+    throw error;
+  }
+  return error;
 }
 
 function base105Digits(bytes) {
@@ -604,28 +756,38 @@ function base105Digits(bytes) {
   return [...new Array(zeros).fill(0), ...reversed.reverse()];
 }
 
+// Bytes of base-105 `digits`, with one zero byte per leading zero digit. The number is kept in
+// little-endian 32-bit limbs; a limb times 105 plus a carry stays below 2^39, exact in a double.
 function bytesOfBase105(digits) {
   let zeros = 0;
   while (zeros < digits.length && digits[zeros] === 0) {
     zeros += 1;
   }
-  let number = digits.slice(zeros);
-  const reversed = [];
-  while (number.length > 0) {
-    let remainder = 0;
-    const quotient = [];
-    for (const digit of number) {
-      const accumulator = remainder * BASE + digit;
-      const next = Math.floor(accumulator / 256);
-      remainder = accumulator % 256;
-      if (quotient.length > 0 || next !== 0) {
-        quotient.push(next);
-      }
+  const limbs = [];
+  for (let index = zeros; index < digits.length; index += 1) {
+    let carry = digits[index];
+    for (let limb = 0; limb < limbs.length; limb += 1) {
+      const value = limbs[limb] * BASE + carry;
+      limbs[limb] = value % LIMB;
+      carry = Math.floor(value / LIMB);
     }
-    reversed.push(remainder);
-    number = quotient;
+    if (carry !== 0) {
+      limbs.push(carry);
+    }
   }
-  return Uint8Array.from([...new Array(zeros).fill(0), ...reversed.reverse()]);
+  const bytes = new Array(zeros).fill(0);
+  let leading = true;
+  for (let limb = limbs.length - 1; limb >= 0; limb -= 1) {
+    for (const shift of [24, 16, 8, 0]) {
+      const byte = Math.floor(limbs[limb] / 2 ** shift) % 256;
+      if (leading && byte === 0) {
+        continue;
+      }
+      leading = false;
+      bytes.push(byte);
+    }
+  }
+  return Uint8Array.from(bytes);
 }
 
 // Bech32m over hrp `snx` and the bytes regrouped into five-bit values.
