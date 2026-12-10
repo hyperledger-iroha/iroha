@@ -1172,7 +1172,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
             overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
             gas: A::Gas {
-                tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+                tech_account_id: defaults::pipeline::gas_tech_account(),
                 accepted_assets: Vec::new(),
                 units_per_gas: Vec::new(),
             },

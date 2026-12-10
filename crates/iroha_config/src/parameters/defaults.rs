@@ -4057,9 +4057,8 @@ pub mod pipeline {
     /// TODO(account-id cutover): a retired-layout literal, equal to
     /// [`gas_tech_account`] today. It stays for its readers in other crates
     /// (`iroha_core`: `kiso.rs`, `state.rs`, `state/deserialize_world.rs`,
-    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`;
-    /// `iroha_torii`: `test_utils.rs`) until they read [`gas_tech_account`],
-    /// and then goes.
+    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`) until
+    /// they read [`gas_tech_account`], and then goes.
     pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
     /// Default gas-collection technical account: the I105 literal, under the
     /// default chain discriminant, of the single-key account of
