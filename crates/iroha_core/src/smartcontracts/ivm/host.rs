@@ -6252,6 +6252,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         })
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
+    /// Number of effects queued for [`Self::apply_queued`]: queued instructions and other
+    /// queued payloads, plus one for an unflushed nonempty transfer batch. Read-only; durable
+    /// state overlay writes are not counted.
+    #[must_use]
+    pub fn queued_effect_count(&self) -> usize {
+        self.queued.len()
+            + usize::from(
+                self.fastpq_batch_entries
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty()),
+            )
+    }
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Apply queued ISIs via the executor, returning the executed instructions.
     ///
     /// # Errors
