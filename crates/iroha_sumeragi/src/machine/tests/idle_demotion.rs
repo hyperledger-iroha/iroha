@@ -382,7 +382,11 @@ fn faulty_minority_on_an_idle_chain_demotes_only_the_silent_member() {
     }
     for (height, block) in &c.blocks {
         assert!(
-            block.header().skipped_leaders.iter().all(|k| *k == silent_key),
+            block
+                .header()
+                .skipped_leaders
+                .iter()
+                .all(|k| *k == silent_key),
             "height {height} names {:?}",
             block.header().skipped_leaders
         );
@@ -391,4 +395,65 @@ fn faulty_minority_on_an_idle_chain_demotes_only_the_silent_member() {
         demoted_from.is_some(),
         "the silent member {silent} is demoted once it fails a turn under load"
     );
+}
+
+/// The naming threshold at its boundary, n = 7 (`f = 2`): both faulty members attest load at
+/// every anchor of a long idle period and every honest member is live. The timeouts of two
+/// honest members of height 1 are lost (asynchrony) and the faulty members' own certificates
+/// never reach anyone, so every TC an honest member forms holds both forged entries: exactly
+/// `f` attestations covering every view, one fewer than the `f + 1` a header needs (§2.1,
+/// `c(x) ≥ f + 1`). No header may name, and no `D_h` may hold, any member. A threshold of `f`
+/// (`c(x) ≥ f`) names every leader of the period, honest ones included.
+#[test]
+fn exactly_f_forged_attestations_name_no_leader() {
+    let mut c = Cluster::with(7, LocalParams::default(), ChainParams::default(), true);
+    let topology = c.nodes[0].core.as_ref().unwrap().topology_of(1).unwrap();
+    // Work arrives in view 9, led by `L(1, 2)`: an honest proposer.
+    let forgers = [
+        usize::try_from(topology.leader(3)).unwrap(),
+        usize::try_from(topology.leader(5)).unwrap(),
+    ];
+    let proposer = usize::try_from(topology.leader(9)).unwrap();
+    assert!(!forgers.contains(&proposer));
+    let quiet: Vec<usize> = (0..7)
+        .filter(|i| !forgers.contains(i) && *i != proposer)
+        .take(2)
+        .collect();
+    forge_loads_by(&mut c, &forgers, Some(0));
+    c.filter = Box::new(move |from, _, msg| {
+        let lost_timeout =
+            quiet.contains(&from) && matches!(msg, WireMessage::Timeout(t) if t.height == 1);
+        // A faulty member's own TC carries its own unforged entry; it is withheld.
+        let withheld =
+            forgers.contains(&from) && matches!(msg, WireMessage::Tc(_) | WireMessage::Status(_));
+        lost_timeout || withheld
+    });
+    let live: Vec<usize> = (0..7).collect();
+    idle_until_view(&mut c, &live, 9, 900_000);
+    deliver_work(&mut c, &live);
+    for height in 3..8 {
+        let d = demoted_at(&mut c, &live, height, 300_000);
+        assert!(
+            d.is_empty(),
+            "D_{height} = {d:?}: f forged attestations demoted a member"
+        );
+    }
+    let first = c
+        .blocks
+        .get(&1)
+        .expect("height 1 committed")
+        .header()
+        .clone();
+    assert!(
+        first.origin_view >= 7,
+        "the first block follows a full rotation of idle views (origin view {})",
+        first.origin_view
+    );
+    for (height, block) in &c.blocks {
+        assert!(
+            block.header().skipped_leaders.is_empty(),
+            "height {height} names {:?} on f attestations",
+            block.header().skipped_leaders
+        );
+    }
 }

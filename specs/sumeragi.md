@@ -330,11 +330,13 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    `f` faulty attesters), running honest members named:
    (G) holds, `Δ = 290 ms` stated and actual: 0 (595 heights above view 0, 12 names of crashed
    members); actual `Δ = 450 ms`, 250 ms stated: 0 (519 heights, 30 crashed names);
-   `Δ_g = 3 s > S = 1 250 ms`: 0 (630, 10); `S = 0` with `Δ_g = 1 s`: 0 (641, 19). The row
-   `Δ_g = 3 s`, `S = 0` was not measured: that sweep stopped at seed 14 on its progress check
-   (three transactions reached replica 0 after the last crash, the last 3.3 s before the end of
-   the run). No variant named a running honest member, so in these worlds (G) was sufficient
-   but not tight. Measured on the uncommitted round before the merge of `a9953118f9`.
+   `Δ_g = 3 s > S = 1 250 ms`: 0 (630, 10); `S = 0` with `Δ_g = 1 s`: 0 (641, 19); `S = 0`
+   with `Δ_g = 3 s`: 0 (639, 19). Every world of every row passed its checks; each row asks
+   for three committed heights after the last crash, except the two delay rows and `Δ_g = 3 s`,
+   `S = 0`, which ask for one (sparse work can leave fewer: seed 20 at `Δ = 290 ms` committed
+   two, and seed 14 of `Δ_g = 3 s`, `S = 0` received its third transaction 3.3 s before the end
+   of the run). No variant named a running honest member, so in these worlds (G) was sufficient
+   but not tight. Measured on `b6b06e67b1` with this round's test changes, 2026-12-10.
    *Alternative: one bit in `tmo_preimage`.* A timeout could sign "loaded at my anchor of this
    view" as one bit of `tmo_preimage(h, v, hq, b)`. Entries then group by `(hq, b)`: at most
    twice the unattested groups with no window, the same bound as the run's. A header could
