@@ -411,7 +411,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire or signed carrier instruction",
+        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
         literals: &[
             r"iroha:nexus:priced-private-settlement:apx-proof:v1\0",
             r"iroha:nexus:priced-private-settlement:bundle-id:v1\0",
@@ -422,9 +422,18 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:priced-private-settlement:prepared:v1\0",
             r"iroha:nexus:priced-private-settlement:proof-binding:v1\0",
             r"iroha:nexus:priced-private-settlement:receipt:v1\0",
+            r"iroha:nexus:priced-private-settlement:shared-evidence:v1\0",
             r"iroha:private-swap:config:v1",
             r"iroha:private-swap:order:v1",
             r"iroha:private-swap:pool-id:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "Store-local bindings of a committee member's priced private-settlement sidecar records (specs/private_swap.md): the address of one staged priced Prepare result, keyed by bundle identifier and leg ordinal, and the digest of the member's local leg object recorded with it. Both stay in the member's own sidecar store; neither is signed, carried or committed, and neither is a commitment over State",
+        literals: &[
+            r"iroha:nexus:priced-private-settlement:committee-local-leg:v1\0",
+            r"iroha:nexus:priced-private-settlement:committee-staged-leg:v1\0",
         ],
     },
     OtherDomains {
