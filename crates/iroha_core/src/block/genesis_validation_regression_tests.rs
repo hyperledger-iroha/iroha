@@ -200,3 +200,97 @@ fn signed_genesis_validation_rejects_a_non_genesis_header() {
             )
     ));
 }
+/// `specs/account_id_commitment.md` section 6.10: the genesis block signature is verified under
+/// the first transaction's authority witness once that witness binds the configured genesis
+/// account. Every single fault keeps its error. A genesis that is also badly signed reports its
+/// structural or authority error (`BadTransactionsAmount`, `UnexpectedAuthority`), which used to
+/// be `InvalidSignature`.
+#[test]
+fn genesis_signature_is_verified_under_the_first_witness_that_binds_the_genesis_account() {
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        block::BlockSignatures,
+        prelude::*,
+    };
+    use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
+    let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    let genesis_key = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key();
+    let other = crate::block::checked_keypair_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+    let other_account = AccountId::new(other.public_key().clone());
+    let transaction = |authority: AccountId, key: &iroha_crypto::PrivateKey| {
+        TransactionBuilder::new_genesis(
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+        .sign(key)
+    };
+    let signed_by = |mut block: SignedBlock, key: &iroha_crypto::PrivateKey| {
+        let hash = block.hash();
+        block
+            .replace_signatures(
+                BlockSignatures::try_from_iter([BlockSignature::new(
+                    0,
+                    checked_block_signature(key, hash),
+                )])
+                .expect("one block signature"),
+            )
+            .expect("replace the fixture block signature");
+        block
+    };
+    let refusal = |block: &SignedBlock| {
+        authenticate_genesis_block_intents(block, &genesis_account).unwrap_err()
+    };
+
+    let valid = SignedBlock::genesis(
+        vec![transaction(genesis_account.clone(), genesis_key)],
+        genesis_key,
+        None,
+        None,
+    );
+    authenticate_genesis_block_intents(&valid, &genesis_account)
+        .expect("the bound genesis witness signs the block");
+    // A block signed by another key.
+    assert_eq!(
+        refusal(&signed_by(valid.clone(), other.private_key())),
+        InvalidGenesisError::InvalidSignature
+    );
+
+    // A first transaction whose witness binds another account, whichever key signs the block.
+    let foreign = SignedBlock::genesis(
+        vec![transaction(other_account.clone(), other.private_key())],
+        genesis_key,
+        None,
+        None,
+    );
+    let first = foreign.external_transactions().next().unwrap();
+    assert!(!first.authority_witness().binds(&genesis_account));
+    assert_eq!(refusal(&foreign), InvalidGenesisError::UnexpectedAuthority);
+    let self_signed = signed_by(foreign, other.private_key());
+    assert_eq!(
+        refusal(&self_signed),
+        InvalidGenesisError::UnexpectedAuthority
+    );
+
+    // A multisig genesis authority over the genesis key keeps its not-single-key refusal.
+    let member = MultisigMember::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), 1)
+        .expect("valid member");
+    let multisig = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+    assert_eq!(
+        authenticate_genesis_block_intents(&valid, &multisig).unwrap_err(),
+        InvalidGenesisError::GenesisAuthorityNotSingleKey
+    );
+
+    // An empty genesis, refused by its transaction count whichever key signs it.
+    let empty = SignedBlock::presigned(
+        BlockSignature::new(0, checked_block_signature(genesis_key, valid.hash())),
+        valid.header(),
+        Vec::new(),
+    );
+    let empty = signed_by(empty, genesis_key);
+    assert_eq!(refusal(&empty), InvalidGenesisError::BadTransactionsAmount);
+    assert_eq!(
+        refusal(&signed_by(empty, other.private_key())),
+        InvalidGenesisError::BadTransactionsAmount
+    );
+}

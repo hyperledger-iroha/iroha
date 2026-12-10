@@ -2372,6 +2372,14 @@ impl AuthenticatedGenesisTransaction {
     }
 }
 
+/// Authenticate a genesis block's single signature and its ordered intents against the configured
+/// genesis account.
+///
+/// The genesis account must be single key. The block signature is verified under the first
+/// transaction's single-key authority witness once that witness binds `genesis_account`; no key
+/// is read from the account ID. A block whose first witness does not bind it is refused by the
+/// structural and authority checks (`BadTransactionsAmount`, `UnexpectedAuthority` and the rest),
+/// which then precede `InvalidSignature` for a block that is also badly signed.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn authenticate_genesis_block_intents(
     block: &SignedBlock,
@@ -2385,13 +2393,32 @@ pub(crate) fn authenticate_genesis_block_intents(
     if signature.index() != 0 {
         return Err(InvalidGenesisError::InvalidSignature);
     }
-    let genesis_signatory = genesis_account
-        .try_signatory()
-        .ok_or(InvalidGenesisError::GenesisAuthorityNotSingleKey)?;
-    signature
-        .signature()
-        .verify_hash(genesis_signatory, block.hash())
-        .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+    if genesis_account.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(InvalidGenesisError::GenesisAuthorityNotSingleKey);
+    }
+    // The genesis key is the first transaction's single-key authority witness once that witness
+    // binds the configured genesis account (`specs/account_id_commitment.md` section 6.10). The
+    // account ID commits to its key, so this is the configured key. A block whose first witness
+    // does not bind it (an empty genesis, or a first transaction with another authority) cannot
+    // be authenticated, and the checks below refuse it with their own errors; the last check
+    // refuses anything that would remain.
+    let genesis_key = block
+        .external_transactions()
+        .next()
+        .map(|transaction| transaction.authority_witness())
+        .filter(|witness| witness.binds(genesis_account))
+        .map(|witness| witness.single_public_key());
+    let block_signature_verified = match genesis_key {
+        Some(Ok(genesis_key)) => {
+            signature
+                .signature()
+                .verify_hash(&genesis_key, block.hash())
+                .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+            true
+        }
+        Some(Err(_)) => return Err(InvalidGenesisError::InvalidSignature),
+        None => false,
+    };
     if block.header().height().get() != 1 || block.header().prev_block_hash().is_some() {
         return Err(InvalidGenesisError::InvalidHeader);
     }
@@ -2461,6 +2488,11 @@ pub(crate) fn authenticate_genesis_block_intents(
         else {
             return Err(InvalidGenesisError::NotInstructions);
         };
+    }
+    if !block_signature_verified {
+        // Unreachable before the account-ID cutover: a first witness that does not bind the
+        // genesis account belongs to another authority, refused above as `UnexpectedAuthority`.
+        return Err(InvalidGenesisError::InvalidSignature);
     }
     Ok(AuthenticatedGenesisOutputSource {
         header: block.header(),
