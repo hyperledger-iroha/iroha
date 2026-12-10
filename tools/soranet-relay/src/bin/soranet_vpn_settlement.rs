@@ -27,6 +27,9 @@ const HEADER_ACCOUNT: &str = "X-Iroha-Account";
 const HEADER_SIGNATURE: &str = "X-Iroha-Signature";
 const HEADER_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const HEADER_NONCE: &str = "X-Iroha-Nonce";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const HEADER_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 const RECEIPT_METHOD: &str = "POST";
 // This is the exact POST route registered by `iroha_torii` and advertised by
 // `iroha_torii_shared::route_catalog`; settlement artifacts may not redirect it.
@@ -44,9 +47,13 @@ const CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1: usize = Algorithm::MlDsa.signatu
 const TORII_ROOT_MAX_BYTES_V1: usize = 4 * 1024;
 // `NetworkId` is one typed 32-byte hash. The envelope bound applies JSON's
 // worst-case six-byte string escape expansion to every bounded string source:
-// body, origin, target, account, signature, timestamp, nonce, and fixed header
-// text. The structural allowance covers field/object/array punctuation.
+// body, origin, target, account, public key, signature, timestamp, nonce, and
+// fixed header text. The structural allowance covers field/object/array
+// punctuation.
 const NETWORK_ID_JSON_MAX_BYTES_V1: usize = 128;
+// The settlement signing key is always Ed25519 (32 bytes), so its
+// `X-Iroha-Public-Key` value is 44 base64 characters.
+const SETTLEMENT_PUBLIC_KEY_HEADER_BYTES_V1: usize = 32_usize.div_ceil(3) * 4;
 const SIGNED_SETTLEMENT_JSON_STRUCTURE_BYTES_V1: usize = 4 * 1024;
 const SIGNED_SETTLEMENT_JSON_MAX_BYTES_V1: usize = SIGNED_SETTLEMENT_JSON_STRUCTURE_BYTES_V1
     + 6 * (NETWORK_ID_JSON_MAX_BYTES_V1
@@ -55,6 +62,7 @@ const SIGNED_SETTLEMENT_JSON_MAX_BYTES_V1: usize = SIGNED_SETTLEMENT_JSON_STRUCT
         + 2 * RECEIPT_PATH.len()
         + VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1
         + CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1
+        + SETTLEMENT_PUBLIC_KEY_HEADER_BYTES_V1
         + CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1.div_ceil(3) * 4
         + 20
         + CANONICAL_REQUEST_MAX_NONCE_BYTES_V1
@@ -545,6 +553,24 @@ fn try_clone_string(value: &str, context: &str) -> Result<String, Box<dyn Error>
     Ok(output)
 }
 
+/// Render a signing key for the canonical V1 `X-Iroha-Public-Key` header:
+/// strict padded base64 of the key's canonical bytes without the algorithm
+/// tag (`specs/account_id_commitment.md` section 6.3).
+///
+/// The tool signs only as a single-key account: an I105 account must bind the
+/// settlement key, and an alias authenticates only when it names the account
+/// of that key, so every signed request names its key. Torii treats the header
+/// as optional until the account ID cutover.
+fn public_key_header_value(public_key: &iroha_crypto::PublicKey) -> Result<String, Box<dyn Error>> {
+    let (_, payload) = public_key
+        .try_to_bytes()
+        .map_err(|error| format!("settlement signing key is malformed: {error}"))?;
+    if payload.len() > iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES {
+        return Err("settlement signing key exceeds the V1 public-key bound".into());
+    }
+    Ok(BASE64_STANDARD.encode(payload))
+}
+
 fn canonical_signature_header_value(signature: &Signature) -> Result<String, Box<dyn Error>> {
     let payload = signature.payload();
     if payload.is_empty()
@@ -668,6 +694,7 @@ fn sign_artifact(
     let key_pair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
         .map_err(|err| format!("failed to derive settlement signing key: {err}"))?;
     let account_header = canonical_account_header_value(account_id, key_pair.public_key())?;
+    let public_key_header = public_key_header_value(key_pair.public_key())?;
     let body = request_body(artifact)?;
     let message = canonical_network_request_signature_message(
         network_id,
@@ -685,13 +712,14 @@ fn sign_artifact(
     let url = torii_root.as_deref().map(request_url).transpose()?;
     let mut headers = Vec::new();
     headers
-        .try_reserve_exact(5)
+        .try_reserve_exact(6)
         .map_err(|error| format!("failed to reserve signed request headers: {error}"))?;
     headers.push(signed_header(
         "Content-Type",
         try_clone_string("application/json", "content type header")?,
     )?);
     headers.push(signed_header(HEADER_ACCOUNT, account_header)?);
+    headers.push(signed_header(HEADER_PUBLIC_KEY, public_key_header)?);
     headers.push(signed_header(HEADER_SIGNATURE, signature_header)?);
     headers.push(signed_header(HEADER_TIMESTAMP_MS, timestamp_header)?);
     headers.push(signed_header(HEADER_NONCE, nonce_header)?);
@@ -884,6 +912,76 @@ mod tests {
         signature
             .verify(key_pair.public_key(), &foreign_message)
             .expect_err("same request must not verify for a different genesis network");
+    }
+    #[test]
+    fn public_key_header_is_padded_base64_of_the_untagged_key() {
+        let public_key: iroha_crypto::PublicKey =
+            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .expect("fixture public key");
+        assert_eq!(
+            public_key_header_value(&public_key).expect("Ed25519 key header"),
+            "zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM="
+        );
+        let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
+        let header = public_key_header_value(ml_dsa.public_key()).expect("ML-DSA-65 header");
+        assert_eq!(header.len(), 2_604);
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(header)
+                .expect("strict padded base64"),
+            ml_dsa.public_key().to_bytes().1
+        );
+    }
+    #[test]
+    fn signed_request_names_its_key_only_for_a_single_key_account() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let record = sample_record();
+        let seed = [0x67; 32];
+        let expected = public_key_header_value(test_key_pair(seed).public_key())
+            .expect("settlement key header");
+        assert_eq!(expected.len(), SETTLEMENT_PUBLIC_KEY_HEADER_BYTES_V1);
+        for account in [account_i105_for_seed(seed), "operator@taira".to_owned()] {
+            let signed = sign_artifact(
+                &record,
+                &account,
+                &test_network_id(0x64),
+                &seed,
+                None,
+                1_700_000_000_124,
+                "nonce-public-key",
+            )
+            .expect("signed request");
+            let sent: Vec<&str> = signed
+                .headers
+                .iter()
+                .filter(|header| header.name == HEADER_PUBLIC_KEY)
+                .map(|header| header.value.as_str())
+                .collect();
+            assert_eq!(sent, [expected.as_str()], "{account}");
+        }
+        // A multisig account names no single signing key: the tool refuses to
+        // sign for it, so no request and no key header is produced.
+        let member = MultisigMember::new(test_key_pair(seed).public_key().clone(), 1)
+            .expect("multisig member");
+        let multisig = AccountAddress::from_account_id(&AccountId::new_multisig(
+            MultisigPolicy::new(1, vec![member]).expect("multisig policy"),
+        ))
+        .expect("multisig account address")
+        .to_i105()
+        .expect("multisig I105 account");
+        assert!(
+            sign_artifact(
+                &record,
+                &multisig,
+                &test_network_id(0x64),
+                &seed,
+                None,
+                1_700_000_000_124,
+                "nonce-public-key",
+            )
+            .is_err()
+        );
     }
     #[test]
     fn curl_output_contains_signed_headers_and_body() {
