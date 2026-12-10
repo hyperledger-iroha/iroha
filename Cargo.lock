@@ -5390,6 +5390,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_private_swap_math"
+version = "2.0.0-rc.2.0"
+
+[[package]]
 name = "iroha_process_bridge"
 version = "2.0.0-rc.2.0"
 dependencies = [

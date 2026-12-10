@@ -1,0 +1,228 @@
+# Private priced settlement (swap relation) — design record
+
+Status: design, not implemented in consensus. The exact arithmetic of this document is implemented
+and tested in `crates/iroha_private_swap_math` (`LadderV1`). Nothing here changes
+`AtomicPrivateSettlementV1`; the swap ships as successor types with new wire identifiers
+(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`).
+
+## 1. Purpose
+
+Payment versus payment between two currencies at a price, where neither currency leaves its
+issuer's private data space. The payer pays `x` of currency X inside data space A; the payee
+receives `y` of currency Y inside data space B; a liquidity provider (LP) holds notes in both and
+quotes from a discretized liquidity book. Observers and both committees learn that a swap against
+a named pool happened and which bins it crossed. They do not learn `x`, `y` or the reserves.
+
+The two legs are ordinary `AtomicPrivateSettlementV1` legs (same note relation, same proof). One
+additional proof, the **swap relation**, ties the two hidden amounts to the pool's committed state.
+
+## 2. Roles and flow
+
+| Role | Does | Learns |
+| --- | --- | --- |
+| Payer (data space A) | Builds leg A: slot 0 pays `x` to the LP's X authority; commits the order | its own amounts, the order |
+| LP | Builds leg B: slot 0 pays `y` to the payee; builds the swap proof | `x`, `y`, both slot-0 openings, its reserves |
+| Payee (data space B) | Receives the slot-0 note of leg B | `y` |
+| Committees A and B | Verify their leg's proof and the swap proof at Prepare | public statement only |
+| Sponsor | Registers the bundle | public statement only |
+
+1. The payer fixes the order `(pool, direction, amount_in = x, min_out, payee authority, expiry)`
+   and publishes only its commitment `order_cm` in the settlement intent.
+2. The payer builds leg A and gives the LP the opening of leg A's slot-0 note and of the order.
+3. The LP evaluates `LadderV1` on its current pool state, builds leg B paying `y`, and proves the
+   swap relation.
+4. Both committees verify their leg and the swap proof, and certify Prepare over the same swap
+   statement digest. Registration locks both note pools' heads and the swap pool's head.
+5. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
+
+## 3. Pool
+
+A pool is single-LP in this version: the reserves are the LP's own quoted inventory. The relation
+proves pricing against the committed book. It does not prove solvency or depth for later takers;
+delivery of each finalized trade is guaranteed by leg B, not by the book.
+
+**Configuration** (public, immutable per configuration revision; `config_digest` binds all of it):
+
+- `pool_id`; base and quote asset bindings (route, note pool id and governed asset commitment of
+  each side); `base_scale`, `quote_scale` in `0..=28`;
+- `fee_pips` in `0..1_000_000`; `bin_step` in `1..=100_000`; `first_bin_id`;
+- `depth` d with `bin_count = 2^d <= 64`; `max_visits` K in `1..=4` for the first profile;
+- rule identifier `LadderV1`.
+
+Bin of rank `r` has id `first_bin_id + r`, `|id| <= 200_000`. Its price in quote per base, as an
+integer at 28 decimals, is computed with the same geometric rule as the transparent pool.
+Let `D = 10^28`, `n = |id|`, `acc = (10^6 + step) * 10^22` and `power = D`. While `n > 0`,
+multiply `power = floor(power * acc / D)` when `n` is odd, then halve `n` rounding down.
+When the halved `n > 0`, square `acc = floor(acc * acc / D)`. Reject the bin if either
+multiplication produces a result above `20000 * D`. Use `P = power` for nonnegative ids
+and `P = floor(D² / power)` for negative ids. Both endpoints of a configured array must be valid.
+Every subsequent division uses this public integer price.
+
+**State** (the pool head): `(epoch, active_rank, root)`.
+
+- Leaf of rank r: `SHA-256("iroha:private-swap:bin-leaf:v1" ‖ reserve_base ‖ reserve_quote ‖ blind)`
+  with both reserves as `u128` big-endian atoms and a fresh secret 32-byte `blind` (94 bytes, two
+  compression blocks). A rewritten leaf takes a new blind.
+- Node: `SHA-256("iroha:private-swap:bin-node:v1" ‖ level ‖ left ‖ right)` (95 bytes, two blocks).
+- `root` is the top node. `active_rank` and `epoch` are public ledger fields.
+
+The LP may replace `(active_rank, root)` by a signed pool update with `epoch + 1` (deposits,
+withdrawals, re-centring). It needs no proof because the book is the LP's own; it takes the same
+head lock as a swap, so it cannot race a registered bundle.
+
+## 4. Rule `LadderV1`
+
+Both books move a base seller to lower prices and a quote seller to higher prices.
+LadderV1 compounds all input fees into the single LP’s inventory.
+
+Let `D = 10^28`, `M = 10^6`, `h = M - fee_pips`, `t_in = 10^(28 - s_in)`, `t_out = 10^(28 - s_out)`
+for the input and output asset scales. Amounts and reserves are atoms (`u128`).
+
+- Start at `active_rank`, always. Base input consumes the quote reserve and steps to `rank - 1`;
+  quote input consumes the base reserve and steps to `rank + 1`. Every rank exists, so there is no
+  search for an eligible bin; a bin with nothing to give is a visit that changes nothing.
+- Visit with remaining input `r` and reserves `R_in`, `R_out`:
+  - `N(g) = floor(g * t_in * h / M)`;
+  - `F(g) = floor(N(g) * P / (D * t_out))` for base input, `floor(N(g) * D / (P * t_out))` for
+    quote input;
+  - if `R_out > 0` and `F(r) > R_out`: `V = ceil(R_out * t_out * D / P)` for base input
+    (`ceil(R_out * t_out * P / D)` for quote input), `W = ceil(V * M / h)`,
+    `U = min(r, ceil(W / t_in))`; otherwise `U = r`;
+  - `Y = min(F(U), R_out)`;
+  - if `U > 0` and `Y > 0`: `R_in += U`, `R_out -= Y`, `r -= U`, output `+= Y`; otherwise nothing
+    changes. When `F(r) = R_out` exactly the inverse path is skipped, preserving the LadderV1 visit schedule. The transparent pool also uses the inverse on equality to find the least payable gross input.
+- Success: `r = 0` within K visits and inside the array, output `= y > 0`, `y >= min_out`,
+  `x > 0`. The new active rank is the rank of the last visit.
+
+Because `active_rank`, the direction and the configuration are public, the price of every visited
+bin and every divisor above is a public constant. The relation therefore multiplies and divides
+private values only by public constants: there is no product of two private values.
+
+### Public constants and witness widths
+
+For both signs, `price_numerator = P` and `price_scale = 28`. Price construction is public.
+The negative-id visit retains one `BinPrice` step. Its dividend is the publicly recomputed
+`floor(10^57 / power)` and its divisor is 10. This witnesses the final rounding to 28 places.
+Public constant generation checks the geometric power and the full reciprocal calculation.
+The final-digit witness alone does not prove either calculation.
+
+Writing `A` for available output atoms, the `OutputFromNet` pair is
+`(N * P, D * t_out)` for base input and `(N * 10^s_out, P)` for quote input.
+The inverse `NetForAvailable` pair is `(A * D * t_out, P)` for base input and
+`(A * P, 10^s_out)` for quote input. These cancel public powers of ten before emitting
+the witness. The numerator and divisor encodings therefore change along with the bin
+constants. Division kinds, rounding modes, step order, multiplicity, and published bit
+bounds remain the same. A verifier must derive these public operands from the configuration.
+
+## 5. Swap statement and relation
+
+**Public statement** (its digest is the proof's public input and is certified by both committees):
+protocol and profile identifiers, chain id, `pool_id`, `config_digest`, direction, the old head
+`(epoch, active_rank, root)`, the new `(active_rank', root')`, the slot-0 `(commitment, memo)`
+pair of the paying leg and of the delivering leg, `order_cm`, and the settlement intent digest.
+The number of visits `v = |active_rank' - active_rank| + 1 <= K` is public.
+
+The standalone APX1 profile represents the chain by its 32-byte genesis network identity.
+The public config supplied to verification must validate and reproduce `config_digest`.
+To compute it, hash the raw concatenation of ASCII `iroha:private-swap:config:v1`, the 32-byte
+pool id, the base binding, the quote binding, the two u8 scales, u32 fee, u32 step, i32 first bin
+id, u32 depth, u32 visit bound and ASCII `LadderV1`. Each binding consists of the u64 data
+space id, u32 lane id, 32-byte lane incarnation, 32-byte note pool id and 32-byte asset binding.
+All multi-byte integers in these frames are big-endian. The order hashes ASCII
+`iroha:private-swap:order:v1` followed by the seven fields in constraint 2, with a 32-byte pool
+id, one direction byte (1 for base input, 0 for quote input), two u128 amounts, a 32-byte
+authority, a u64 expiry and a 32-byte blind. Interior node levels use one byte, zero at the
+parent of a leaf. Digests retain all 256 SHA-256 bits.
+
+**Witness** (LP): both slot-0 note openings `(value, authority, rho, blinding)`; the order
+opening; for each of the `v` visits the old and new leaf openings and the authentication path;
+the quotients and remainders of every division.
+
+**Constraints:**
+
+1. The paying leg's slot-0 commitment opens to value `x` with the public memo; the delivering
+   leg's opens to `y` with its public memo. The frame is the note commitment's
+   (`ivm-private-note:commitment:v1`, 276 bytes).
+2. `order_cm` opens to `(pool_id, direction, amount_in, min_out, payee authority, expiry, blind)`
+   with `amount_in = x`, `y >= min_out`, and the delivering note's authority equal to the payee
+   authority.
+3. For visit `k < v` at rank `active_rank -/+ k`: the old leaf is in the current root; the visit
+   arithmetic of §4 holds, each division as `a = q*c + rem`, `0 <= rem < c`, with every digit
+   range-checked and tied to the note and leaf bytes; the new leaf, with the same path, gives the
+   next root. The first root is `root`, the last is `root'`.
+4. The remaining input is positive after every visit but the last and zero after the last; the
+   outputs sum to `y`; `x > 0`, `y > 0`.
+
+Binding argument: the swap proof and a leg proof open the same certified commitment, so different
+values would be two openings of one SHA-256 commitment. This needs knowledge soundness of the
+proofs (or the honest party's known opening), not bare existence.
+
+**What the proof does not establish:** that the LP funds leg B from a particular vault, the LP's
+solvency, or anything about the legs' other outputs. The payer's total debit (change and
+reimbursement) is governed by leg A, which the payer builds.
+
+## 6. Binding to the settlement
+
+- The settlement intent (the part of the manifest fixed before proving, which every leg proof
+  binds) gains a swap term: pool id, configuration digest, direction, the paying and delivering
+  leg ordinals, `order_cm`, and the pool's predecessor head. A leg proof made for a priced
+  settlement therefore cannot be reused in a bundle with the pricing requirement removed, and the
+  payer's leg is the payer's authorization of the order.
+- Post-proof artifacts (swap statement digest, swap proof digest) enter the certified manifest and
+  the receipt, not the bundle id.
+- Each committee verifies its own leg and the swap proof, and derives the slot-0 pairs in the swap
+  statement from the two leg statements. Both Prepare certificates bind the same swap statement.
+- Registration checks that the predecessor is the pool's current head and locks
+  `(pool_id, epoch, root)` together with the legs' note-pool heads. At most one successor per head.
+- Completion publishes both legs' deltas, the pool head `(epoch + 1, active_rank', root')` and one
+  receipt in one overlay. Abort or expiry releases exactly the registered locks.
+
+## 7. Leakage
+
+| Observer | Learns beyond the existing settlement |
+| --- | --- |
+| Public | pool, configuration, direction, that the two slot-0 outputs are the two sides of one swap, old and new active rank (so the price interval and the number of bins crossed), that the head changed |
+| Committees A, B | the same, plus the swap proof bytes |
+| Auditor of one leg | its leg in clear as today; with the public price interval it can bound the other amount |
+| LP | `x`, `y`, the order |
+
+Reserves and amounts are hidden from everyone but the LP. Crossing bins shows that the visited
+bins could not fill the order alone; it does not give the amount without the reserves. The claim
+is conditional on the proof system's zero-knowledge argument (§9).
+
+## 8. Completion without a sponsor option
+
+After registration no single party may hold a free option on a locked quote:
+
+- A Commit certificate for a registered bundle may be recorded on the global ledger by any
+  account, which pays its own carrier fee and can change nothing else.
+- When the last required Commit certificate is recorded at or before the expiry height, the same
+  transaction applies the settlement. There is no separate discretionary finalization.
+- No abort is accepted against a registered bundle before expiry. After expiry any account may
+  trigger the release of the exact locks.
+
+## 9. Proof profile
+
+- Substrate: `ProofManagedNoteStarkAdapterV1` (2^14 rows, blowup 8, 136 queries), a new adapter
+  with its own magic (`APX1`), transcript domains and relation descriptor. Quotient masking is
+  selected by the profile, not by the `APZ1` magic test in `aggregate_stark.rs`.
+- The standalone verifier derives the copy schedule and coefficients from the public configuration
+  and ranks. Sibling order is public at each level. Both forward evaluations and all inverse
+  divisions have fixed rows per visited rank, including visits that never enter the inverse path.
+  A nontrading visit preserves both reserves and the blind. A trading visit requires a different
+  blind. Uniform fresh blinding is a property of the prover's sampling.
+- Existing gadgets: SHA-256 frame hashing (68 rows per block), byte sums, private left/right
+  node selection. New gadget: multiplication of a byte vector by public constants with carries,
+  and comparison against a public constant.
+- Row estimate for K = 4, depth 6: two note openings 680; order opening about 340; per visit two
+  leaf hashes 272 and six levels of old and new node hash plus selection 2,016; arithmetic to be
+  measured. The estimate must be replaced by the built trace's row count before any claim.
+- Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
+  answers. The shared driver commits unsalted Merkle leaves. A programmable-oracle simulation
+  of the serialized Fiat–Shamir transcript remains open for this profile and for the leg proof.
+
+## 10. Not in this version
+
+Third-party liquidity (shares, fee growth, enforced custody); a hidden active bin or direction;
+minimum reserves, per-bin caps and impact caps; partial fills; more than one swap per bundle;
+swaps of more than K bins (rejected; the order is split by the payer).
