@@ -958,11 +958,11 @@ immediately.
 | `SignedTransaction` (`transaction/signed.rs`) | `authority_witness` | `AuthorityWitness` (section 5.2) | fourth, last | no (in the envelope hash) | section 5.3 | section 5.3 |
 | `SignedQuery` (`query/mod.rs`) | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.5) | after `payload` | no | section 5.5 | section 5.5 |
 | `SignedSealedTransactionCommitment` | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.6) | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
-| Oracle `Observation` (`oracle/mod.rs`); the same value is retained in `FeeEvidenceWindowProofV1` reference observations (`fee_evidence.rs`) and re-verified by Core (`isi/oracle.rs`), the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no (`HashOf<Observation>` covers it) | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error with "oracle provider key does not match the provider", without slashing; fee-evidence verifiers: "reference provider key does not match the provider" |
-| DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider" error |
-| `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch` (replaces `MissingIssuerSignatory`) |
-| `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch` (replaces `MissingVerifierSignatory`) |
-| `VpnSignedQuoteV1` (`soranet/vpn.rs`) | `operator_key` | `PublicKey` (Ed25519) | after `signature` | no | operator class single key (`MultisignatureOperator`); clear curve `0x01` (`NonEd25519Operator`); `AccountId::new(operator_key) == body.operator_account_id` (`OperatorKeyMismatch`, new); signature (existing) | `VpnQuoteSignatureError` |
+| Oracle `Observation` (`oracle/mod.rs`), verified by Core at submission (`isi/oracle.rs`); the copies that conversion attempts and allocations retain as reference observations are re-verified through `FeeEvidenceWindowProofV1::verify` (`fee_evidence.rs`) by the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no: the signature, `Observation::hash()` and `ReportEntry.observation_hash` cover `ObservationBody` only, and nothing covers the key | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error, "oracle providers must use single-signature controllers" for the class and "oracle provider key does not match the provider" for the binding, without slashing; fee-evidence verifiers: "reference provider has no single signing controller" and "reference provider key does not match the provider" |
+| DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider account controller" error |
+| `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch`, "ticket issuer key does not match the issuer", for the class and the binding (replaces `MissingIssuerSignatory`) |
+| `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch`, "relay bandwidth proof verifier key does not match the verifier", for the class and the binding (replaces `MissingVerifierSignatory`) |
+| `VpnSignedQuoteV1` (`soranet/vpn.rs`) | `operator_key` | `PublicKey` (Ed25519) | after `signature` | no | operator class single key (`MultisignatureOperator`); clear curve `0x01` (`NonEd25519Operator`); `AccountId::new(operator_key) == body.operator_account_id` (`OperatorKeyMismatch`, new); signature (existing) | `VpnQuoteSignatureError`; `OperatorKeyMismatch` reads "VPN quote operator key does not match the operator account" |
 | `AliasAttestation` (`alias/mod.rs`, verifier in Core `alias/mod.rs`) | `attester_key` | `PublicKey` | last, after `context` | no (preimage over record and attester unchanged) | alias and context (existing); attester class single key; `AccountId::new(attester_key) == attester`; signature | `AliasError::InvalidAttestation("attester key does not match the attester")` |
 | `MusubiNamespaceDelegationV1` (`musubi.rs`), `MusubiSeedIngressReceiptV1` and `MusubiProviderBundleVerificationAttestationV1` (`musubi/archive_validation.rs`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (payload signature domains unchanged) | approvals bounded, sorted, unique (existing); the approving account (delegation owner, ingress broker, the binding's completion signer) is single key and `signer_policy` absent, with exactly one approval and `AccountId::new(approval.public_key) == account`; or multisig and `signer_policy` present with `AccountId::new_multisig(policy) == account`, every approval key a member; protocol class refused; signatures; weight at least the threshold | the existing Musubi `ParseError` reasons, plus "Musubi approval policy does not bind the account" |
 | `MusubiPublicationRuntimeAuthorizationV1` (`iroha_musubi_service/src/lib.rs`; verified by `verify_with_clock_skew`, signed through `MusubiPublicationRuntimeAuthorizationSigningProviderV1`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (the payload signature domain `AUTH_DOMAIN_V1` is unchanged) | payload, clock, operation and request binding (existing); approvals bounded, sorted, unique (existing); the publisher is not protocol class and `signer_policy` is absent for a single-key publisher, present for a multisig one with `AccountId::new_multisig(policy) == publisher`; the approval geometry of the bound policy fits one bounded approval set (today `controller_fits_publication_approval_bound`, read from the ID); single key: exactly one approval and `AccountId::new(approval.public_key) == publisher`; multisig: every approval key a member of the policy; signatures; weight at least the threshold. The signer attaches `signer_policy`: absent for the software single-key signer, which binds its key with `AccountId::bind_signer_key`, and the publisher's policy for a multisig provider | the existing `MusubiPublicationRuntimeTransportErrorV1` codes (`MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED`, `MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH`, `MUSUBI_RUNTIME_AUTHORIZATION_SIGNATURE_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_THRESHOLD_UNMET`; at signing `MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED` and `MUSUBI_RUNTIME_SIGNER_MISMATCH`), plus `MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH` (new) for class, presence and binding |
@@ -982,6 +982,12 @@ immediately.
 | Iroha Connect approval | `account_public_key` | `PublicKey` | after `account_id` | **yes** | section 6.4 | section 6.4 |
 | KAGEMUSHA enrollment and account authorization | `account_public_key` | `PublicKey` (Ed25519) | after `account` | **yes** (originals digest) | section 6.5 | section 6.5 |
 | DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest compares the signers with the keys canonical auth verified (section 6.3), and has no policy source for a multisig owner authenticated by an off-chain signing key (open item 22) | section 7.1 |
+
+Only tests verify `TicketEnvelopeV1` and `AliasAttestation` signatures.
+Core's stream-ticket registration checks the commitment only (`streaming.rs`
+`register_stream_ticket`). `verify_alias_attestation` (Core `alias/mod.rs`) is
+`#[cfg(test)]`, and only tests construct `AliasService`. Their rows bind any
+verifier that is added.
 
 **Gateway Check rule.** At the cutover the stateless
 `StreamTokenGatewayCheckV1::validate_binding` keeps only
@@ -1940,7 +1946,10 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 
 Regenerate in the same change: `fixtures/account/address_vectors.json` (format
 version 2) and `multisig_wire_v1.json`, `offchain_signing_vectors.json`, SDK
-fixtures and bindings, `norito.md` where it shows account bytes, schema
+fixtures and bindings, the provider literals of `fixtures/oracle/` (the price
+and twitter-follow fixtures by the ignored `regenerate_follow_reference_fixtures`
+in `iroha_data_model/tests/oracle_reference_fixtures.rs`, the social-follow
+fixtures by hand), `norito.md` where it shows account bytes, schema
 identities and OpenAPI, the pinned baseline catalog, the pinned first-release
 history and its `history_sha256`, deployment genesis files and profile literals,
 Kotodama goldens and fixtures, the ABI hash goldens of section 6.6, the SCCP
@@ -1969,6 +1978,7 @@ phase 4 regenerates them (section 9.4):
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1 | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` | `tests/manual_frame_identity/query_time.rs` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs` | series step 2 | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
+| `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, first its `SubmitOracleObservation` and `OpenVpnLeaseEscrow` rows (later section 6.2 objects and the flip change more), and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests | series step 3 | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for both records |
 
 The defaults themselves are built from keys, so they take the build's layout:
 `pipeline::gas_tech_account()` (from `governance::bond_escrow_account()`),
@@ -2372,14 +2382,15 @@ definition, so no verifier gains a branch.
 
 | Record (State) | Account bytes under a signature or digest | After re-keying | Import |
 | --- | --- | --- | --- |
-| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained observations and allocations become predecessor evidence, with their keys re-derived. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), so windows ending at or below `H` are proved only with the archived release. Open item 16 |
-| `AliasAttestation` | attester and record | Not in State | Nothing to import: it lives in Torii's in-memory `AliasStorage` (Core `alias/mod.rs`). Alias bindings follow I4 |
+| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable. Every conversion attempt and allocation after `H` copies the retained reference observations of its binding's providers (`validation_fee_rewards.rs` `reference_observations`), and `FeeEvidenceWindowProofV1::verify` checks each copy's signature (`fee_evidence.rs` `verify_reference_observation`), so a re-keyed retained observation makes every window that holds such an attempt unprovable. A carried `provider_key` taken from the old single-key ID binds the new ID, but the signature still covers the old body | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained allocations become predecessor evidence. Proposed: the retained reference observations (the `Oracle/` rows) are not carried; the import deletes them, and `reference_minimum` yields no minimum until providers resubmit. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), and `fee_evidence_window_proof` reads every block from the opening checkpoint, so windows ending at or below `H` are proved only with the archived release, and a window that contains `H` by neither. Open item 16 |
+| `AliasAttestation` | attester and record | Not in State | Nothing to import: `AliasStorage` (Core `alias/mod.rs`) is in memory, and only tests construct it. Alias bindings follow I4 |
 | Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. Snapshot load recomputes each record's digest (`iroha_data_model` `musubi/archive_validation.rs`), and its live phase (`state/deserialize_world_musubi_live.rs`) verifies the signatures of the attestations at non-retired locations, as the instruction (`isi/musubi.rs`, through `isi/musubi/attestation_records.rs`) and the query (`isi/musubi/query_execution.rs`) do | Cannot be drained: nothing removes the rows. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. On Minamoto's build, rows need a provider owner, which only bootstrap configuration (`governance.sorafs_provider_owners`) or a provider-governance proposal sets, because `RegisterProviderOwner` is retired. Open item 16 |
 | Musubi seed-ingress receipts (`musubi_archives`, `staging_receipt`) | `publisher`, `ingress_broker` | Verifiable as used | The signature is checked only at registration. Later checks are on shape and on `publisher == registered_by`, which still hold once both fields are re-keyed by `R`. Carried |
 | Musubi namespace delegations | owner, delegate | Not in State | These are instruction arguments only |
 | Stream-token gateway policies (`smart_contract_state`, gateway scope: policy record, head, mutation chain) | `operators`, `observers`; `instruction_digest` covers the authority | Verifiable after re-derivation | Re-keyed. The policy, record and chain digests are recomputed in order. `instruction_digest` values are kept, because nothing recomputes them. `T` publishes the new policy digests, and `iroha_deploy` (`managed/service_policies.rs`) and every client that pins `expected_policy_digest` re-pin |
 | Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load verifies every receipt and checks that the finalization references held by nullifiers, outputs and the recipient index name an existing receipt by `bundle_id` and `receipt_digest` (`private_settlement/global_state.rs` `validate_private_settlement_persisted_state_v1`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are permanent, and predecessor evidence in a separate storage definition does not work: the references that load checks would no longer resolve. The recipient index's keys (`PrivacyRecipientIdV1`) and note commitments hold no account bytes. Open item 16 |
 | KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Snapshot load recomputes each row's account digests and compares them with the signed bodies (`iroha_core` `kagemusha_wallet_v1/storage.rs` `validate_snapshot`, `validate_row`), as `ledger.rs` does | No production path removes ledger rows, so under today's load validation any row at `H` blocks adoption, whatever is drained. Outstanding offline value must be unloaded before `H` in any case, and issuers re-issue credentials for the new IDs. Open item 16 |
+| VPN leases (`vpn_leases`, permanent) | the stored `VpnSignedQuoteV1` body's `client_account_id` and `operator_account_id` under the operator's signature; `lease_id` and `session_id` hash the client's ID (`derive_vpn_lease_id_v1`, `derive_vpn_session_id_v1`), and the custody account hashes the lease ID | Not verifiable. `put_vpn_lease` and snapshot load (`rebuild_vpn_lease_indexes`, called from `state/deserialize_world.rs`) re-check each lease's static quote and operator signature (`state/vpn_lease_validation.rs` `validate_vpn_lease_quote_projection`) | No production path removes rows, so under today's load validation any lease at `H` blocks adoption, whatever is drained. Open item 16 |
 | Asset-UID enrollments, multisig state, retail fees (`smart_contract_state`) | keys from the account's text digest or `HashOf<AccountId>`; no signature | Verifiable after re-derivation | Re-keyed, and their keys re-derived (`state/asset_uid_enrollment.rs` `validate_persistence` rebuilds them from the stored account) |
 | DA pin intents (`da_pin_intents_by_ticket`) | the `DaIngestAuthorizationV1` signing digest covers the owner | Not re-verified in State | Verified only when an intent enters a block (`da/mod.rs`). Carried re-keyed, with the stored signatures kept as predecessor evidence. Exported State no longer verifies them offline |
 | FASTPQ balance keys and transfer digests | `transfer_balance_key(asset, account)` | Not in State | Per-block proofs in Kura's sidecar are predecessor history |
@@ -2987,6 +2998,15 @@ Decided during implementation (2026-12-10), for owner review:
 - The C# SDK's hand encoders of `SignedQuery` and `SignedTransaction` gain the
   witnesses at series step 6, and its account encoding changes at the flip
   (sections 6.7 and 9.4).
+- Nothing covers an `Observation`'s carried `provider_key`, and nothing needs
+  to: only one key binds a provider, so a substituted key fails
+  `provider_key()` before any signature is read, and on submission the
+  provider is the transaction authority, whose signature covers the
+  instruction bytes (section 6.2).
+- The new binding errors read "ticket issuer key does not match the issuer",
+  "relay bandwidth proof verifier key does not match the verifier" and "VPN
+  quote operator key does not match the operator account". The ticket and
+  relay variants also report a multisig or protocol signer (section 6.2).
 
 Still open:
 
@@ -3123,10 +3143,12 @@ Still open:
     literals, so removal is the only rewrite available then.
 16. Stored records that stop verifying (section 9.3.4). Settled from the tree:
     what load and read verify for each class and which account bytes they
-    cover (the table in section 9.3.4). Musubi attestations and KAGEMUSHA
-    ledger rows are permanent; private-settlement predecessor evidence does
-    not work without changing load validation; KAGEMUSHA value must be unloaded
-    before `H` in any case. Reported, not re-read: `ActivatePrivateSettlementPoolV1`
+    cover (the table in section 9.3.4). Musubi attestations, KAGEMUSHA
+    ledger rows and VPN leases are permanent; private-settlement predecessor
+    evidence does not work without changing load validation; KAGEMUSHA value
+    must be unloaded before `H` in any case; retained oracle reference
+    observations are re-verified by every later window proof that copies
+    them, so the table proposes deleting them at import. Reported, not re-read: `ActivatePrivateSettlementPoolV1`
     needs genesis or `CanEnactGovernance` rather than a proposal, and
     `CanManageKagemushaWallet` is granted by an asset definition's owner, so
     both classes are reachable without Parliament.
@@ -3135,9 +3157,9 @@ Still open:
     `private_settlement_governance` (no pool implies no receipts),
     `private_settlement_staged_locks`, `governance_proposals`,
     `parliament_attempts`, the validation-fee registry parameter and any
-    `ValidationFeeRewards` keys, `kagemusha_wallet_ledger`, the retail DAY
-    identity rows, orderbook orders, `sorafs/repair/certificate` and pending
-    sealed commitments. Bound: at 2026-12-10T02:52Z Minamoto had 44 blocks
+    `ValidationFeeRewards` keys, `kagemusha_wallet_ledger`, `vpn_leases`, the
+    retail DAY identity rows, orderbook orders, `sorafs/repair/certificate`
+    and pending sealed commitments. Bound: at 2026-12-10T02:52Z Minamoto had 44 blocks
     and 54 approved transactions, so at most 54 signed inputs created any of
     these rows; Musubi rows can also come from bootstrap configuration.
     Decision needed for every class found non-empty: its remedy. The
