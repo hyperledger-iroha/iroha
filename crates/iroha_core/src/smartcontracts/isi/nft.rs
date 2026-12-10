@@ -550,6 +550,112 @@ pub mod isi {
                 "destination should own transferred nft"
             );
         }
+        fn median_ns(mut action: impl FnMut()) -> u128 {
+            action();
+            let mut samples = [0; 15];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                action();
+                *sample = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[7]
+        }
+        /// Unregister<Nft> and Unregister<Domain> pay a fixed fee, but each removed NFT and
+        /// domain visits every account's direct permissions and every role. Time them against
+        /// unrelated permission holders and roles that none of the removals touches.
+        /// (Unregister<AssetDefinition> needs a committed staking policy that this fixture
+        /// does not carry, so it is not timed here.)
+        #[test]
+        #[ignore = "manual permission cleanup cost measurement, run alone with --nocapture"]
+        fn permission_cleanup_costs() {
+            use iroha_executor_data_model::permission::nft::CanModifyNftMetadata;
+            let accounts: Vec<AccountId> = (0..100_000_u64)
+                .map(|i| {
+                    let mut seed = vec![7_u8; 32];
+                    seed[..8].copy_from_slice(&i.to_le_bytes());
+                    AccountId::new(
+                        KeyPair::from_seed(seed, Algorithm::Ed25519)
+                            .public_key()
+                            .clone(),
+                    )
+                })
+                .collect();
+            for (holders, roles, nfts) in [
+                (0, 0, 1),
+                (1_000, 0, 1),
+                (10_000, 0, 1),
+                (100_000, 0, 1),
+                (0, 10_000, 1),
+                (0, 100_000, 1),
+                (10_000, 0, 8),
+                (10_000, 0, 64),
+            ] {
+                let mut world = super::super::nft_account_fixture_world();
+                let unrelated = |i: usize| -> Permission {
+                    CanModifyNftMetadata {
+                        nft: format!("n{i}$elsewhere.universal").parse().expect("nft id"),
+                    }
+                    .into()
+                };
+                for (i, holder) in accounts.iter().take(holders).enumerate() {
+                    world
+                        .account_permissions
+                        .insert(holder.clone(), [unrelated(i)].into_iter().collect());
+                }
+                for i in 0..roles {
+                    let id: RoleId = format!("r{i}").parse().expect("role id");
+                    let mut row = Role::new(id.clone(), ALICE_ID.clone())
+                        .add_permission(unrelated(i))
+                        .build(&ALICE_ID);
+                    row.ensure_permission_epochs(1);
+                    world.roles.insert(id, row);
+                }
+                let state = State::new(
+                    world,
+                    Kura::blank_kura_for_testing(),
+                    LiveQueryStore::start_test(),
+                );
+                let block = new_dummy_block();
+                let mut state_block = state.block(block.as_ref().header());
+                let mut stx = state_block.transaction();
+                let cost: DomainId = DomainId::try_new("cost", "universal").expect("domain id");
+                Register::domain(Domain::new(cost.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .expect("register domain");
+                let one: NftId = "one$cost.universal".parse().expect("nft id");
+                let nft = median_ns(|| {
+                    Register::nft(Nft::new(one.clone(), Metadata::default()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("register nft");
+                    Unregister::nft(one.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("unregister nft");
+                });
+                let removed: DomainId =
+                    DomainId::try_new("removed", "universal").expect("domain id");
+                let domain = median_ns(|| {
+                    Register::domain(Domain::new(removed.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("register domain");
+                    for j in 0..nfts {
+                        Register::nft(Nft::new(
+                            format!("m{j}$removed.universal").parse().expect("nft id"),
+                            Metadata::default(),
+                        ))
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("register nft");
+                    }
+                    Unregister::domain(removed.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("unregister domain");
+                });
+                assert_eq!(stx.world.account_permissions.iter().count(), holders);
+                println!(
+                    "holders={holders} roles={roles} nfts_in_domain={nfts} register_unregister_nft_ns={nft} register_fill_unregister_domain_ns={domain}"
+                );
+            }
+        }
     }
 }
 /// NFT-related query implementations.
