@@ -6500,7 +6500,10 @@ pub mod tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         );
         builder = builder.with_instructions([Log::new(Level::INFO, "multisig ok".into())]);
-        let tx = builder.sign_multisig([member_ed.private_key(), member_secp.private_key()]);
+        let tx = builder.sign_multisig_with_policy(
+            &policy,
+            [member_ed.private_key(), member_secp.private_key()],
+        );
         let wire = iroha_version::codec::EncodeVersioned::encode_versioned(&tx);
         let decoded = DecodedVersionedSignedTransaction::decode_versioned(&wire).unwrap();
         assert_eq!(
@@ -6574,7 +6577,7 @@ pub mod tests {
             MultisigMember::new(other.public_key().clone(), 1).expect("member"),
         ];
         let policy = MultisigPolicy::new(2, members).expect("policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         let mut builder = TransactionBuilder::new(
             test_network_id(),
             authority.clone(),
@@ -6582,7 +6585,7 @@ pub mod tests {
         );
         builder = builder
             .with_instructions([Log::new(Level::INFO, "insufficient multisig weight".into())]);
-        let tx = builder.sign_multisig([signer.private_key()]);
+        let tx = builder.sign_multisig_with_policy(&policy, [signer.private_key()]);
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
@@ -7895,7 +7898,7 @@ pub mod tests {
         let member = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
         let members = vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")];
         let policy = MultisigPolicy::new(1, members).expect("policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         let mut builder = TransactionBuilder::new(
             test_network_id(),
             authority,
@@ -7905,7 +7908,7 @@ pub mod tests {
             Level::INFO,
             "multisig disallowed algorithm".into(),
         )]);
-        let tx = builder.sign_multisig(vec![member.private_key()]);
+        let tx = builder.sign_multisig_with_policy(&policy, vec![member.private_key()]);
         let limits = TransactionParameters::default();
         let crypto_cfg =
             iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
@@ -7950,8 +7953,8 @@ pub mod tests {
             ],
         )
         .expect("policy");
-        let multisig =
-            build(AccountId::new_multisig(policy)).sign_multisig(vec![ed25519.private_key()]);
+        let multisig = build(AccountId::new_multisig(policy.clone()))
+            .sign_multisig_with_policy(&policy, vec![ed25519.private_key()]);
         let both = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1])
             .expect("policy");
         let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).expect("policy");
@@ -8004,7 +8007,7 @@ pub mod tests {
             MultisigMember::new(member_b.public_key().clone(), 1).expect("member b"),
         ];
         let policy = MultisigPolicy::new(2, members).expect("policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         let mut builder = TransactionBuilder::new(
             test_network_id(),
             authority,
@@ -8012,7 +8015,7 @@ pub mod tests {
         );
         builder = builder
             .with_instructions([Log::new(Level::INFO, "multisig insufficient weight".into())]);
-        let tx = builder.sign_multisig(vec![member_a.private_key()]);
+        let tx = builder.sign_multisig_with_policy(&policy, vec![member_a.private_key()]);
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
@@ -8038,7 +8041,7 @@ pub mod tests {
             .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).expect("member"))
             .collect();
         let policy = MultisigPolicy::new(1, members).expect("policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         // Three distinct, correctly ordered signatures reach the two-signature limit.
         let tx = TransactionBuilder::new(
             test_network_id(),
@@ -8046,7 +8049,7 @@ pub mod tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([Log::new(Level::INFO, "multisig too many signatures".into())])
-        .sign_multisig(signers.iter().map(KeyPair::private_key));
+        .sign_multisig_with_policy(&policy, signers.iter().map(KeyPair::private_key));
         let defaults = TransactionParameters::default();
         let limits = TransactionParameters::with_max_signatures(
             nonzero!(2_u64),
@@ -8652,7 +8655,9 @@ pub mod tests {
         .with_metadata(metadata);
         let signature = Signature::try_new(keypair.private_key(), &builder.payload_hash_bytes())
             .expect("fixture signature");
-        let signed = builder.build_with_signature(signature);
+        let signed = builder
+            .try_build_with_signature(signature, keypair.public_key())
+            .expect("the fixture key controls its account");
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
         let crypto = transaction_fixture_policy();
         let now = signed.creation_time();

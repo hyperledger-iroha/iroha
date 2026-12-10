@@ -424,7 +424,11 @@ mod tests {
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([load.clone()])
-        .build_with_signature(iroha_crypto::Signature::from_bytes(&[0; 64]));
+        .try_build_with_signature(
+            iroha_crypto::Signature::from_bytes(&[0; 64]),
+            ALICE_KEYPAIR.public_key(),
+        )
+        .expect("Alice's key controls her account");
         assert!(forged.verify_signature().is_err());
         let foreign = TransactionBuilder::new(
             iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(

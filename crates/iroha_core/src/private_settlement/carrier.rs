@@ -423,15 +423,14 @@ mod tests {
                 )
             })
             .collect();
-        let sponsor = AccountId::new_multisig(
-            MultisigPolicy::new(
-                u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap(),
-                keys.iter()
-                    .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
-                    .collect(),
-            )
-            .unwrap(),
-        );
+        let policy = MultisigPolicy::new(
+            u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap(),
+            keys.iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let sponsor = AccountId::new_multisig(policy.clone());
         let mut manifest = bundle.manifest;
         manifest.sponsor = sponsor.clone();
         manifest.bundle_id = manifest.computed_bundle_id().unwrap();
@@ -448,7 +447,10 @@ mod tests {
                 manifest.clone(),
                 PrivateSettlementAbortReasonV1::Expired,
             )])
-            .sign_multisig(keys[..count].iter().map(iroha_crypto::KeyPair::private_key));
+            .sign_multisig_with_policy(
+                &policy,
+                keys[..count].iter().map(iroha_crypto::KeyPair::private_key),
+            );
             signed.verify_signature().unwrap();
             assert_eq!(signed.signature_count(), count);
             assert_eq!(

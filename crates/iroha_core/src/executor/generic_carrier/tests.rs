@@ -104,7 +104,9 @@ fn valid_signature_cannot_authorize_retired_fee_metadata() {
     // The external-signature constructor deliberately leaves admission to its caller.
     let signature =
         iroha_crypto::Signature::new(ALICE_KEYPAIR.private_key(), builder.payload_hash().as_ref());
-    let original = builder.build_with_signature(signature);
+    let original = builder
+        .try_build_with_signature(signature, ALICE_KEYPAIR.public_key())
+        .expect("Alice's key controls her account");
     let hash = iroha_crypto::HashOf::try_new(original.payload()).unwrap();
     iroha_crypto::verify_signature_borrowed(
         &original.signature().0,

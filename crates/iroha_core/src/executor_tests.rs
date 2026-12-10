@@ -13021,7 +13021,7 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
     let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
         .expect("valid member");
     let policy = iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy");
-    let multisig_id = AccountId::new_multisig(policy);
+    let multisig_id = AccountId::new_multisig(policy.clone());
     let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
     let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
     let world = World::with([domain], [multisig_account], []);
@@ -13045,7 +13045,7 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_executable(Executable::Instructions(instructions.into()))
-    .sign_multisig([signer.private_key()]);
+    .sign_multisig_with_policy(&policy, [signer.private_key()]);
     tx.verify_signature()
         .expect("direct-signing rejection must use a valid multisig signature bundle");
     let executor = super::Executor::Initial;

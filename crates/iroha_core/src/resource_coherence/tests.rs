@@ -764,15 +764,14 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     let keys: Vec<_> = (0..3)
         .map(|i| KeyPair::from_seed(vec![0x72 + i; 32], Algorithm::Ed25519))
         .collect();
-    let sponsor = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            keys.iter()
-                .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
-                .collect(),
-        )
-        .unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let sponsor = AccountId::new_multisig(policy.clone());
     let mut manifest = bundle.manifest;
     manifest.sponsor = sponsor.clone();
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
@@ -785,7 +784,10 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         manifest,
         PrivateSettlementAbortReasonV1::Expired,
     )])
-    .sign_multisig(keys[..2].iter().map(iroha_crypto::KeyPair::private_key));
+    .sign_multisig_with_policy(
+        &policy,
+        keys[..2].iter().map(iroha_crypto::KeyPair::private_key),
+    );
     cleanup.verify_signature().unwrap();
     assert_eq!(cleanup.signature_count(), 2);
     let update = chain.sign(
