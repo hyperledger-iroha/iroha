@@ -73,7 +73,7 @@ public final class NoritoCodecAdapterTests {
     javaCodecEncodesMultisigAuthority();
     javaCodecVerifiesExactMultisigProposeExecutable();
     javaCodecEncodesMultisigSignatures();
-    javaCodecRoundTripsSecp256k1AndBlsMultisigSignatures();
+    javaCodecRoundTripsMultisigSignaturesOfEveryCompactCurve();
     javaCodecRejectsMalformedSignedTransactions();
     javaCodecEncodesNetworkIdLayout();
     rejectsLegacyChainIdArchive();
@@ -540,12 +540,13 @@ public final class NoritoCodecAdapterTests {
   }
 
   /**
-   * Multisig signers of every curve the compact public-key payload encodes are accepted with Rust's
-   * algorithm tags (secp256k1 = 1, BLS normal = 2, BLS small = 3) and survive a signed-transaction
-   * round trip. Java used to refuse curves 0x03 to 0x05 here, including when decoding a
-   * transaction that carried them.
+   * Multisig signers of every curve beyond Ed25519 and ML-DSA-65 are accepted with Rust's algorithm
+   * tags (crates/iroha_crypto/src/algorithm.rs: secp256k1 = 1, BLS normal = 2, BLS small = 3,
+   * ML-DSA-87 = 11, Aigis-Sig2-SM3 = 12) and survive a signed-transaction round trip. Java used to
+   * refuse curves 0x03 to 0x05, 0x10 and 0x11 here, including when decoding a transaction that
+   * carried them. An unassigned tag is refused.
    */
-  private static void javaCodecRoundTripsSecp256k1AndBlsMultisigSignatures()
+  private static void javaCodecRoundTripsMultisigSignaturesOfEveryCompactCurve()
       throws NoritoException {
     final TransactionPayload payload =
         TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
@@ -556,7 +557,14 @@ public final class NoritoCodecAdapterTests {
             .build();
     final NoritoJavaCodecAdapter adapter = new NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT);
     final byte[] encodedPayload = adapter.encodeTransaction(payload);
-    final int[][] curves = {{0x04, 1, 33, 64}, {0x03, 2, 48, 96}, {0x05, 3, 96, 48}};
+    // {curve id, algorithm tag, public-key bytes, signature bytes}
+    final int[][] curves = {
+      {0x04, 1, 33, 64},
+      {0x03, 2, 48, 96},
+      {0x05, 3, 96, 48},
+      {0x10, 11, 2_592, 4_627},
+      {0x11, 12, 1_312, 2_445},
+    };
     final List<MultisigSignature> signatures = new java.util.ArrayList<>();
     for (final int[] curve : curves) {
       final MultisigSignature signature =
@@ -603,7 +611,31 @@ public final class NoritoCodecAdapterTests {
     assert Arrays.equals(
             encodedSigned,
             SignedTransactionEncoder.encode(SignedTransactionEncoder.decode(encodedSigned)))
-        : "Decoded secp256k1/BLS multisig transaction must re-encode canonically";
+        : "Decoded multisig transaction must re-encode canonically";
+
+    for (final int unassignedCurve : new int[] {0x06, 0x09, 0x12}) {
+      boolean refused = false;
+      try {
+        MultisigSignature.fromCurveId(unassignedCurve, fill(0x21, 32), fill(0x22, 64));
+      } catch (final IllegalArgumentException expected) {
+        refused = true;
+      }
+      assert refused : "curve " + unassignedCurve + " has no algorithm tag and must be refused";
+    }
+    final MultisigSignature aigis = signatures.get(signatures.size() - 1);
+    final byte[] aigisPayload = aigis.publicKeyNoritoPayload();
+    final byte[] unassignedPayload = Arrays.copyOf(aigisPayload, aigisPayload.length);
+    unassignedPayload[0] = 13;
+    assert PublicKeyCodec.decodeCompactPublicKeyPayload(unassignedPayload) == null
+        : "algorithm tag 13 is unassigned and must not decode";
+    final byte[] encodedAigisPayload = encodeByteVector(aigisPayload);
+    final byte[] encodedUnassignedPayload = encodeByteVector(unassignedPayload);
+    final byte[] unassignedTag = Arrays.copyOf(encodedSigned, encodedSigned.length);
+    final int aigisOffset = indexOf(unassignedTag, encodedAigisPayload);
+    assert aigisOffset >= 0 : "Encoded Aigis multisig key must be present";
+    System.arraycopy(
+        encodedUnassignedPayload, 0, unassignedTag, aigisOffset, encodedUnassignedPayload.length);
+    expectNoritoFailure(() -> SignedTransactionEncoder.decode(unassignedTag));
   }
 
   private static void javaCodecRejectsMalformedSignedTransactions() throws NoritoException {

@@ -60,8 +60,6 @@ public final class MultisigSignature {
     Objects.requireNonNull(publicKey, "publicKey");
     // The compact public-key payload owns the curve-id to algorithm-tag mapping, so a signer is
     // accepted exactly when its key can be encoded and decoded.
-    // TODO: ML-DSA-87 (0x10) and Aigis-Sig2-SM3 (0x11) signers need their compact tags (11, 12)
-    // in PublicKeyCodec first; until then they are refused as unsupported curves.
     final int algorithmTag = PublicKeyCodec.compactPublicKeyPayload(curveId, publicKey)[0] & 0xFF;
     return new MultisigSignature(curveId, algorithmTag, publicKey, signature);
   }
