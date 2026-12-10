@@ -12978,6 +12978,28 @@ fn bench_profile_runs_without_logger() {
         .expect("bench profile should execute without logger");
 }
 #[test]
+fn stream_token_reputation_exemption_reads_a_single_key_ed25519_authority() {
+    let ed25519 = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    assert!(super::Executor::is_single_ed25519_authority(
+        &AccountId::new(ed25519.public_key().clone())
+    ));
+    let secp256k1 = checked_keypair_with_algorithm(Algorithm::Secp256k1);
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new(secp256k1.public_key().clone())
+    ));
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(ed25519.public_key().clone(), 1)
+                .expect("member"),
+        ],
+    )
+    .expect("1-of-1 policy");
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new_multisig(policy)
+    ));
+}
+#[test]
 fn multisig_account_direct_signing_is_rejected() {
     assert_multisig_direct_signed_transaction_is_rejected(Vec::new());
 }

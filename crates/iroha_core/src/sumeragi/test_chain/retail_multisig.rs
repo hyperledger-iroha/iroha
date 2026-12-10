@@ -573,7 +573,7 @@ pub fn native_retail_multisig_transfer_fixture() -> NativeRetailMultisigTransfer
         .view()
         .world()
         .accounts_iter()
-        .find(|a| a.id().multisig_policy().is_some())
+        .find(|a| a.id().class() == iroha_data_model::account::AccountClass::Multisig)
         .unwrap()
         .id()
         .clone();

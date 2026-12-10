@@ -43,7 +43,7 @@ use iroha_crypto::{Hash, HashOf, KeyPair, MerkleTree, PublicKey};
 use iroha_data_model::block::consensus::ValidatorIndex;
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId, rekey::AccountAlias},
+    account::{AccountId, rekey::AccountAlias},
     asset::{AssetDefinitionAlias, AssetDefinitionId},
     block::*,
     confidential::ConfidentialFeatureDigest,
@@ -5656,12 +5656,8 @@ pub(crate) mod valid {
                 bundle,
                 commitments,
                 *state.network_id(),
-                |account| {
-                    world
-                        .accounts()
-                        .get(account)
-                        .map(|_| account.controller().clone())
-                },
+                |account| world.accounts().get(account).is_some(),
+                |account| world.account_controller(account).cloned(),
             )?;
             let admission_policy = world
                 .parameters()
@@ -6268,16 +6264,26 @@ pub(crate) mod valid {
             let mut items_normal: Vec<BlsItem> = Vec::new();
             let mut items_small: Vec<BlsItem> = Vec::new();
             for (idx, (tx, prepared)) in signed_txs.iter().zip(prepared_txs.iter()).enumerate() {
-                let AccountController::Single(signatory) = tx.authority().controller() else {
-                    continue;
-                };
-                let Ok((algorithm, pk_bytes)) = signatory.try_to_bytes() else {
+                // The signer key is the authority's bound single-key witness
+                // (`specs/account_id_commitment.md` section 5.2). Only a BLS witness is
+                // decoded, which costs one key decode per BLS transaction that reading the
+                // key embedded in the authority did not; a key that does not decode leaves
+                // the transaction to ordinary verification, as a malformed key did.
+                let witness = tx.authority_witness();
+                let iroha_data_model::account::AuthorityWitnessRef::Single {
+                    algorithm,
+                    key: pk_bytes,
+                } = witness
+                else {
                     continue;
                 };
                 let small = match algorithm {
                     iroha_crypto::Algorithm::BlsNormal => false,
                     iroha_crypto::Algorithm::BlsSmall => true,
                     _ => continue,
+                };
+                let Ok(signatory) = witness.single_public_key() else {
+                    continue;
                 };
                 let h = prepared.metadata.payload_hash;
                 let mut msg = [0_u8; 32];
@@ -6288,7 +6294,7 @@ pub(crate) mod valid {
                     if let Some(pop_bytes) =
                         bls_small_pop_from_metadata(tx.metadata(), &BLS_POP_SMALL_KEY)
                     {
-                        if iroha_crypto::bls_small_pop_verify(signatory, &pop_bytes).is_ok() {
+                        if iroha_crypto::bls_small_pop_verify(&signatory, &pop_bytes).is_ok() {
                             pop = Some(pop_bytes);
                         } else {
                             all_small_have_pop = false;
@@ -6297,7 +6303,7 @@ pub(crate) mod valid {
                         all_small_have_pop = false;
                     }
                 } else if let Some(pop_bytes) = bls_pop_from_metadata(tx.metadata(), &BLS_POP_KEY) {
-                    if iroha_crypto::bls_normal_pop_verify(signatory, &pop_bytes).is_ok() {
+                    if iroha_crypto::bls_normal_pop_verify(&signatory, &pop_bytes).is_ok() {
                         pop = Some(pop_bytes);
                     } else {
                         all_normal_have_pop = false;
@@ -6307,7 +6313,7 @@ pub(crate) mod valid {
                 }
                 let item = BlsItem {
                     idx,
-                    pk: signatory.clone(),
+                    pk: signatory,
                     pk_bytes: pk_bytes.to_vec(),
                     pop,
                     msg,

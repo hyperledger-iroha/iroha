@@ -5,26 +5,52 @@ use crate::execution_attempt::{ExecutionAttemptError, norito_decode_attempt_erro
 use crate::runtime::generic_carriers::{admission, execution};
 
 /// Verify the borrowed ordinary signed intent, without importing a query-only frame profile.
+///
+/// The signer key is the transaction's bound single-key witness
+/// (`specs/account_id_commitment.md` sections 5.2 and 5.3): the authority is single key, the
+/// witness is a single key that binds it, and no multisig bundle is attached. The witness is
+/// decoded into a key only after the payload hash, so this costs one key decode that reading the
+/// key embedded in the authority did not; a key this build does not implement defers exactly as
+/// its signature verification did.
 fn verify_source_signature(
     signed: &SignedTransaction,
 ) -> Result<(), ExecutionAttemptError<ValidationFail>> {
     let rejected =
         || ValidationFail::NotPermitted("carrier requires its original ordinary signature".into());
+    let deferred = |original: iroha_crypto::UnsupportedImplementation| {
+        ExecutionAttemptError::<ValidationFail>::Deferred(
+            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+        )
+    };
     signed
         .payload()
         .validate_fee_payment_intent()
         .map_err(|_| rejected())?;
-    let signatory = signed.authority().try_signatory().ok_or_else(rejected)?;
-    if signed.multisig_signatures().is_some() {
+    let witness = signed.authority_witness();
+    if signed.authority().class() != iroha_data_model::account::AccountClass::SingleKey
+        || !matches!(
+            witness,
+            iroha_data_model::account::AuthorityWitnessRef::Single { .. }
+        )
+        || signed.multisig_signatures().is_some()
+        || !witness.binds(signed.authority())
+    {
         return Err(rejected().into());
     }
     let hash = iroha_crypto::HashOf::try_new(signed.payload())
         .map_err(|original| norito_decode_attempt_error(original, |_| rejected()))?;
-    iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, hash.as_ref())
+    let signatory = witness.single_public_key().map_err(|error| match error {
+        iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
+            deferred(original)
+        }
+        iroha_data_model::account::WitnessKeyError::NotSingleKey
+        | iroha_data_model::account::WitnessKeyError::MalformedKey { .. } => {
+            ExecutionAttemptError::Rejected(rejected())
+        }
+    })?;
+    iroha_crypto::verify_signature_borrowed(&signed.signature().0, &signatory, hash.as_ref())
         .map_err(|error| match error.unsupported_implementation() {
-            Some(original) => ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
-            ),
+            Some(original) => deferred(original),
             None => ExecutionAttemptError::Rejected(rejected()),
         })
 }

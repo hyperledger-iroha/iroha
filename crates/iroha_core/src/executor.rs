@@ -6445,6 +6445,11 @@ impl Executor {
         origin.validate().ok()?;
         Some(origin)
     }
+    /// Whether `authority` is a single-key Ed25519 account, read from its class and clear curve
+    /// without reading a key.
+    fn is_single_ed25519_authority(authority: &AccountId) -> bool {
+        authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
+    }
     /// Bind only the sole exact external stream-token reputation append, including all signed fields.
     pub(crate) fn direct_stream_token_reputation_payload(
         state_transaction: &StateTransaction<'_, '_>,
@@ -6464,10 +6469,7 @@ impl Executor {
                 .is::<AppendSorafsStreamTokenReputationJournalEntry>()
             || transaction.network_id() != Some(state_transaction.network_id())
             || transaction.multisig_signatures().is_some()
-            || transaction
-                .authority()
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != iroha_crypto::Algorithm::Ed25519)
+            || !Self::is_single_ed25519_authority(transaction.authority())
             || state_transaction.current_network_entrypoint_hash
                 != Some(transaction.hash_as_entrypoint())
             || state_transaction.tx_call_hash
@@ -8009,7 +8011,7 @@ impl Executor {
         // inner instructions execute separately under the multisig account.
         {
             if let Ok(account) = state_transaction.world.account(authority)
-                && account.id().controller().multisig_policy().is_some()
+                && account.id().class() == iroha_data_model::account::AccountClass::Multisig
             {
                 #[cfg(feature = "telemetry")]
                 crate::telemetry::record_social_rejection(
