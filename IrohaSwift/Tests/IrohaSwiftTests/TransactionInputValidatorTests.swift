@@ -290,10 +290,10 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testValidatePreservesTairaAuthorityAndDestinationDiscriminants() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB1))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB1), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let destination = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB2))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xB2), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
 
         let ids = try TransactionInputValidator.validate(
@@ -313,10 +313,10 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     func testTransferRejectsCrossChainAuthorityAndDestination() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC1))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC1), algorithm: "ed25519")
             .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let destination = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC2))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0xC2), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
 
         XCTAssertThrowsError(

@@ -26,7 +26,7 @@ final class AliasSetupV1Tests: XCTestCase {
 
     func testAliasPlanBodiesRejectRetiredChainAliasesAndNonCanonicalNetworkIds() throws {
         let authority = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x18))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x18), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let anchor = try AliasPlanAnchorV1(
             blockHeight: 1,
@@ -123,7 +123,7 @@ final class AliasSetupV1Tests: XCTestCase {
 
     func testAccountAliasIntentPreservesTairaTargetAccount() throws {
         let target = try AccountAddress
-            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x17))
+            .fromAccount(publicKey: validEd25519PublicKey(seed: 0x17), algorithm: "ed25519")
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let intent = try AliasAccountIntentV1(
             alias: ResolvedAccountAliasV1(

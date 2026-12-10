@@ -1009,7 +1009,10 @@ final class ToriiCollectionClientTests: XCTestCase {
 
     func testAccountScopedCollectionsEncodeTheAccountPath() async throws {
         let taira = try AccountAddress
-            .fromAccount(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x61, count: 32)).publicKey)
+            .fromAccount(
+                publicKey: Keypair(privateKeyBytes: Data(repeating: 0x61, count: 32)).publicKey,
+                algorithm: "ed25519"
+            )
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let paths = NSLock()
         var seen: [String] = []
