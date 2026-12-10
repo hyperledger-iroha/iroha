@@ -851,3 +851,52 @@ def test_generic_multisig_proposal_is_not_inherited_by_first_release_sdk() -> No
     assert not hasattr(ToriiClient, "propose_multisig")
     assert not hasattr(client, "propose_multisig")
     assert not hasattr(client, "multisig_instruction_b64")
+
+
+_ORDER_KEY = bytes.fromhex("68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f96")
+_ORDER_SHORT = bytes([7]) * 31
+_ORDER_SINGLE = bytes((0x02, 0x00, 0x01, 0x20)) + _ORDER_KEY
+
+
+@pytest.mark.parametrize(
+    ("canonical", "python_message", "rust_message"),
+    [
+        (bytes((0x02, 0x00, 0x63)), "unknown curve id: 99", "unknown curve identifier: 99"),
+        (bytes((0x02, 0x00, 0x63, 0x20)) + _ORDER_KEY + b"\x00", "unknown curve id: 99",
+         "unknown curve identifier: 99"),
+        (bytes((0x02, 0x00, 0x01, 0x1F)) + _ORDER_SHORT + b"\x00", "invalid public key payload",
+         "invalid public key payload"),
+        (bytes((0x02, 0x38, 0x01, 0x20)) + _ORDER_KEY, "unknown controller payload tag: 56",
+         "unknown controller payload tag: 56"),
+        (_ORDER_SINGLE + b"\x00", "unexpected trailing bytes", "unexpected trailing bytes"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT + bytes((0x01, 0x00)),
+         "invalid multisig account width", "invalid length for address payload"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 0, 0, 0x20)) + _ORDER_KEY
+         + bytes((0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT,
+         "member weight must be a positive u16", "member weight must be at least 1"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 1, 0x01, 0, 0, 0, 0x1F)) + _ORDER_SHORT,
+         "invalid public key payload", "invalid public key payload"),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 0, 0)), "must contain 1..65535 complete members",
+         "requires at least one member"),
+        (bytes((0x38,)) + _ORDER_SINGLE[1:], "unknown address class: 3", "unknown address class: 3"),
+        (bytes((0x19,)) + _ORDER_SINGLE[1:], "extension flag", "extension flag"),
+    ],
+    ids=[
+        "curve-before-length", "curve-before-trailing", "key-before-trailing", "unknown-tag",
+        "trailing", "member-walk-before-keys", "key-then-weight-per-member", "key-before-weight",
+        "policy-before-trailing", "header-class-first", "header-extension-flag-first",
+    ],
+)
+def test_canonical_decoder_reports_the_fault_rust_reports_first(canonical, python_message, rust_message):
+    """Each input carries two faults; Python reports the one Rust's decoder reports first.
+
+    Rust's ``AccountAddress::from_canonical_bytes`` checks the header's extension flag,
+    class, version and normalization in that order, then (``decode::controller``)
+    checks a curve as it reads it, walks every multisig member before any key, checks
+    each member's key and then its weight, then the policy, and reports trailing bytes
+    last.
+    """
+    with pytest.raises(ValueError, match=rust_message):
+        address_module.require_account_codec_v1()._validate_account_address_v1(canonical)
+    with pytest.raises(AccountAddressError, match=python_message):
+        AccountAddress.from_canonical_bytes(canonical)

@@ -152,16 +152,17 @@ class AddressHeader:
         class_bits = (byte >> 3) & 0b11
         norm_version = (byte >> 1) & 0b11
         ext_flag = bool(byte & 0b1)
+        # Rust's AddressHeader::decode order: extension flag, class, version, normalization.
         if ext_flag:
             raise AccountAddressError("address header reserves extension flag but it was set")
-        if version != HEADER_VERSION_V1:
-            raise AccountAddressError(f"unsupported address header version: {version}")
-        if norm_version != HEADER_NORM_VERSION_V1:
-            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
         try:
             class_ = AddressClass(class_bits)
         except ValueError as exc:
             raise AccountAddressError(f"unknown address class: {class_bits}") from exc
+        if version != HEADER_VERSION_V1:
+            raise AccountAddressError(f"unsupported address header version: {version}")
+        if norm_version != HEADER_NORM_VERSION_V1:
+            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
         return cls.new(version, class_, norm_version)
 
 
@@ -325,9 +326,10 @@ class MultisigMember:
         if not 1 <= memoryview(self.public_key).nbytes <= 65535:
             raise AccountAddressError("public key length must fit a positive u16")
         object.__setattr__(self, "public_key", bytes(self.public_key))
+        # Rust checks a member's key before its weight.
+        ControllerPayload(0 if len(self.public_key) <= 255 else 2, self.curve, self.public_key)
         if isinstance(self.weight, bool) or not isinstance(self.weight, int) or not 1 <= self.weight <= 65535:
             raise AccountAddressError("multisig member weight must be a positive u16")
-        ControllerPayload(0 if len(self.public_key) <= 255 else 2, self.curve, self.public_key)
 
 
 @dataclass(frozen=True)
@@ -422,12 +424,15 @@ class AccountAddress:
         if not payload or len(payload) > ACCOUNT_ADDRESS_MAX_BYTES:
             raise AccountAddressError("invalid length for address payload")
         header = AddressHeader.decode(payload[0])
-        # The account-ID owner reads the controller out of the bytes; this model
-        # only validates and wraps what it read.
+        # The account-ID owner walks the controller in the order Rust's
+        # decode::controller does, checking each curve as it reads it; this model
+        # then checks keys, the multisig policy and trailing bytes in Rust's order.
         owner = _owner()
         try:
-            read = owner.read_account_controller(payload)
+            read, end = owner.read_account_controller_prefix(payload, check_curve=CurveId.from_byte)
         except owner.AccountIdLayoutError as error:
+            if error.reason == "unknown-tag":
+                raise AccountAddressError(f"unknown controller payload tag: {payload[1]}") from error
             raise AccountAddressError(str(error)) from error
         if isinstance(read, owner.AccountKey):
             tag = (
@@ -442,6 +447,8 @@ class AccountAddress:
                 read.threshold,
                 tuple(MultisigMember(member.curve, member.public_key, member.weight) for member in read.members),
             )
+        if end != len(payload):
+            raise AccountAddressError("unexpected trailing bytes in canonical payload")
         return cls(header=header, controller=controller)
 
     @classmethod
