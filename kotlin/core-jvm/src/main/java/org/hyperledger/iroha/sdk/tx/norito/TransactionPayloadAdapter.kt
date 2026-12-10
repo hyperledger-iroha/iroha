@@ -8,17 +8,11 @@ import org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridge
 import java.math.BigInteger
 import java.util.LinkedHashMap
 import java.util.Optional
-import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
-import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
-import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
-import org.hyperledger.iroha.sdk.address.PublicKeyPayload
-import org.hyperledger.iroha.sdk.address.algorithmForCurveId
-import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
-import org.hyperledger.iroha.sdk.address.compareMultisigMemberKeys
-import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdController
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation
 import org.hyperledger.iroha.sdk.core.model.DenseWirePayload
 import org.hyperledger.iroha.sdk.core.model.Executable
@@ -1135,9 +1129,13 @@ internal class TransactionPayloadAdapter private constructor(
         }
     }
 
+    /**
+     * A transaction `AccountId` as canonical I105 text on the configured chain. [AccountIdCodec]
+     * owns the wire form and every read out of the account.
+     */
     private class AccountIdAdapter : TypeAdapter<String> {
         override fun encode(encoder: NoritoEncoder, value: String) {
-            CONTROLLER_ADAPTER.encode(encoder, parseAuthority(value))
+            AccountIdCodec.encode(encoder, parseAuthority(value))
         }
 
         override fun decode(decoder: NoritoDecoder): String {
@@ -1146,187 +1144,26 @@ internal class TransactionPayloadAdapter private constructor(
         }
 
         companion object {
-            private const val SINGLE_CONTROLLER_TAG = 0L
-            private const val MULTISIG_CONTROLLER_TAG = 1L
-            private val CONTROLLER_ADAPTER: TypeAdapter<ControllerPayload> = AccountControllerAdapter()
-            private val MULTISIG_POLICY_ADAPTER: TypeAdapter<MultisigPolicyPayload> = MultisigPolicyNoritoAdapter()
-            private val MULTISIG_MEMBER_ADAPTER: TypeAdapter<MultisigMemberPayload> = MultisigMemberNoritoAdapter()
-            private val MULTISIG_MEMBER_LIST_ADAPTER: TypeAdapter<List<MultisigMemberPayload>> =
-                NoritoAdapters.sequence(MULTISIG_MEMBER_ADAPTER)
+            fun decodePayload(payload: ByteArray, flags: Int): String =
+                renderAuthority(AccountIdCodec.decodePayload(payload, flags))
 
-            fun decodePayload(payload: ByteArray, flags: Int): String {
-                val decoder = NoritoDecoder(payload, flags)
-                val controller = decodeControllerPayload(decoder)
-                require(decoder.remaining() == 0) { "Trailing bytes after authority payload" }
-                return renderAuthority(controller)
-            }
-
-            private fun decodeControllerPayload(decoder: NoritoDecoder): ControllerPayload {
-                val controllerTag = ENUM_TAG_ADAPTER.decode(decoder)
-                return when (controllerTag) {
-                    SINGLE_CONTROLLER_TAG -> {
-                        val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER)
-                        ControllerPayload.single(publicKeyPayload)
-                    }
-                    MULTISIG_CONTROLLER_TAG -> {
-                        val policy = decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER)
-                        ControllerPayload.multisig(policy)
-                    }
-                    else -> throw IllegalArgumentException("Unsupported AccountController tag: $controllerTag")
-                }
-            }
-
-            private fun parseAuthority(authority: String): ControllerPayload {
+            private fun parseAuthority(authority: String): AccountIdController {
                 val canonicalAuthority = requireCanonicalI105Address(authority, "authority")
                 val parsed = try {
-                    AccountAddress.parseEncoded(
-                        canonicalAuthority,
-                        requiredChainDiscriminant(),
-                    )
+                    AccountIdCodec.parse(canonicalAuthority, requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
                     throw IllegalArgumentException("authority must use canonical I105 encoding", e)
                 }
-                return parseAddressToController(parsed)
+                return AccountIdCodec.controllerOf(parsed)
             }
 
-            private fun parseAddressToController(address: AccountAddress): ControllerPayload {
-                try {
-                    val singlePayload = address.singleKeyPayload()
-                    if (singlePayload != null) {
-                        val publicKeyPayload = compactPublicKeyPayload(singlePayload.curveId, singlePayload.publicKey)
-                        return ControllerPayload.single(publicKeyPayload)
-                    }
-                    val multisigPayload = address.multisigPolicyPayload()
-                    if (multisigPayload != null) {
-                        return ControllerPayload.multisig(multisigPayload)
-                    }
-                } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException(
-                        "Failed to extract controller from canonical I105 account id",
-                        e,
-                    )
-                }
-                throw IllegalArgumentException(
-                    "Address contains neither single-key nor multisig controller"
-                )
-            }
-
-            private fun renderAuthority(controller: ControllerPayload): String {
-                if (controller.isSingle) {
-                    val publicKeyPayload = controller.publicKeyPayload()
-                    val payload = decodeCompactPublicKeyPayload(publicKeyPayload)
-                        ?: throw IllegalArgumentException("Invalid single-key AccountController payload")
-                    return renderSingleAuthority(payload)
-                }
-                return renderMultisigAuthority(controller.multisigPolicy!!)
-            }
-
-            private fun renderSingleAuthority(payload: PublicKeyPayload): String {
-                val algorithm = algorithmForCurveId(payload.curveId)
-                    ?: throw IllegalArgumentException(
-                        "Unsupported curve id in AccountController payload: ${payload.curveId}"
-                    )
+            private fun renderAuthority(controller: AccountIdController): String {
+                val account = AccountIdCodec.accountOf(controller)
                 return try {
-                    val address = AccountAddress.fromAccount(payload.keyBytes, algorithm)
-                    address.toI105(requiredChainDiscriminant())
+                    account.toI105(requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid single-key AccountController payload", e)
+                    throw IllegalArgumentException("Invalid AccountController payload", e)
                 }
-            }
-
-            private fun renderMultisigAuthority(policy: MultisigPolicyPayload): String {
-                try {
-                    val address = AccountAddress.fromMultisigPolicy(policy)
-                    return address.toI105(requiredChainDiscriminant())
-                } catch (ex: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid multisig policy for AccountId", ex)
-                }
-            }
-        }
-
-        private class ControllerPayload private constructor(
-            publicKeyPayload: ByteArray?,
-            val multisigPolicy: MultisigPolicyPayload?,
-        ) {
-            private val publicKeyPayload: ByteArray? = publicKeyPayload?.copyOf()
-
-            val isSingle: Boolean get() = multisigPolicy == null
-
-            fun publicKeyPayload(): ByteArray = publicKeyPayload!!.copyOf()
-
-            companion object {
-                fun single(publicKeyPayload: ByteArray): ControllerPayload {
-                    require(publicKeyPayload.isNotEmpty()) { "public key payload must not be empty" }
-                    return ControllerPayload(publicKeyPayload, null)
-                }
-
-                fun multisig(multisigPolicy: MultisigPolicyPayload): ControllerPayload =
-                    ControllerPayload(null, multisigPolicy)
-            }
-        }
-
-        private class AccountControllerAdapter : TypeAdapter<ControllerPayload> {
-            override fun encode(encoder: NoritoEncoder, value: ControllerPayload) {
-                if (value.isSingle) {
-                    ENUM_TAG_ADAPTER.encode(encoder, SINGLE_CONTROLLER_TAG)
-                    encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.publicKeyPayload())
-                    return
-                }
-                ENUM_TAG_ADAPTER.encode(encoder, MULTISIG_CONTROLLER_TAG)
-                encodeSizedField(encoder, MULTISIG_POLICY_ADAPTER, value.multisigPolicy!!)
-            }
-
-            override fun decode(decoder: NoritoDecoder): ControllerPayload {
-                val controllerTag = ENUM_TAG_ADAPTER.decode(decoder)
-                val controller = when (controllerTag) {
-                    SINGLE_CONTROLLER_TAG -> {
-                        val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER)
-                        ControllerPayload.single(publicKeyPayload)
-                    }
-                    MULTISIG_CONTROLLER_TAG -> {
-                        val policy = decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER)
-                        ControllerPayload.multisig(policy)
-                    }
-                    else -> throw IllegalArgumentException("Unsupported AccountController tag: $controllerTag")
-                }
-                require(decoder.remaining() == 0) { "Trailing bytes after AccountController payload" }
-                return controller
-            }
-        }
-
-        private class MultisigPolicyNoritoAdapter : TypeAdapter<MultisigPolicyPayload> {
-            override fun encode(encoder: NoritoEncoder, value: MultisigPolicyPayload) {
-                encodeSizedField(encoder, UINT8_ADAPTER, value.version.toLong())
-                encodeSizedField(encoder, UINT16_ADAPTER, value.threshold.toLong())
-                encodeSizedField(encoder, MULTISIG_MEMBER_LIST_ADAPTER, value.members)
-            }
-
-            override fun decode(decoder: NoritoDecoder): MultisigPolicyPayload {
-                val version = Math.toIntExact(decodeSizedField(decoder, UINT8_ADAPTER))
-                val threshold = Math.toIntExact(decodeSizedField(decoder, UINT16_ADAPTER))
-                val members = decodeSizedField(decoder, MULTISIG_MEMBER_LIST_ADAPTER)
-                for (index in 1 until members.size) {
-                    require(compareMultisigMemberKeys(members[index - 1], members[index]) < 0) {
-                        "Multisig members must be in canonical key order"
-                    }
-                }
-                return MultisigPolicyPayload.of(version, threshold, members)
-            }
-        }
-
-        private class MultisigMemberNoritoAdapter : TypeAdapter<MultisigMemberPayload> {
-            override fun encode(encoder: NoritoEncoder, value: MultisigMemberPayload) {
-                val publicKeyPayload = compactPublicKeyPayload(value.curveId, value.publicKey)
-                encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, publicKeyPayload)
-                encodeSizedField(encoder, UINT16_ADAPTER, value.weight.toLong())
-            }
-
-            override fun decode(decoder: NoritoDecoder): MultisigMemberPayload {
-                val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER)
-                val weight = Math.toIntExact(decodeSizedField(decoder, UINT16_ADAPTER))
-                val payload = decodeCompactPublicKeyPayload(publicKeyPayload)
-                    ?: throw IllegalArgumentException("Invalid multisig member public key")
-                return MultisigMemberPayload(payload.curveId, weight, payload.keyBytes)
             }
         }
     }
