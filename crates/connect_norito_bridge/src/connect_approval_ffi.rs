@@ -220,6 +220,10 @@ unsafe fn parse_connect_approval_inputs(
         return Err(ERR_CONNECT_APPROVAL);
     }
     let account = parsed_account;
+    // TODO(account-id cutover): an ID no longer yields a key, so this export
+    // takes the wallet's public key and binds it with
+    // `account.bind_signer_key(&key)` (`ConnectControlV1::Approve`,
+    // `specs/account_id_commitment.md` sections 6.4 and 6.7, bridge ABI 34).
     let account_signatory = account
         .try_signatory()
         .cloned()

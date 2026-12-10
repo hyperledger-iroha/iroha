@@ -47,9 +47,20 @@ fn invalid(_: impl std::fmt::Display) -> c_int {
 }
 fn require_key(payload: &TransactionPayload, key: &PrivateKey) -> Result<()> {
     let public = PublicKey::from(key.clone());
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
     if public.algorithm() != Algorithm::Ed25519
-        || payload.authority.try_signatory() != Some(&public)
+        || payload.authority.bind_signer_key(&public).is_err()
     {
+        return Err(AUTHORITY);
+    }
+    Ok(())
+}
+/// Refuse an authority that is not a single-key Ed25519 account; the algorithm
+/// is read from the authority's curve, not from a key in the ID
+/// (`specs/account_id_commitment.md` section 6.2).
+fn require_ed25519_authority(payload: &TransactionPayload) -> Result<()> {
+    if payload.authority.single_key_algorithm().ok() != Some(Algorithm::Ed25519) {
         return Err(AUTHORITY);
     }
     Ok(())
@@ -300,13 +311,7 @@ impl Owner {
         if !instructions.is_empty() || payload.attachments.is_some() {
             return Err(SOURCE);
         }
-        if payload
-            .authority
-            .try_signatory()
-            .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
-        {
-            return Err(AUTHORITY);
-        }
+        require_ed25519_authority(&payload)?;
         let request: SubmitPrivacyZkX509CertificateV1 =
             norito::decode_canonical(request).map_err(|_| CANONICAL)?;
         payload.instructions = Executable::Instructions(vec![request.clone().into()].into());
@@ -695,6 +700,22 @@ mod tests {
         let mut tightened = limits;
         tightened.max_proof_bytes_per_action = 1;
         assert!(require_proof_bound(&[1, 2], &tightened).is_err());
+    }
+
+    #[test]
+    fn authority_must_be_a_single_key_ed25519_account() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let mut plan = plan();
+        assert_eq!(require_ed25519_authority(&plan.payload), Ok(()));
+        let secp256k1 = KeyPair::try_from_seed(vec![0x3c; 32], Algorithm::Secp256k1).unwrap();
+        plan.payload.authority = AccountId::new(secp256k1.public_key().clone());
+        assert_eq!(require_ed25519_authority(&plan.payload), Err(AUTHORITY));
+        let member = MultisigMember::new(PublicKey::from(key()), 1).unwrap();
+        plan.payload.authority =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+        assert_eq!(require_ed25519_authority(&plan.payload), Err(AUTHORITY));
+        // A member key does not sign for a multisig authority.
+        assert_eq!(require_key(&plan.payload, &key()), Err(AUTHORITY));
     }
 
     fn manifest(network: NetworkId) -> PrivacyExact12CapabilityManifestV1 {
