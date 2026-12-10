@@ -781,8 +781,11 @@ Notes:
   the application routes that build or receive a transaction and verify it
   before submitting (detached transfer, contract call, multisig actions and
   recovery in `routing.rs`, including the prepared-wire verifier; SoraFS
-  moderation and repair in `sorafs/api.rs`; `sorafs/reserve_api.rs`) run after
-  the steps of this table and the envelope checks before them. Their refusals
+  moderation and repair in `sorafs/api.rs`; `sorafs/reserve_api.rs`), and the
+  private-settlement bundle route (`private_settlement.rs`
+  `handler_bundle_submit`, whose sponsor, signer-count, frame and network
+  checks follow the pre-signature checks from series step 1), run after the
+  steps of this table and the envelope checks before them. Their refusals
   never mask an earlier step's error: a registered multisig authority without a
   bundle gets `MissingMultisigSignatures` (W2b), not the guard's
   `UnsupportedAuthority`, and a disallowed algorithm gets
@@ -3231,7 +3234,13 @@ The cutover lands in four phases.
    - D3: gossip keeps byte-identical frame deduplication first and moves the
      entrypoint known-status and intent lookups after the gate;
    - D4: Torii decode returns framing only; Torii reads hashes only from an
-     accepted transaction already, so its change is tests.
+     accepted transaction already, so its change is tests;
+   - the evidence lookup: since step 1 an evidence-cache hit
+     (`tx/signature_evidence.rs` `get_single`, called from block preparation)
+     serializes the whole envelope and hashes its canonical identities before
+     L, because the comparison of those digests is what binds a record to the
+     candidate (section 5.3, cached evidence). Unit 1b keeps the comparison and
+     measures the candidate's L, a count only, before that derivation.
 
    Under D2 a block with a block-level fault and a faulty input reports the
    input's refusal (for example the limit error) where it reported the
@@ -3246,7 +3255,8 @@ The cutover lands in four phases.
 
    The units that make local refusals defer (section 11, decided during
    implementation on 2026-12-11) also stack after step 1, each its own
-   commit. None of them changes a witness rule.
+   commit. None of them changes a witness rule. They and unit 1b land before
+   any network qualification (section 11).
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3809,6 +3819,21 @@ The coordinator's provisional rulings:
     only from a verifier result bound to its message, key and signature. The
     pairing of a candidate with its own prepared metadata is unit 1b's D1.
 
+  Round 3B added two, each its own commit right after step 1:
+  - B6: five SoraFS server-side submitters (the orderbook runtime
+    `orderbook_runtime.rs`, the reserve runtime `reserve_runtime.rs`, and
+    appeal finance, proof outcome and repair in `sorafs/api.rs`) durably mark
+    an honest operation rejected or dead-lettered on any admission error, the
+    node-local deferral (`TransactionAdmissionDeferred`) included. Only a
+    completed `AcceptTransaction` rejection may do that, as the moderation
+    runtime (`moderation_runtime.rs`) already maps it. Present at base for the
+    existing deferral sources (crypto admission policy or implementation
+    unavailable, allocation failure); step 1 adds one source,
+    `LengthUnmeasured`, where a failed count was a panic at base.
+  - B7: OpenAPI documents no `transaction_admission_deferred` code and no 503
+    on the batch, pin, multisig, contract-call multisig and recovery routes,
+    although each can return 503 with `Retry-After`.
+
   They land as separate commits stacked after series step 1, not in the
   witness commit, each with a regression on the real refused input and a
   statement of what two honest nodes then do. The call-site part of finding 1
@@ -3821,6 +3846,25 @@ The coordinator's provisional rulings:
   unavailable-implementation paths of B3 are defence in depth. For the owner:
   Codex's verdict counted these findings as blocking series step 1, and the
   coordinator ruled otherwise.
+
+  Ordering, adopted from round 3B: every local-refusal unit and unit 1b land
+  before any network qualification (the four-validator proof, Taira's genesis
+  qualification), because two of them can change a block verdict: B2 (a
+  node-local JSON parser refusal becomes a committed transaction-limit
+  verdict) and B5 (panics under an exhausted encode budget in block
+  preparation).
+- Series step 1, round 3B: the pre-commit review of the compiled step 1 was
+  done by two independent Opus 5.5 reviewers, one for Torii, the daemon, the
+  CLI and the clients and one for the Core and data-model delta, not by
+  Codex, which was unavailable for this round. Both found that step 1 can
+  land. Their findings are B6, B7, unit 1b's evidence-lookup site, open item
+  33 and the private-settlement route of section 5.3.
+- What step 1 cannot regression-test, and why: "unavailable, then denied, in
+  one bundle" and the lane executor's missing-backend case cannot be
+  constructed, because every build that contains `iroha_core` has every
+  crypto backend (above). The order was checked by reading:
+  `ensure_signing_allowed` refuses on policy for every referenced member
+  before it checks any implementation.
 
 The spec lane's rulings in this revision, with Codex's recommendation where it
 was asked:
@@ -4056,6 +4100,17 @@ list hold the evidence.
   - Blocks: phase 4's regeneration of `address_vectors.json` and
     `multisig_wire_v1.json`.
   - Meanwhile: the series and the flip.
+
+- **Item 33, attribution of a Torii batch refusal (low).**
+  - Question: whether a refused batch names the refused input.
+  - Facts: a refusal of `/v1/pipeline/transactions/batch` is atomic and
+    carries no input index, so the honest neighbours of a refused input get
+    its verdict. Present at base and unchanged by step 1.
+  - Options: leave it as it is for the first release, or add the index; a
+    per-input outcome body is a public API change.
+  - Recommended: none recorded.
+  - Blocks: nothing in the series.
+  - Meanwhile: the batch route keeps today's semantics.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
@@ -4560,6 +4615,16 @@ The open items in detail:
     found no unbounded amplification. The options and the provisional
     ruling are in the entry above; unit 1b and its evidence are in section
     9.4.
+33. Attribution of a Torii batch refusal (found by round 3B). Torii's batch
+    handler (`lib_pipeline_handlers.rs`) admits the inputs in a loop and
+    fails the whole request at the first refusal, with that input's status
+    and code and no input index; the Rust client reports the whole batch as
+    failed with every hash. Section 5.3's batch rule holds for the refused
+    input, whose own verdict keeps its precedence; its honest neighbours
+    receive that verdict instead of their own. Present at base, and step 1
+    leaves it unchanged. Options: leave it for the first release, or return
+    the index, for example as a per-input outcome body before any dispatch,
+    which changes the public API. Owner question, low.
 
 ## Appendix A. Reference algorithm
 
