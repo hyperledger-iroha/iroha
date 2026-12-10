@@ -90,6 +90,13 @@ fn checked_random_keypair(context: &str) -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_random()
         .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
 }
+/// Random Ed25519 key pair for a fixture account that signs transactions on the shared
+/// certified test chain. That chain's signed genesis admits Ed25519, secp256k1 and BLS-normal
+/// signers, not the ML-DSA default, so a default-algorithm signer is refused at admission.
+fn checked_random_ed25519_keypair(context: &str) -> iroha_crypto::KeyPair {
+    iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
+}
 /// Deterministic BLS-normal node identity explicitly authored for Torii test fixtures.
 ///
 /// This public fixture key is not production custody. It is separate from the
@@ -345,9 +352,12 @@ pub struct AuthorityCreds {
     /// Private key corresponding to the generated account id
     pub private_key: ExposedPrivateKey,
 }
-/// Generate a random authority with matching private key (domain `wonderland`).
+/// Generate a random Ed25519 authority with matching private key (domain `wonderland`).
+///
+/// The key is Ed25519 so the authority can sign on the shared certified test chain, whose
+/// signed genesis does not admit the ML-DSA default algorithm.
 pub fn random_authority() -> AuthorityCreds {
-    let kp = checked_random_keypair("random authority fixture");
+    let kp = checked_random_ed25519_keypair("random authority fixture");
     let account = AccountId::of(kp.public_key().clone());
     let private_key = ExposedPrivateKey(kp.private_key().clone());
     AuthorityCreds {
@@ -1531,10 +1541,10 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
 }
 #[cfg(test)]
 mod tests {
-    use super::checked_random_keypair;
     use super::{
         TestDataDirGuard, apply_queued_in_one_block, contract_code_hash_hex, minimal_ivm_program,
     };
+    use super::{checked_random_ed25519_keypair, checked_random_keypair};
     use iroha_core::{
         queue::Queue,
         state::{StateReadOnly, World},
@@ -1670,11 +1680,12 @@ mod tests {
         assert_eq!(contract_code_hash_hex(&code), expected);
     }
     #[test]
-    fn shared_random_fixture_helpers_emit_default_keys() {
+    fn shared_random_fixture_helpers_emit_expected_key_algorithms() {
+        // Transaction signers stay Ed25519: the shared test chain does not admit ML-DSA.
         let creds = super::random_authority();
         assert_eq!(
             creds.account.single_key_algorithm(),
-            Ok(iroha_crypto::Algorithm::default())
+            Ok(iroha_crypto::Algorithm::Ed25519)
         );
         let cfg = super::mk_minimal_root_cfg();
         assert_eq!(
@@ -1688,7 +1699,7 @@ mod tests {
     }
     #[test]
     fn apply_queued_in_one_block_preserves_native_chain_and_indexes() {
-        let keypair = checked_random_keypair("queued transaction signer fixture");
+        let keypair = checked_random_ed25519_keypair("queued transaction signer fixture");
         let authority = AccountId::new(keypair.public_key().clone());
         let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         let chain_id: ChainId = "chain".parse().expect("chain id");
