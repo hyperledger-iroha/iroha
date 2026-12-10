@@ -274,6 +274,19 @@ pub mod isi {
             ));
         }
 
+        // A pipeline trigger may only name an event that every peer derives from the same
+        // block (transaction `Approved`/`Rejected`, block `Approved`). Reject anything else
+        // here, at registration, instead of storing a trigger that cannot fire identically
+        // everywhere. This must stay a registration-time check: `Action` decoding does not
+        // apply it, so triggers already stored in blocks and snapshots keep loading.
+        if let EventFilterBox::Pipeline(filter) = new_trigger.action().filter()
+            && let Some(reason) = filter.nondeterministic_dispatch_reason()
+        {
+            return Err(Error::InvalidParameter(
+                InvalidParameterError::SmartContract(reason.to_owned()),
+            ));
+        }
+
         // If a time trigger is scheduled at or before the current block creation time,
         // shift its start strictly after the current block to prevent immediate firing.
         if let EventFilterBox::Time(time_filter) = new_trigger.action().filter()
@@ -1495,6 +1508,113 @@ mod tests {
                 "unexpected message: {msg}"
             ),
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_trigger_registration_accepts_only_deterministic_events() {
+        use iroha_data_model::events::pipeline::{
+            BlockEventFilter, BlockStatus, MergeLedgerEventFilter, PipelineEventFilterBox,
+            TransactionEventFilter, TransactionStatus,
+        };
+
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        let world = World::with(
+            [Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&ALICE_ID)],
+            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+            [],
+        );
+        let state = State::new(world, kura, query_handle);
+
+        let block = new_dummy_block();
+        let mut state_block = state.block(block.as_ref().header());
+
+        let build = |name: &str, filter: PipelineEventFilterBox| {
+            Trigger::new(
+                TriggerId::from_str(name).expect("valid trigger id"),
+                Action {
+                    executable: Executable::Instructions(Vec::<InstructionBox>::new().into()),
+                    repeats: Repeats::Exactly(1),
+                    authority: ALICE_ID.clone(),
+                    filter: EventFilterBox::Pipeline(filter),
+                    retry_policy: None,
+                    metadata: Metadata::default(),
+                },
+            )
+        };
+
+        let rejected = [
+            (
+                "pipeline_tx_any",
+                PipelineEventFilterBox::Transaction(TransactionEventFilter::new()),
+                "must name a transaction status",
+            ),
+            (
+                "pipeline_tx_queued",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Queued),
+                ),
+                "Approved or Rejected",
+            ),
+            (
+                "pipeline_tx_expired",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Expired),
+                ),
+                "Approved or Rejected",
+            ),
+            (
+                "pipeline_block_any",
+                PipelineEventFilterBox::Block(BlockEventFilter::default()),
+                "must name the block status",
+            ),
+            (
+                "pipeline_block_committed",
+                PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Committed),
+                ),
+                "block status Approved",
+            ),
+            (
+                "pipeline_merge",
+                PipelineEventFilterBox::Merge(MergeLedgerEventFilter::default()),
+                "merge-ledger",
+            ),
+        ];
+
+        for (name, filter, expected) in rejected {
+            let mut stx = state_block.transaction();
+            let err = Register::trigger(build(name, filter))
+                .execute(&ALICE_ID, &mut stx)
+                .expect_err("a pipeline filter outside the deterministic set must be rejected");
+            match err {
+                InstructionExecutionError::InvalidParameter(
+                    InvalidParameterError::SmartContract(msg),
+                ) => assert!(msg.contains(expected), "{name}: unexpected message: {msg}"),
+                other => panic!("{name}: unexpected error: {other:?}"),
+            }
+        }
+
+        let accepted = [
+            (
+                "pipeline_tx_approved",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Approved),
+                ),
+            ),
+            (
+                "pipeline_block_approved",
+                PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Approved),
+                ),
+            ),
+        ];
+        for (name, filter) in accepted {
+            let mut stx = state_block.transaction();
+            Register::trigger(build(name, filter))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap_or_else(|err| panic!("{name} must stay registrable: {err:?}"));
         }
     }
 

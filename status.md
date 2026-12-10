@@ -1,6 +1,26 @@
 # Status
 
-Last updated: 2026-05-05
+Last updated: 2026-12-10
+
+## 2026-12-10 Pipeline trigger registration policy (#5512)
+
+- A pipeline trigger can only be registered for three events, with the status named
+  explicitly: transaction `Approved`, transaction `Rejected` and block `Approved`.
+  Transaction `Queued`/`Expired`, block `Created`/`Rejected`/`Committed`/`Applied`,
+  status-less transaction and block filters, and the merge-ledger and execution-witness
+  filters are rejected by `register_trigger_internal` with `InvalidParameter`. The policy is
+  `PipelineEventFilterBox::nondeterministic_dispatch_reason`.
+- The policy is enforced at registration only. `Action` decoding is deliberately unchanged,
+  because it panics on a failed check and triggers already stored in blocks and snapshots
+  must keep loading. Contract manifests compiled earlier that carry a status-less pipeline
+  filter are rejected at activation and need to be recompiled.
+- Kotodama: `on pipeline transaction` and `on pipeline block` lower to status `Approved`;
+  `on pipeline merge` and `on pipeline witness` are compile errors.
+- The use cases for the three events, what a pipeline trigger can and cannot see, and why the
+  other statuses are excluded are documented in the `events/pipeline.rs` module docs.
+- Unchanged: how pipeline events reach triggers. On `main` nothing matches pipeline events
+  against stored pipeline triggers, so no pipeline trigger executes yet. See the trigger
+  system item in `roadmap.md`.
 
 ## 2026-05-05 Durable Space Directory snapshot restore
 

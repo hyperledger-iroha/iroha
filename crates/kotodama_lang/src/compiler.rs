@@ -3043,7 +3043,7 @@ seiyaku Test {
     fn manifest_trigger_decl_lowers_pipeline_filter() {
         use iroha_data_model::events::{
             EventFilterBox,
-            pipeline::{BlockEventFilter, PipelineEventFilterBox},
+            pipeline::{BlockEventFilter, BlockStatus, PipelineEventFilterBox},
         };
 
         let src = r#"
@@ -3067,7 +3067,9 @@ seiyaku Test {
         assert_eq!(run.triggers.len(), 1);
         assert_eq!(
             run.triggers[0].filter,
-            EventFilterBox::Pipeline(PipelineEventFilterBox::Block(BlockEventFilter::default(),))
+            EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
+                BlockEventFilter::default().for_status(BlockStatus::Approved)
+            ))
         );
     }
 
