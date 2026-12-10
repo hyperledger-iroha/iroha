@@ -921,6 +921,138 @@ mod tests {
         }
     }
     #[test]
+    fn requested_prefix_roots_match_every_prefix_root() {
+        let commitments = seeded_commitments_v3(0x5EED_0007, 300);
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        let every = (1..=commitments.len()).collect::<Vec<_>>();
+        assert_eq!(
+            super::compute_confidential_prefix_roots_at_v2(&commitments, &every),
+            Ok(prefix_roots.clone())
+        );
+        let mut requests = vec![
+            vec![],
+            vec![1],
+            vec![300],
+            vec![1, 2, 3],
+            vec![63, 64, 65, 127, 128, 129, 255, 256, 257, 300],
+            (297..=300).collect(),
+        ];
+        let mut state = 0x5EED_0008_u64;
+        for _ in 0..6 {
+            requests.push(
+                (1..=commitments.len())
+                    .filter(|_| splitmix64_next(&mut state) % 8 == 0)
+                    .collect(),
+            );
+        }
+        for lengths in requests {
+            let expected = lengths
+                .iter()
+                .map(|length| prefix_roots[length - 1])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&commitments, &lengths),
+                Ok(expected),
+                "requested lengths {lengths:?}"
+            );
+        }
+        assert_eq!(
+            super::compute_confidential_prefix_roots_at_v2(&[], &[]),
+            Ok(Vec::new())
+        );
+    }
+    #[test]
+    fn requested_prefix_roots_report_the_errors_of_every_prefix_root() {
+        let valid = seeded_commitments_v3(0x5EED_0009, 40);
+        let zero = [0_u8; 32];
+        let noncanonical = [0xFF_u8; 32];
+        let requests: [&[usize]; 5] = [&[], &[1], &[10], &[3, 30], &[40]];
+        let mut cases = Vec::new();
+        for bad in [zero, noncanonical] {
+            // Also beyond the longest requested prefix: every commitment is validated.
+            for index in [0_usize, 5, 20, 39] {
+                let mut case = valid.clone();
+                case[index] = bad;
+                cases.push((case, index));
+            }
+        }
+        for (low, high) in [(3_usize, 5_usize), (20, 39)] {
+            let mut case = valid.clone();
+            case[high] = zero;
+            case[low] = noncanonical;
+            cases.push((case, low));
+        }
+        for (case, index) in cases {
+            let old_error =
+                super::compute_confidential_prefix_roots_v3(&case).expect_err("invalid commitment");
+            assert_eq!(
+                old_error,
+                format!("confidential V3 commitment[{index}] must be non-zero and canonical")
+            );
+            for lengths in requests {
+                assert_eq!(
+                    super::compute_confidential_prefix_roots_at_v2(&case, lengths),
+                    Err(old_error.clone()),
+                    "invalid index {index}, requested lengths {lengths:?}"
+                );
+            }
+        }
+        // Capacity is checked first, before the requested lengths and any commitment.
+        let mut oversized = vec![valid[0]; super::CONFIDENTIAL_TREE_CAPACITY_V2 + 1];
+        oversized[0] = zero;
+        let capacity_error =
+            super::compute_confidential_prefix_roots_v3(&oversized).expect_err("capacity exceeded");
+        for lengths in [&[][..], &[0], &[2, 1]] {
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&oversized, lengths),
+                Err(capacity_error.clone())
+            );
+        }
+        // Lengths that are zero, repeated, decreasing or past the commitment count are
+        // rejected before any commitment is hashed.
+        let lengths_error: Result<Vec<[u8; 32]>, String> =
+            Err("confidential prefix lengths must be strictly increasing within 1..=40".to_owned());
+        for lengths in [&[0_usize][..], &[5, 5], &[6, 5], &[41], &[1, 41]] {
+            super::reset_confidential_commitment_leaf_hash_calls_v3();
+            assert_eq!(
+                super::compute_confidential_prefix_roots_at_v2(&valid, lengths),
+                lengths_error,
+                "requested lengths {lengths:?}"
+            );
+            assert_eq!(super::confidential_commitment_leaf_hash_calls_v3(), 0);
+        }
+    }
+    #[test]
+    fn requested_prefix_roots_cost_linear_work_plus_depth_per_root() {
+        let _ = super::confidential_empty_subtree_roots_v3();
+        let commitments = seeded_commitments_v3(0x5EED_000A, 1_000);
+        let requests: [Vec<usize>; 5] = [
+            vec![],
+            vec![1_000],
+            vec![1, 500, 1_000],
+            (997..=1_000).collect(),
+            (937..=1_000).collect(),
+        ];
+        for lengths in requests {
+            super::reset_confidential_commitment_leaf_hash_calls_v3();
+            super::reset_confidential_merkle_parent_hash_calls_v3();
+            let roots = super::compute_confidential_prefix_roots_at_v2(&commitments, &lengths)
+                .expect("canonical requested roots");
+            assert_eq!(roots.len(), lengths.len());
+            assert_eq!(
+                super::confidential_commitment_leaf_hash_calls_v3(),
+                commitments.len()
+            );
+            let parents = super::confidential_merkle_parent_hash_calls_v3();
+            assert!(
+                parents <= commitments.len() + lengths.len() * super::CONFIDENTIAL_TREE_DEPTH_V2,
+                "{} requested roots performed {parents} internal hashes",
+                lengths.len()
+            );
+        }
+    }
+    #[test]
     fn linear_root_matches_last_prefix_root_at_edges_and_seeded_sizes() {
         let longest = 300_usize;
         let commitments = seeded_commitments_v3(0x5EED_0001, longest);

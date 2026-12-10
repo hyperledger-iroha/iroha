@@ -1400,6 +1400,53 @@ fn push_confidential_tree_leaf_v3(
     }
     Ok(())
 }
+/// Compute the canonical root after each requested non-empty commitment prefix.
+///
+/// `prefix_lengths` must be strictly increasing and within the commitment
+/// count. Entry `i` of the result is entry `prefix_lengths[i] - 1` of
+/// [`compute_confidential_prefix_roots_v2`]. Every commitment is validated and
+/// folded into the incremental frontier once, and only a requested prefix walks
+/// every level to produce its root, so the work is linear in the commitment
+/// count plus the fixed depth per requested root.
+///
+/// # Errors
+///
+/// Returns an error if the commitment prefix exceeds the fixed tree capacity,
+/// the requested lengths are not strictly increasing within the commitment
+/// count, or any commitment (requested or not) is zero or noncanonical.
+/// Capacity and commitment errors are those of
+/// [`compute_confidential_prefix_roots_v2`].
+pub fn compute_confidential_prefix_roots_at_v2(
+    commitments: &[[u8; 32]],
+    prefix_lengths: &[usize],
+) -> Result<Vec<[u8; 32]>, String> {
+    validate_confidential_tree_len_v3(commitments)?;
+    let mut previous = 0;
+    for &length in prefix_lengths {
+        if length <= previous || length > commitments.len() {
+            return Err(format!(
+                "confidential prefix lengths must be strictly increasing within 1..={}",
+                commitments.len()
+            ));
+        }
+        previous = length;
+    }
+    let empty_roots = confidential_empty_subtree_roots_v3();
+    let mut frontier = [None; CONFIDENTIAL_TREE_DEPTH_V2];
+    let mut requested = prefix_lengths.iter().copied().peekable();
+    let mut roots = Vec::with_capacity(prefix_lengths.len());
+    for (leaf_index, commitment) in commitments.iter().copied().enumerate() {
+        let node = confidential_commitment_leaf_v3(commitment, leaf_index)?;
+        if requested.next_if_eq(&(leaf_index + 1)).is_some() {
+            let root =
+                append_confidential_tree_leaf_v3(leaf_index, node, &mut frontier, &empty_roots)?;
+            roots.push(scalar_to_repr_bytes(root));
+        } else {
+            push_confidential_tree_leaf_v3(leaf_index, node, &mut frontier)?;
+        }
+    }
+    Ok(roots)
+}
 fn append_confidential_tree_leaf_v3(
     mut position: usize,
     mut node: Scalar,
