@@ -17,6 +17,10 @@ import {
 } from "../src/canonicalRequest.js";
 import { NetworkId } from "../src/networkId.js";
 import { requireIsoOperatorSigningContext } from "../src/operatorRequest.js";
+import {
+  OperatorSigningContext as BrowserOperatorSigningContext,
+  applyOperatorGetHeaders as applyBrowserOperatorGetHeaders,
+} from "../src/operatorRequest.browser.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
 import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 
@@ -222,4 +226,46 @@ test("a multisig witness request and an operator request carry no signing key", 
     () => requireIsoOperatorSigningContext(null, { "X-Iroha-Public-Key": PUBLIC_KEY_HEADER }),
     /header X-Iroha-Public-Key is not accepted/u,
   );
+});
+
+test("the key header is classed with X-Iroha-Account in every caller-header check", async () => {
+  const fetchImpl = async () => {
+    throw new Error("no request may be sent");
+  };
+  for (const name of ["X-Iroha-Account", "X-Iroha-Public-Key"]) {
+    const defaultHeaders = { [name]: PUBLIC_KEY_HEADER };
+    // Credential headers require HTTPS on the Node client and mark it as credentialed.
+    assert.throws(
+      () => new ToriiClient("http://localhost:8080", { defaultHeaders, fetchImpl }),
+      /require an https base URL/u,
+      name,
+    );
+    const insecure = new ToriiClient("http://localhost:8080", { allowInsecure: true, defaultHeaders, fetchImpl });
+    assert.equal(insecure._hasClientCredentials(), true, name);
+    // A canonical request refuses a precomputed copy instead of sending it.
+    const signed = new ToriiClient("https://localhost:8080", {
+      localSigningContext: new LocalSigningContext(NETWORK, 753),
+      canonicalRequestAuth: { accountId: ACCOUNT, privateKey: SEED },
+      defaultHeaders,
+      fetchImpl,
+    });
+    await assert.rejects(() => signed.accountAssets("target-1@hbl.sbp").list(), /cannot be precomputed/u, name);
+    // The browser client and the browser operator signer refuse it the same way.
+    for (const baseUrl of ["https://localhost:8080", "http://localhost:8080"]) {
+      assert.throws(
+        () => new ToriiBrowserClient(baseUrl, { networkId: NETWORK, defaultHeaders, fetchImpl }),
+        /cannot be precomputed/u,
+        `${name} ${baseUrl}`,
+      );
+    }
+    const operator = new BrowserOperatorSigningContext(NETWORK, {
+      publicKey: `ed0120${PUBLIC_KEY.toString("hex").toUpperCase()}`,
+      sign: (message) => ed25519.sign(message, SEED),
+    });
+    await assert.rejects(
+      () => applyBrowserOperatorGetHeaders({ ...defaultHeaders }, operator, new URL("https://localhost:8080/v1/x")),
+      new RegExp(`header ${name} is not accepted`, "u"),
+      name,
+    );
+  }
 });

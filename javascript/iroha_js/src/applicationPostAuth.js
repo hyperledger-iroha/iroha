@@ -4,6 +4,7 @@ import { createValidationError, ValidationErrorCode } from "./validationError.js
 const CANONICAL_HEADERS = new Set([
   "x-iroha-account",
   "x-iroha-nonce",
+  "x-iroha-public-key",
   "x-iroha-signature",
   "x-iroha-timestamp-ms",
   "x-iroha-witness",

@@ -16204,6 +16204,7 @@ function headersContainCredentials(headers) {
     "x-iroha-signature",
     "x-iroha-timestamp-ms",
     "x-iroha-nonce",
+    "x-iroha-public-key",
     "x-iroha-witness",
   ].some((name) => hasHeader(headers, name));
 }
