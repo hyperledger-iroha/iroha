@@ -520,6 +520,13 @@ A witness `W` binds to an ID when `W.account_id()` equals the ID byte for byte.
 That one comparison covers the class, the clear curve identifier and the
 digest. Verifiers never compare a witness with a stored controller instead.
 
+No producer emits an object whose witness does not bind the account it names.
+The transaction builder (section 5.2), `SignedSealedTransactionCommitment::try_sign`
+(section 5.6), the Connect approval encoder (section 6.4) and every `try_sign`
+constructor of a section 6.2 object refuse such a witness before they sign or
+encode. The one exception is query signing, which attaches the key and leaves
+the refusal to `verify_signature` (section 5.5).
+
 ### 5.2 Transactions
 
 `SignedTransaction` (`crates/iroha_data_model/src/transaction/signed.rs`) gains
@@ -1273,6 +1280,17 @@ Kotlin `ConnectFrameCodec.kt`, `ConnectCrypto.kt`; Swift `ConnectFrames.swift`
 `nexusApp.js`; Python `connect.py` (`ConnectControlApprove`) and
 `iroha_python_rs/src/connect_key_bindings.rs`.
 
+At the native bridge the key is one canonical Norito `PublicKey` frame, passed
+right after `account_id`. The encoder
+`connect_norito_encode_control_mlkem768_approve_with_alg` refuses, before it
+produces a frame, a key frame that is not canonical (`-3`, its account-input
+code), a key that does not bind `account_id` and an `alg` that is not the key's
+algorithm (both `ERR_CONNECT_APPROVAL`, `-411`). The verifier keeps its own
+checks in the order above. `connect_norito_decode_control_approve_public_key`
+returns the key frame of an Approve frame: `-1` for a null input, `-2` for a
+frame that does not decode, `-3` for an allocation failure and `-4` for a frame
+that is not Approve. No code number is new.
+
 ### 6.5 KAGEMUSHA
 
 The wallet presents its Ed25519 public key as an additional original.
@@ -1288,6 +1306,14 @@ into the originals digest. Account authorization (`kagemusha_wallet_intake_v1.rs
 64-byte signature over the challenge. Failures use the existing
 `Error::Authority("existing single Ed25519 account")` and
 `Error::Original("existing account")`.
+
+Each native export that reaches account authorization takes the 32-byte key and
+runs these checks itself (section 6.7). The open finish and Spartan authorize
+calls also refuse a key that differs from the one their pending challenge
+retained from begin, with the same errors; neither trusts the retained key
+alone. The objects, the eight-frame originals digest, the runtime methods and
+the five exports land in series step 3 with the object witnesses of section 6.2
+(section 9.4).
 
 The circuits bind only the 32-byte `kagemusha_wallet_account_digest_v1` of the
 canonical account frame, so their shapes are unchanged and only digest values
@@ -1430,21 +1456,30 @@ exported as `CONNECT_NORITO_BRIDGE_ABI_VERSION`) moves from 33 to 34, with every
 loader check, packaging script and README that names ABI 33 (about 160 files).
 It moves once, at series step 6. Each export below changes in the series step
 that needs it to compile, and by step 6 at the latest (section 9.4).
-Finalizers that gain a parameter:
+`NATIVE_SIGNER_JNI_CONTRACT_REVISION` (`connect_norito_bridge/src/lib.rs`)
+stays 7: it counts JNI descriptor changes that the bridge-wide ABI cannot
+distinguish, and ABI 34 distinguishes these. Exports and native functions that
+gain a parameter:
 
 | Export | Gains |
 | --- | --- |
 | `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
-| `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
-| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy (canonical Norito `MultisigPolicy`), and no signer key: the signer is the policy's member at index 0 |
-| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy; the private key's public key must equal the policy's member at index 0 |
+| `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key, one canonical Norito `PublicKey` frame after `account_id` (section 6.4) |
+| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy, one canonical Norito `MultisigPolicy` frame right after `authority` (C `authority_policy`, `authority_policy_len`; JNI `authorityPolicy`), and no signer key: the signer is the policy's member at index 0 |
+| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy, in the same place; the private key's public key must equal the policy's member at index 0 |
 | Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key, and it builds with `try_build_with_signature`; `PyAccountId.public_key_hex` (Python `AccountId.public_key_hex`) and its helper `require_single_signatory` are removed, and its callers in `iroha_python/client.py` (`_verify_prepared_transaction_authentication_v1`, `_copy_account_onboarding_proof_required_v1`) take the key that section 6.2 names for prepared payloads |
-| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` | the 32-byte Ed25519 account public key |
+| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `NativeSpartanBridge` `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` (JNI `KagemushaWalletNativeV1` `openBegin`, `openFinish`, `enrollment`) | the 32-byte Ed25519 account public key; each call runs the section 6.5 checks, and open finish and Spartan authorize refuse a key other than the one begin retained (series step 3) |
+| Python native Connect glue (`iroha_python_rs/src/connect_key_bindings.rs` `build_connect_approve_preimage`, `verify_connect_approval_signature`) | the account public key frame after `account_id`, decoded and bound before the preimage or the signature, in place of `require_single_signatory`; the Approve dict glue in `iroha_python_rs/src/lib.rs` carries `account_public_key` both ways (section 6.4) |
 
-No SDK calls the three Connect approval exports; only the bridge changes.
+Swift calls the Connect approval encoder (`NativeBridge.swift`
+`encodeControlApproveFrame`), so its `ConnectApprove` gains `accountPublicKey`,
+and its Approve decoder (`decodeControlApproveFrame`) reads the key through
+`connect_norito_decode_control_approve_public_key`. No SDK calls the preimage
+or verify exports.
+
 Single-key exports that sign with a private key derive the witness from it and
 gain no parameter; a multisig export also takes the policy, which a private key
-does not give. The three read-permission exports share
+does not give. The read-permission exports share
 `account_read_permission_multisig_builder`, which binds the policy with
 `authority.bind_signer_policy(Some(&policy))` before it builds and admits only
 a threshold-1 policy with one member; the member key comes from that policy,
@@ -1452,15 +1487,60 @@ not the ID. The signer is the policy's member at index 0, and no export takes a
 separate signer key, which would only be another input that can disagree with
 the bound policy. If the builder is widened beyond 1-of-1 policies, the caller
 names the signing member's index, not a key, and the key is the policy's member
-at that index. The JavaScript host (`crates/iroha_js_host/src/lib.rs`) gains none
-either: `finalize_signed_transaction` already receives the signer's
+at that index. The policy frame is at most 4,096 bytes, a bound that covers the
+only admitted shape (1-of-1 with an Ed25519 member). Every check runs before
+any signature, and no code number is new:
+- a null policy gives `-1`;
+- an empty, oversized or non-canonical policy frame, an authority that is not a
+  multisig account and a policy that is not 1-of-1 give `ERR_AUTHORITY_PARSE`
+  (`-4`);
+- a policy that does not bind the authority gives `ERR_TRANSACTION_SIGN`
+  (`-32`), the code the single-key signing exports give a private key that does
+  not control the authority (`transaction_layout::sign_builder` maps the
+  builder's `AuthorityKeyMismatch` to it);
+- in the signing forms, a private key that is not the policy's member at index
+  0 gives `-32` as well, for the same reason (today it gives `-4`).
+
+The JavaScript host (`crates/iroha_js_host`) gains two inputs:
+`JsAccountFaucetPreparedVerification` (`settlement_lifecycle.rs`) gains
+`policy_authority_public_key`, the retained faucet advertisement's
+`authority_public_key`, which `verify_account_faucet_prepared_transaction_v1`
+(`iroha/src/client.rs`) binds to `policy_authority` before it verifies the
+envelope (section 6.2, series step 3); and `accountPublicKeyAdmit`, the
+key-admission export below (series step 6). Its transaction finalizers gain
+nothing: `finalize_signed_transaction` already receives the signer's
 `publicKey`, which becomes the witness, and it and
 `build_transfer_asset_payload` and `transaction_signing_algorithm` take the
 algorithm from the authority's clear curve byte and the binding from
-`AccountId::new` in place of `try_signatory`. A native key-admission export replaces the SDK uses of account
-construction as a key validator (Swift `ValidatorStakingNoritoV1`,
-`ToriiSumeragiModels`, `TransactionFeePaymentValidation`; Kotlin
-`AccountAddressNative.validateSingle`).
+`AccountId::new` in place of `try_signatory`.
+
+The Python onboarding receipt mirror (`iroha_python_rs/src/lib.rs`
+`PythonAccountOnboardingPlanReceiptV1`) gains `authority_public_key` with the
+section 6.2 receipt, in series step 3.
+
+**Key admission.** `CurveId::admit_public_key(self, key: &[u8]) ->
+Result<PublicKey, AccountAddressError>` (`iroha_data_model/src/account/curve.rs`)
+admits a key for a curve without building an account: the curve's algorithm
+must implement public-key parsing, then the key decodes canonically, at most
+`MAX_PUBLIC_KEY_PAYLOAD_BYTES`, as the account codec's private
+`decode_public_key` does. It lands in preparation. The exports over it land at
+series step 6: C `connect_norito_account_public_key_admit_v1(curve_id, key)`
+(0 when admitted, `-1` for a null key, otherwise `ERR_ACCOUNT_ADDRESS`, `-200`,
+with the address error JSON), JNI `nativeAdmitAccountPublicKey` and the
+JavaScript host's `accountPublicKeyAdmit`, whose refusals keep the `CODE: `
+prefix that `address.js` parses. They replace every SDK use of account
+construction as a key validator:
+- Swift `ValidatorStakingNoritoV1`, `ToriiSumeragiModels`,
+  `TransactionFeePaymentValidation`;
+- Kotlin `AccountAddressNative.validateSingle`;
+- JavaScript `address.js` `assertNativePublicKey`, which wraps each key in a
+  retired `0x02` address for the native renderer to admit (through
+  `validatePublicKeyForCurve`, eight call sites in five modules), and
+  `sumeragiTyped.js`, which builds an account to admit a key;
+- Python `address.py`, through a function of its own native module
+  (`iroha_python_rs`) over `CurveId::admit_public_key`.
+
+C# has no such use.
 
 SDK multisig types carry the policy: Kotlin `MultisigSpec.kt`, JavaScript
 `buildRegisterMultisigInstruction` (the ID is derived from the policy), Swift,
@@ -1471,9 +1551,10 @@ JavaScript `AccountAddress.controllerInfo` and `multisigPolicyInfo` and the
 Python `_multisig_account_id_archive`. Account ordering helpers (Swift
 `musubiNormalizedAccountV1`, `musubiMaintainerAccountOrderKey`; JavaScript
 `noritoStakingCodecs.accountOrder`; Python `validator_staking._account_order`)
-use ID byte order. BLAKE2b with personalization and 48-byte output is needed in
-Kotlin (`Blake2b.kt`), Swift (`Blake2b.swift`, currently private) and C#
-(`Norito/Blake2b.cs`, currently unkeyed 32-byte only).
+use ID byte order. BLAKE2b with personalization and 48-byte output exists in
+Kotlin (`Blake2b.digest(message, outLen, personalization)`) and Swift (the
+public `Blake2b.hash384(_:personal:)`); C# needs it (`Norito/Blake2b.cs` is
+unkeyed and 32-byte only).
 
 **SDK canonical-request auth.** The request's auth object carries the signer's
 public key, and the signer stays a pure signing callback. No SDK reads the key
@@ -1519,10 +1600,58 @@ object holds the key. Remaining SDK items:
    series step 6. Python's own call sites (SoraFS reputation, hedging billing,
    onboarding current state) pass the auth object's key, and the fee quote
    (`iroha_python/tx.py`) passes the key pair's. Kotlin builds no auth object
-   itself; applications pass the key.
+   itself; applications pass the key. Its KAGEMUSHA enrollment request
+   (`HttpClientTransport.kt` `buildKagemushaWalletEnrollmentRequestV1`) takes
+   the key from `ToriiCanonicalRequestAuth.publicKey`, not from the account.
 
-**C# hand encoders.** The C# SDK writes these frames itself, without the native
-bridge (`csharp/src/Hyperledger.Iroha.Sdk/`):
+**SDK hand codecs.** Every SDK writes or reads `SignedTransaction` and the
+Norito `AccountId` itself, without the native bridge. The site list, with line
+numbers, is the SDK inventory of 2026-12-10 (`flip-sdk-inventory.md`, kept with
+the cutover working notes outside this repository); this section names the
+modules. Rules:
+
+1. A hand encoder of `SignedTransaction` writes the witness as the fourth and
+   last field (section 5.2) and the bundle in the section 5.4 layout, and
+   writes only a witness that binds the authority (section 5.1). A hand decoder
+   reads the witness before it requires the end of the frame. Every such
+   decoder is strict today, so until it changes it refuses a transaction that a
+   node or an ABI 34 bridge built.
+2. A hand codec of the Norito `AccountId` writes and reads the controller enum
+   (`AccountController`), built from the controller it reads out of the ID,
+   until the flip, and the 50 ID bytes from the flip (section 2.3).
+3. After a native parse an SDK reads nothing more out of the ID bytes. The
+   controller decode that follows today's native parse becomes the exact
+   50-byte parse at the flip; until then it refuses every commitment ID.
+4. The `SignedTransaction` codecs change at series step 6 with the native
+   bridge build, and the `AccountId` codecs and parses at the flip.
+
+| SDK | `SignedTransaction` | Norito `AccountId` | Controller decode after the native parse |
+| --- | --- | --- | --- |
+| Kotlin (`core-jvm`, under `org/hyperledger/iroha/sdk/`) | `tx/norito/SignedTransactionEncoder.kt`, `tx/TransactionBuilder.kt`, `tx/MultisigSignature.kt`, `tx/SignedTransactionHasher.kt`; the prepared-transaction intake of `alias/AccountOnboardingPreparedVerifier.kt` and `alias/AccountFaucetPreparedVerifier.kt` | `tx/norito/TransactionPayloadAdapter.kt` (`AccountIdAdapter`); `core/model/instructions/TransferWirePayloadEncoder.kt` (`encodeAccountIdPayload`, `decodeAccountIdPayload`, shared by about 12 files); `offline/KagemushaWalletAccountOriginalV1.kt` | `address/AccountAddress.kt`, after `AccountAddressNative.validateCanonical` |
+| Swift (`IrohaSwift/Sources/IrohaSwift/`) | `TransactionEncoder.swift` (`encodeSignedTransaction`), `InstructionTransactionV1.swift`, `ToriiCanonicalTransactionDraft.swift` (`finalize`, `inspectSignedTransaction`) | `AccountAddress.swift` (`noritoAccountControllerPayload` and the compact decoder, 12 call sites); `CanonicalNoritoEncoding.swift` (`encodeAccountId`, 64 call sites); `KagemushaWalletAccountOriginalV1.swift` | `AccountAddress.swift` `fromCanonicalBytes`, `parseCanonicalI105` |
+| JavaScript (`javascript/iroha_js/src/`) | the browser `transactionCodec.js` (`bareSignedTransaction`, `signedTransactionParts`) | `noritoValueCodecs.js` (`encodeAccountIdValue`, `decodeAccountIdValue`, public API); `transactionCodec.js` (`accountArchive`, `validateAccountArchive`); `toriiClient.js` (`identifierAccountIdPayload`) | `address.js` `fromCanonicalBytes`, `fromI105`, `fromAccountId`, `parseEncoded` |
+| Python | a decoder only: `iroha_python/privacy_exact12.py` (`_validate_signed_transaction_v1`) | `iroha_torii_client/identifier_receipts.py` (`_identifier_account_id_payload`); `iroha_python/validator_staking.py` (`_account_encode`, `_account_decode`); `iroha_torii_client/client.py` (`_multisig_account_id_archive`, removed above) | none |
+| C# (`csharp/src/Hyperledger.Iroha.Sdk/`) | `Transactions/TransactionWireCodec.cs` (`EncodeSignedTransaction`, `DecodeSignedTransaction`); `Transactions/SignedTransactionEnvelope.cs` (`ValidateSignedTransactionFields`, `FromNativeSignedBytes`); `Torii/ToriiClient.cs` (`ValidatePreparedWire`) | `Transactions/TransactionWireCodec.cs` (`EncodeAccountController`, `DecodeAccountController`); `Transactions/TransactionEncodingContext.cs` (`ToWireController`) | none |
+
+**Preparation in the SDKs.** The SDKs prepare as the Rust crates do (section
+9.4, phase 1), with every byte unchanged before the flip:
+- One module per SDK owns account ID encoding and every read out of an ID
+  (class, curve, key, policy); the hand codecs above and every other reader call
+  it. At the flip it moves to the SDK's 50-byte codec: Kotlin
+  `AccountIdCommitment.kt`, Swift `AccountIdCommitment.swift`, JavaScript
+  `accountIdCommitment.js` and Python `iroha_torii_client/account_id_commitment.py`
+  exist today and are unused; C# gains one.
+- A check whose meaning would invert at the flip without failing moves to that
+  module's class accessor. JavaScript `governanceProposalV1.js` and Python
+  `iroha_torii_client/governance_proposals.py` test byte 1 of each reference
+  provider account as the single-key controller tag. From the flip byte 1 is
+  the curve identifier, non-zero for a single key and `0x00` for multisig and
+  protocol IDs, so the same test would refuse every single-key provider and
+  admit multisig and protocol IDs. The class accessor tests byte 0 for `0x04`
+  from the flip.
+
+**C# hand encoders.** Beyond the table, the C# SDK writes these frames itself
+(`csharp/src/Hyperledger.Iroha.Sdk/`):
 
 - `Queries/SignedQueryBuilder.cs` and `Queries/SignedIterableQueryBuilder.cs`
   (`BuildSigned`) write the `signature` and `payload` fields of `SignedQuery`.
@@ -1543,7 +1672,7 @@ bridge (`csharp/src/Hyperledger.Iroha.Sdk/`):
   flip it writes the 50 ID bytes (section 2.3).
 
 The query and transaction frames change at series step 6, with the other SDK
-changes. Until then the C# frames lack the witnesses; no series commit is
+changes. Until then the SDK frames lack the witnesses; no series commit is
 deployable (section 9.4). The account encoding changes at the flip.
 
 Pre-existing defect fixed on the way: C# `CurveId`
@@ -1968,6 +2097,28 @@ reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
 and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
 Taira's fresh genesis invalidates.
+
+Two of these are also inputs. `fixtures/account/address_vectors.json` and
+`multisig_wire_v1.json` (written by `kotlin-fixture-gen multisig-accounts-v1`)
+hold retired-layout IDs written by the Rust codec, and three programs read them:
+- `scripts/account_id_commitment_vectors.py` takes two section 10 keys from the
+  members of the `all-eleven-algorithms` policy of `multisig_wire_v1.json`, each
+  pinned by SHA-256, and before it writes anything reproduces the 31
+  retired-layout encodings of both files (section 10);
+- `scripts/account_rekey_vectors.py` takes the 21 retired-layout IDs of both
+  files as `R` inputs (section 10);
+- `kotlin-fixture-gen fastpq-balance-keys-v1` (`src/fastpq_balance_keys.rs`)
+  compiles `multisig_wire_v1.json` in, decodes each `account_id_frame_hex` as an
+  `AccountId` and writes `fixtures/fastpq/balance_key_v1.json` from them.
+
+Regenerated in the commitment layout, the two files fail the first program's
+retired-layout self-check, and so both programs' `--check`. The pinned keys
+survive only if regeneration keeps the policy members byte for byte, which the
+pins detect. The balance-key generator writes the regenerated balance keys once
+`multisig_wire_v1.json` is regenerated, so it runs after it. Deleting either
+file instead stops both programs, and deleting `multisig_wire_v1.json` stops
+`kotlin-fixture-gen` from compiling. Open item 31 asks how the two programs keep
+their retired-layout inputs.
 
 Pinned frames that fail from the series step that changes their layout until
 phase 4 regenerates them (section 9.4):
@@ -2616,7 +2767,11 @@ series commit is deployable. The cutover lands in four phases.
      Clients and SDK transports outside a browser may send it from this
      phase; a browser transport sends it only once Taira's CORS allow-lists
      name it and are deployed (section 9.2);
-   - the SDKs gain the commitment helpers (section 6.7).
+   - `CurveId::admit_public_key` admits a key without building an account
+     (section 6.7, key admission);
+   - in each SDK one module owns account ID encoding and every read out of an
+     ID, and the two reference-provider checks that would invert move to its
+     class accessor (section 6.7, preparation in the SDKs).
 2. **Cutover series.** A declared series of compiling commits carries and
    checks every witness while the ID still embeds the controller. The binding
    helpers (`account/signer_binding.rs` `bind_signer_key`, `bind_signer_witness`
@@ -2627,13 +2782,18 @@ series commit is deployable. The cutover lands in four phases.
    1. the transaction witness and the admission order (sections 5.2 to 5.4;
       the fee basis gains its witness term at the flip, section 5.8);
    2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
-   3. the object witnesses of section 6.2;
+   3. the object witnesses of section 6.2 and the KAGEMUSHA account key of
+      section 6.5 (its objects and the originals digest), with the native
+      inputs they need: the five KAGEMUSHA exports, the JavaScript host's
+      faucet key input and the Python onboarding receipt mirror (section 6.7);
    4. the controller record, with registration, rekey and the multisig single
       source (sections 7.1 and 7.3);
    5. the IVM ABI change (section 6.6);
    6. the Torii header requirement, with Connect (section 6.4), the native
-      bridge ABI's one move to 34 and the SDKs, including the C# hand encoders
-      of `SignedQuery` and `SignedTransaction` (sections 6.3 and 6.7).
+      bridge ABI's one move to 34 (`PRIVACY_BRIDGE_ABI_VERSION_V1`, from which
+      the bridge constant derives), the key-admission exports and the SDKs,
+      including their hand codecs of `SignedTransaction` and C#'s of
+      `SignedQuery` (sections 6.3 and 6.7).
 
    Series step 1 is one commit. It spans the data model (the carried witness
    and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
@@ -2656,8 +2816,9 @@ series commit is deployable. The cutover lands in four phases.
 
    Native bridge. An export's signature changes in the series step that needs
    it to compile: the committed-query finalize export and its JNI form
-   (section 6.7) in step 2, when `SignedQuery` gains its field. Every other
-   change in the section 6.7 table lands by step 6. The ABI constant
+   (section 6.7) in step 2, when `SignedQuery` gains its field, and the five
+   KAGEMUSHA exports and their JNI forms in step 3, with the runtime methods
+   they call. Every other change in the section 6.7 table lands by step 6. The ABI constant
    (`PRIVACY_BRIDGE_ABI_VERSION_V1`) moves from 33 to 34 once, at step 6, so
    ABI 34 names one set of exports. From step 1 the bridge's transaction frames
    differ from those of an ABI 33 artifact, and from step 2 its exports do, so
@@ -2937,7 +3098,14 @@ Decided during implementation (2026-12-10), for owner review:
 - The multisig read-permission exports take the bound policy and no separate
   signer key; the signer is the policy's member at index 0, as the builder
   admits only 1-of-1 policies, and a wider builder takes a member index, not a
-  key (section 6.7).
+  key (section 6.7). The policy is one canonical Norito `MultisigPolicy` frame
+  right after `authority` (C and JNI), at most 4,096 bytes, which covers the
+  only admitted shape (1-of-1 with an Ed25519 member). A policy that does not
+  bind gives `ERR_TRANSACTION_SIGN` (`-32`), the code the single-key signing
+  exports give a private key that does not control the authority, and so does a
+  signing key that is not member 0 (today `-4`); malformed, oversized and
+  not-1-of-1 inputs give `ERR_AUTHORITY_PARSE` (`-4`). No code number is new
+  (section 6.7).
 - The fee basis's witness term is the bare canonical Norito length of the
   `AuthorityWitness` value (50 bytes for an Ed25519 single key), without the
   envelope's field prefix. `fee_metered_bytes` adds it at the flip, and step
@@ -2987,17 +3155,17 @@ Decided during implementation (2026-12-10), for owner review:
   yields only its encoding and length, on `SignedQuery` and
   `SignedSealedTransactionCommitment` alike (section 5.5).
 - An export of the native bridge changes in the series step that needs it to
-  compile (the committed-query finalize export in step 2), and every section
-  6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
+  compile (the committed-query finalize export in step 2, the KAGEMUSHA exports
+  in step 3), and every section 6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
   ABI 33 artifact is built from a series commit, so the SDK suites that load
   the bridge run from step 6 (sections 6.7 and 9.4).
 - The SDK canonical-request auth object carries the public key and the signer
   stays a signing callback. The key is optional until series step 6 and
   required for single-key requests after it, and every SDK classes
   `X-Iroha-Public-Key` as it classes `X-Iroha-Account` (section 6.7).
-- The C# SDK's hand encoders of `SignedQuery` and `SignedTransaction` gain the
-  witnesses at series step 6, and its account encoding changes at the flip
-  (sections 6.7 and 9.4).
+- The SDK hand codecs of `SignedTransaction` (every SDK) and of `SignedQuery`
+  (C#) gain the witnesses at series step 6, and the SDK hand codecs of the
+  Norito `AccountId` change at the flip (sections 6.7 and 9.4).
 - Nothing covers an `Observation`'s carried `provider_key`, and nothing needs
   to: only one key binds a provider, so a substituted key fails
   `provider_key()` before any signature is read, and on submission the
@@ -3007,6 +3175,34 @@ Decided during implementation (2026-12-10), for owner review:
   "relay bandwidth proof verifier key does not match the verifier" and "VPN
   quote operator key does not match the operator account". The ticket and
   relay variants also report a multisig or protocol signer (section 6.2).
+- No producer emits an object whose witness does not bind: transactions,
+  sealed commitments, Connect approvals and the section 6.2 objects with a
+  `try_sign`. Query signing is the one exception (sections 5.1 and 5.5).
+- The Connect approval key is one canonical Norito `PublicKey` frame after
+  `account_id`. The encoder refuses a key that does not bind `account_id` or
+  whose algorithm differs from `alg` before it produces a frame, the verifier
+  keeps its own checks, and a new export returns the key of an Approve frame
+  (sections 6.4 and 6.7).
+- Key admission is `CurveId::admit_public_key`, which lands in preparation;
+  C `connect_norito_account_public_key_admit_v1`, JNI
+  `nativeAdmitAccountPublicKey` and the JavaScript host's
+  `accountPublicKeyAdmit` call it from series step 6 (section 6.7).
+- The five KAGEMUSHA exports take the 32-byte key, and each runs the section
+  6.5 checks itself; open finish and Spartan authorize also refuse a key other
+  than the one their pending challenge retained. The section 6.5 objects and
+  originals digest land in series step 3 with the other object witnesses, and
+  the five exports change there because they must to compile (sections 6.5 and
+  9.4).
+- `NATIVE_SIGNER_JNI_CONTRACT_REVISION` stays 7, because ABI 34 distinguishes
+  the changed descriptors (section 6.7).
+- The JavaScript host's faucet key input and the Python onboarding receipt
+  mirror are section 6.2 objects and land in series step 3;
+  `PRIVACY_BRIDGE_ABI_VERSION_V1` moves from 33 to 34 at step 6 with the bridge
+  constant (sections 6.7 and 9.4).
+- The SDKs prepare as the Rust crates do: one module per SDK owns account ID
+  encoding and every read out of an ID, with bytes unchanged before the flip,
+  and the two reference-provider checks that would invert silently move to its
+  class accessor in preparation (section 6.7).
 
 Still open:
 
@@ -3343,18 +3539,26 @@ Still open:
     in the governance capabilities (`gov.rs`). The clients compare it with
     their own constant:
     - Rust `evaluate_node_compatibility` (`iroha/src/client.rs`);
-    - Kotlin `ToriiTransactionCompatibility.EXPECTED_DATA_MODEL_VERSION`;
-    - JavaScript `toriiCompatibility.js`;
+    - Kotlin `ToriiTransactionCompatibility.EXPECTED_DATA_MODEL_VERSION`
+      (`ToriiTransactionCompatibility.kt`);
+    - JavaScript `EXPECTED_DATA_MODEL_VERSION` (`toriiCompatibility.js`);
     - Python `iroha_python/client.py` `DATA_MODEL_VERSION` and
       `parliament_api.py`;
-    - Swift `ToriiNodeCapabilities.expectedDataModelVersion`.
+    - Swift `ToriiNodeCapabilities.expectedDataModelVersion`
+      (`ToriiClient.swift`);
+    - C# `ToriiNodeCapabilities.ExpectedDataModelVersion`
+      (`Torii/ToriiNodeCapabilities.cs`).
 
     The same response's `signed_transaction_schema_hash_hex` is
     `norito::schema::identity::frame_hash::<SignedTransaction>()`, a hash of
     the declared frame name (`norito.md`, "Schema Hash Details"). Neither the
     added witness field nor the changed layout of the types that contain
     `AccountId` changes it. The Rust client, Kotlin, Swift and JavaScript
-    `smartContractDeployment.js` compare it. `norito.md` also says a frame name
+    `smartContractDeployment.js` compare it. Kotlin
+    (`EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX`), Swift
+    (`expectedSignedTransactionSchemaHashHex`) and C#
+    (`ExpectedSignedTransactionSchemaHashHex`, `ToriiNodeCapabilities.cs`) pin
+    its value, so a changed frame name changes those constants too. `norito.md` also says a frame name
     must not be reused for a different layout. No peer handshake reads either
     value. The handshake binds the `NetworkId` and the host profiles
     (`first_release_history_cutover.md`). Taira's fresh genesis changes its
@@ -3411,6 +3615,24 @@ Still open:
     re-creates the old ID by implicit receive (section 7.3), the old key reads
     as that new, empty account. Decision needed: (a) or (b). The edit to
     `account_signing_keys.md` is outside this record.
+31. Retired-layout inputs after regeneration (section 9.1). Phase 4
+    regenerates `address_vectors.json` and `multisig_wire_v1.json`, which
+    `scripts/account_id_commitment_vectors.py` and
+    `scripts/account_rekey_vectors.py` read as retired-layout inputs, while the
+    re-keying vectors stay pinned until Minamoto's adoption (section 9.3.6).
+    Proposed (spec lane, for owner review):
+    - the regenerated `multisig_wire_v1.json` keeps the members of the
+      `all-eleven-algorithms` policy byte for byte, so the SHA-256 pins hold,
+      and section 10's V6 names that policy member as its key source in place
+      of byte 5 of the `ml-dsa` case;
+    - the self-check moves to the controllers and I105 literals of the
+      regenerated files, as its `TODO(account-id cutover)` says, and section 10
+      and the check output stop counting 31 retired-layout encodings;
+    - `account_rekey_vectors.py` reads its 21 retired-layout inputs from the
+      `retired_id_hex` and `retired_i105` of the committed `rekey_vectors.json`,
+      which every `R` vector records, and is deleted with the adoption import.
+
+    Decision needed: this, or a frozen retired-layout copy of the two files.
 
 ## Appendix A. Reference algorithm
 
