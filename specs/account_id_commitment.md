@@ -747,7 +747,13 @@ Notes:
   (`tx.rs`) separate framing and length measurement, which L needs, from that
   work. This follows from "L moves first" (no hashing, key decoding or
   verification is spent on an oversized transaction) and from step A's
-  placement (no key of a disallowed algorithm is parsed).
+  placement (no key of a disallowed algorithm is parsed). Series step 1 lands
+  the part the witness touches (no key decode, signature verification, use of
+  cached evidence or allocation proportional to the witness before L and A),
+  and unit 1b, directly after it, moves the rest behind L and A: identity
+  framing and hashes, metadata JSON depth parsing and the evidence lookup,
+  which precede L on Torii decode and on shared, gossip and block preparation
+  as they do at the base commit (section 9.4; open item 32).
 - **Batch prechecks.** No batch path applies L to A before batching today:
   block validation (`block.rs` `precheck_bls_transaction_signatures` and
   `verify_ed25519_groups`), gossip ingress (`gossiper.rs`
@@ -762,9 +768,14 @@ Notes:
   there, so the error of an earlier step keeps its precedence and a transaction
   gets the same verdict whether it arrives alone or in a batch. No path returns
   a batch verdict directly (Torii `routing.rs`, gossip `gossiper.rs`, block
-  `verify_ed25519_groups`). Gossip deduplicates byte-identical frames early but
-  claims a transaction's intent identity only after its envelope passes, so an
-  invalid envelope with the same intent never displaces a valid one.
+  `verify_ed25519_groups`). A failed batch gives a member a negative verdict
+  only for a failing equation that bisection or an individual check
+  established; when none is established (a local refusal inside the batch
+  verifier), every member stays unverified and is verified individually at the
+  captured context (series step 1). Gossip deduplicates byte-identical frames
+  early but claims a transaction's intent identity only after its envelope
+  passes, so an invalid envelope with the same intent never displaces a valid
+  one.
 - **Torii's own checks come after.** Torii's registered-multisig guard
   (`routing.rs` `reject_direct_multisig_signing`, on both submission paths) and
   the application routes that build or receive a transaction and verify it
@@ -1209,6 +1220,13 @@ discovery refuses an advertisement whose key does not bind ("faucet policy
 authority key is invalid") before it retains it. The prepared claim verifier
 still binds the key before the envelope signature, with the existing
 prepared-envelope failure. Recorded for owner review in section 11.
+Producers take the faucet key from the input that already pins the faucet
+authority. The test network's beacon fixture and the public reset's runtime
+clients take it from the generated `client.toml` (`[account].public_key`),
+assuming that the localnet operator there is the generated faucet authority
+(`sora_network` renders `torii.faucet.authority` from that identity). The
+assumption is to be confirmed by a run; if a profile differs, those paths fail
+closed with the binding error instead of accepting a wrong key.
 
 ### 6.3 Torii
 
@@ -2092,9 +2110,13 @@ are charged at transaction level, like write 3, in the open fee meter:
   payload.
 
 That level is the coordinator's provisional ruling and Codex's recommendation
-(open item 21, option (b)), not an owner decision. Open item 21 also asks how
-the quote prices these writes and whether record gas counts toward
-`gas_limit_per_block`.
+(open item 21, option (b)), not an owner decision, and so is counting record
+gas toward `gas_limit_per_block`: `enforce_transaction_gas_fits_block` keeps
+its existing base check first, then checks prior block usage, the caller's gas
+and outstanding record gas as separate `u128` components. Open item 21 also
+asks how the quote prices these writes, and whether it is intended that record
+writes outside a signed fee meter (a data or time trigger running
+`AddSignatory`) reserve and pay nothing for record gas.
 
 Every multisig account therefore has a record (none is created implicitly),
 protocol accounts never have one, and a single-key account lacks one only while
@@ -3164,7 +3186,9 @@ The cutover lands in four phases.
    until the flip and with the commitment after it, so every check in the
    series is enforced before the flip. In order:
    1. the transaction witness and the admission order (sections 5.2 to 5.4;
-      the fee basis gains its witness term at the flip, section 5.8);
+      the fee basis gains its witness term at the flip, section 5.8),
+      followed directly by unit 1b, which moves the remaining preparation
+      behind L and A (below);
    2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
    3. the object witnesses of section 6.2 and the KAGEMUSHA account key of
       section 6.5 (its objects and the originals digest), with the native
@@ -3190,6 +3214,39 @@ The cutover lands in four phases.
    verify without calling `verify_signature`. Each takes its key from the
    checked accessor of section 4 (section 5.3, checked accessor on every fast
    path).
+
+   Unit 1b is its own commit, directly after series step 1 and before step 2
+   (the coordinator's provisional ruling, open item 32). It moves the work that
+   precedes L at the base commit behind L and A on every ingress:
+   - D1: preparation splits into framing with the counting length, which L
+     needs, and identities (envelope, intent and payload hashes, the entrypoint
+     frame, metadata JSON depths), computed lazily and readable only with proof
+     that the pre-signature checks passed. One owner type per candidate holds
+     the candidate and its prepared metadata, so S reads the message, and L the
+     length, of the candidate that owns them;
+   - D2: block validation runs the per-input gate (the envelope checks, L, W1
+     to W4, the bundle checks and A) over every external input before
+     execution-context alignment and the Merkle, duplicate and committed
+     checks;
+   - D3: gossip keeps byte-identical frame deduplication first and moves the
+     entrypoint known-status and intent lookups after the gate;
+   - D4: Torii decode returns framing only; Torii reads hashes only from an
+     accepted transaction already, so its change is tests.
+
+   Under D2 a block with a block-level fault and a faulty input reports the
+   input's refusal (for example the limit error) where it reported the
+   block-level one (for example `DuplicateTransactions`). The block is refused
+   either way, and every honest node reports the same error. Regression
+   evidence: per-ingress counters (Torii decode, shared and queue preparation,
+   gossip, block) of identity hashes, metadata depth parses and evidence
+   lookups, each zero for an envelope one byte over governed L and for a
+   correctly bound input with a policy-denied algorithm; the real Torii single
+   submission handler; warm and cold evidence; and blocks with two faults,
+   each reporting the first error D2 chooses.
+
+   The units that make local refusals defer (section 11, decided during
+   implementation on 2026-12-11) also stack after step 1, each its own
+   commit. None of them changes a witness rule.
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3653,9 +3710,13 @@ The coordinator's provisional rulings:
 - Series step 4 (the s4 lane's questions):
   1. Open item 21: write 3, write 2 inside `MultisigRegister` and the
      State-computed write 4 are transaction-level charges in the fee meter
-     (option (b)), and record gas is left out of the block gas check
-     (`enforce_transaction_gas_fits_block`). Codex agrees on (b) and disagrees
-     on the block check (open item 21).
+     (option (b)), and record gas counts toward `gas_limit_per_block`:
+     `enforce_transaction_gas_fits_block` keeps its base check first, then
+     checks prior block usage, the caller's gas and outstanding record gas as
+     separate `u128` components. This is Codex's form; the step 4 draft
+     switches the count with one constant,
+     `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK` in
+     `executor_execution_fee.rs`.
   2. Write 3 runs after the fee meter opens and before the effect budget, so
      the record is not an effect-budget entry (section 7.1).
   3. The revealed key's implementation check uses
@@ -3694,7 +3755,10 @@ The coordinator's provisional rulings:
     public setter skips the binding. This settles private settlement's
     `set_sponsor`: `sponsor` and its policy are set together.
   - Producers bind at construction (section 5.1):
-    `AccountFaucetPolicyV1::try_new` binds its key.
+    `AccountFaucetPolicyV1::try_new` binds its key. Assumption to confirm:
+    the localnet operator in the generated `client.toml` is the generated
+    faucet authority, so the test network and public-reset producers take the
+    faucet key from it (section 6.2).
   - Call sites outside the drafts are fixed by their owning lanes in the
     compile phase.
 - Series step 3, KAGEMUSHA (the S3K lane's questions): the key is a C struct
@@ -3709,6 +3773,54 @@ The coordinator's provisional rulings:
   (sections 6.5 and 6.7). The draft's 1,024-byte key-frame bound was not
   accepted until it was shown to admit every key a KAGEMUSHA account can have
   (next list).
+- Series step 1, after Codex's round 3A review: the remainder of section 5.3's
+  preparation rule lands as unit 1b, directly after step 1, with D2. That is
+  open item 32, an owner decision this ruling only anticipates.
+- Local refusals defer (units after step 1). Codex's round 3A review found
+  defects that exist at the base commit `303b8e59ba` independently of the
+  witness: its findings 1, 2, 3, 4 and 7, and the positive-override part of
+  finding 6. Each turns a node-local failure into a completed verdict, or lets
+  an internal caller assert a verified signature without an equation receipt:
+  - B1 (finding 1): a failed scratch reservation in Ed25519 batch
+    verification (`iroha_crypto` `try_reserve`) becomes `BadSignature`. It
+    becomes a typed local-resource error.
+  - B2 (finding 2): a local refusal of the metadata JSON parser (allocation or
+    the inherited decode allowance) becomes a cached `TransactionLimitError`.
+    The refusal is classified while the parser scope is live, and only
+    completed depths are cached.
+  - B3 (finding 3): an unavailable implementation becomes a rejection in lane
+    wire decode of an embedded controller (`AdmissionError::Encoding`, then
+    `Invalid`), in genesis (`InvalidSignature`, `InvalidTransactionSignature`)
+    and in the two DA boolean signature helpers; the other mappers Codex lists
+    lose the cause too. Each preserves the typed crypto failure, as gossip does
+    with `crypto_public_key_decode_deferred`.
+  - B4 (finding 4): a failed read of a sealed reveal's pending record becomes
+    replay non-membership, a `u64::MAX` sort key or a completed
+    `InternalError`. One fallible lookup serves all three callers; it is absent
+    only on a real miss and defers on a local read failure.
+  - B5 (finding 7): `expect`s and panics under an exhausted encode budget
+    (cold block identity preparation, the preparation count, `HashOf::new` in
+    single and multisig S, accepted-frame caching, sealed-reveal commitment
+    encoding, the generic carrier's outer hash, and the fee quote, fee
+    execution and receipt validation) become fallible and defer. Step 1 itself
+    fixes the new L adapter's classification.
+  - A8 (finding 6): `SignatureCheck::Override(Ok(()))` from
+    `signature_prechecked` and `PrecheckedSingleEd25519` become constructible
+    only from a verifier result bound to its message, key and signature. The
+    pairing of a candidate with its own prepared metadata is unit 1b's D1.
+
+  They land as separate commits stacked after series step 1, not in the
+  witness commit, each with a regression on the real refused input and a
+  statement of what two honest nodes then do. The call-site part of finding 1
+  is in step 1: a failed batch with no established failing equation gives no
+  member a negative verdict (section 5.3, batch prechecks). Core established
+  that every build containing `iroha_core` has every crypto backend:
+  `iroha_core` depends on `ivm` unconditionally, `ivm` enables `iroha_crypto`'s
+  `node-crypto` and `sm`, and `node-crypto` is `application` (with `pqc`),
+  `consensus` (with `bls`), `gost` and `sm`. In shipped nodes, therefore, the
+  unavailable-implementation paths of B3 are defence in depth. For the owner:
+  Codex's verdict counted these findings as blocking series step 1, and the
+  coordinator ruled otherwise.
 
 The spec lane's rulings in this revision, with Codex's recommendation where it
 was asked:
@@ -3762,22 +3874,67 @@ was asked:
 Owner decisions still needed. One entry each; the numbered items after this
 list hold the evidence.
 
+- **Item 32, "Preparation follows L and A": where it lands.**
+  - Question: whether the rest of section 5.3's preparation rule lands inside
+    series step 1, directly after it, or not at all.
+  - Facts: after Codex's round 3A review, the step 1 patch set performs no
+    key decode, signature verification, evidence use or allocation
+    proportional to the witness before L and A; Core's admission-work probe
+    tests and the data model's counting-allocator target
+    (`iroha_data_model/tests/authority_witness_allocations.rs`) pin that.
+    Identity framing and hashing, metadata JSON depth parsing and the evidence
+    lookup still precede L on Torii-facing decode and on shared, gossip and
+    block preparation, exactly as at the base commit. Moving them is a reorder
+    of about 1,000 to 1,500 lines (unit 1b's D1 to D4, section 9.4). Codex
+    re-graded this remainder from High to Low resource hardening, found no
+    input on which two honest nodes differ because of it, and found that it
+    bypasses neither witness binding nor bundle presence.
+  - Options, with the risk Codex states for each: (a) inside step 1, which
+    meets the written order at once but adds the reorder's review risk to the
+    witness cutover; (b) its own commit directly after step 1, which keeps the
+    reorder reviewable on its own, at the risk that the interim deviation from
+    section 5.3 becomes permanent (step 1 must still refuse a foreign witness
+    and a wrong bundle on every fast path); (c) narrow the section 5.3 bullet
+    to what step 1 does, which keeps a bounded pre-authentication cost
+    indefinitely and needs a canonical-frame cap proven on every eligible
+    path, CPU and peak-heap measurements for metadata-heavy inputs, and
+    counters proving no early evidence lookup, witness-key decode, signature
+    verification or witness-proportional scratch (shared hashing materializes
+    the witness and bundle buffers today). For blocks, D2 (the per-input gate
+    before block-level checks, as section 5.3 reads) or D2' (block-level
+    identities first, which needs an explicit exception in section 5.3).
+  - Recommended: (b) with D2, by Codex, which says step 1 may land first on
+    this finding.
+  - Provisional ruling (coordinator, for owner review): (b) with D2, as unit
+    1b directly after series step 1 (section 9.4). Under D2 a block with two
+    faults can report the per-input refusal (for example the limit error)
+    where it reported a block-level one (for example
+    `DuplicateTransactions`); the verdict is unchanged.
+  - Blocks: nothing under the provisional ruling; under (a), the landing of
+    series step 1; under (c), the section 5.3 text and its evidence.
+  - Meanwhile: step 1 lands the part of the rule that the witness touches,
+    and unit 1b is designed (D1 to D4).
 - **Item 21, record gas for writes that depend on State.**
   - Question: how write 2 inside `MultisigRegister` and the State-computed
-    write 4 are charged, and whether record gas counts toward
-    `gas_limit_per_block`.
+    write 4 are charged; whether record gas counts toward
+    `gas_limit_per_block`; and whether it is intended that record writes
+    outside a signed fee meter (a data or time trigger running `AddSignatory`)
+    reserve and pay nothing for record gas, as under the step 4 draft.
   - Options: (a) a payload-independent bound per instruction; (b) a
     transaction-level charge like write 3's. Separately: count record gas in
     the block check, or not.
-  - Recommended: (b), by the coordinator (applied provisionally) and Codex.
-    On the block check the coordinator leaves record gas out; Codex counts it,
-    because transaction size and member limits bound aggregate work only
-    coarsely (a short `SetAccountQuorum` can write a policy close to
-    `max_tx_bytes`, and several fit in one block). The spec lane agrees with
-    Codex.
+  - Recommended: (b), with record gas counted in the block check as separate
+    `u128` components, by Codex, the coordinator (applied provisionally) and
+    the spec lane: transaction size and member limits bound aggregate work
+    only coarsely (a short `SetAccountQuorum` can write a policy close to
+    `max_tx_bytes`, and several fit in one block). None recorded for
+    triggers.
   - Blocks: the form of `enforce_transaction_gas_fits_block` and the step 4
     gas goldens.
-  - Meanwhile: step 4 is drafted with (b) and the block check unchanged.
+  - Meanwhile: step 4 is drafted with (b) and record gas counted toward the
+    block as separate components; `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
+    false` (`executor_execution_fee.rs`) would stop the count and skip the
+    reservation's block check, leaving the fee basis unchanged.
 - **Item 25, the `baseline_v1` evidence.**
   - Question: how the anchor-captured corpus is carried through the ABI move.
   - Options: (i) hybrid substitution and re-execution with an allowlist;
@@ -4157,7 +4314,11 @@ The open items in detail:
     reserve each charge before the record is inserted and deduct it from later
     execution budgets; and carry the reservation once into the completed
     output for success and accountable rejection, independent of fee
-    exemption.
+    exemption. The coordinator's provisional ruling adopts that form, and the
+    step 4 draft implements it. Owner question found while drafting: record
+    writes outside a signed fee meter (a data or time trigger running
+    `AddSignatory`) reserve nothing and pay nothing for record gas, as they pay
+    nothing today. Is that intended?
 22. DA ingest by an off-chain signing key for a multisig owner (section 6.3):
     `da/ingest.rs` `authenticate_da_ingest_request` checks that every DA
     authorization signer is a member of the owner's controller
@@ -4370,6 +4531,35 @@ The open items in detail:
       which every `R` vector records, and is deleted with the adoption import.
 
     Decision needed: this, or a frozen retired-layout copy of the two files.
+32. Where the rest of "Preparation follows L and A" (section 5.3) lands. What
+    precedes L at the base commit and in the step 1 patch set, per ingress:
+    - Torii-facing decode
+      (`DecodedVersionedSignedTransaction::from_verified_payload`) builds the
+      external entrypoint frame, hashes the signed envelope (the stateless
+      cache key), the entrypoint and the payload, and parses metadata JSON;
+    - shared preparation (`prepare_signed_metadata`, used by the queue, block
+      validation and the gossip fallback) computes the same identities and the
+      JSON depth trees;
+    - gossip computes the entrypoint identity for its known-status check, then
+      prepares hashes and JSON before the gate;
+    - block validation hashes every external entrypoint for execution-context
+      alignment, reads those hashes in the Merkle, duplicate and committed
+      checks, and prepares every input (`prepare_external_transactions`), all
+      before the per-input gate;
+    - the evidence lookup (`Ed25519EvidenceContext::get_single`) computes the
+      candidate's canonical identities.
+
+    `PreparedTransactionMetadata` is read field by field at about 90 sites
+    each for `entrypoint_hash` and `payload_hash` and about 130 for
+    `entrypoint_bytes`, which is why lazy identities are a pipeline reorder.
+    Codex's estimates of the extra digest input for one cold set of
+    identities, about the envelope bytes plus twice the payload bytes: about
+    192 MB per 64,000,000-byte Torii binary request, about 51 MiB per 17 MiB
+    gossip frame, about 48 MiB per 16 MiB block proposal, and about 30 MiB
+    for a shared-preparation candidate just over the default 10 MiB L. It
+    found no unbounded amplification. The options and the provisional
+    ruling are in the entry above; unit 1b and its evidence are in section
+    9.4.
 
 ## Appendix A. Reference algorithm
 
