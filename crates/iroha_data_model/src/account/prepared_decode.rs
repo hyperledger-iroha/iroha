@@ -268,9 +268,9 @@ impl AccountDestination {
                     .take()
                     .ok_or(Error::Invariant("missing original multisig policy"))?;
                 self.complete = Some(ChargedAccount {
-                    value: AccountId {
-                        controller: AccountController::Multisig(policy.value),
-                    },
+                    value: AccountId::from_embedded_controller(AccountController::Multisig(
+                        policy.value,
+                    )),
                     custody: policy.custody,
                 });
             }
@@ -285,9 +285,7 @@ fn bind_single(key: ChargedPublicKey) -> ChargedAccount {
     // owner. Constructing AccountId/Single only moves the existing compact Box.
     let (key, charge) = unsafe { key.into_allocation_parts() };
     ChargedAccount {
-        value: AccountId {
-            controller: AccountController::Single(key),
-        },
+        value: AccountId::from_embedded_controller(AccountController::Single(key)),
         custody: ControllerCustody::Single(charge),
     }
 }

@@ -239,9 +239,7 @@ impl Destination for Admitted<'_> {
         let policy = MultisigPolicy::from_serialized(version, threshold, values)
             .map_err(AccountAddressError::InvalidMultisigPolicy)?;
         Ok(ChargedAccount {
-            value: AccountId {
-                controller: AccountController::Multisig(policy),
-            },
+            value: AccountId::from_embedded_controller(AccountController::Multisig(policy)),
             custody: ControllerCustody::Multisig {
                 members: parts.charge,
                 keys: parts.keys,
