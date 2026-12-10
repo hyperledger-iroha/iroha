@@ -16463,7 +16463,11 @@ mod native_signer_returned_transaction_tests {
         let forged_signature =
             Signature::try_new(other.private_key(), &forged_builder.payload_hash_bytes())
                 .expect("sign payload hash with substituted key");
-        let forged = forged_builder.build_with_signature(forged_signature);
+        // The witness stays the authority's own key: the substituted signature
+        // must still reach verification and fail there.
+        let forged = forged_builder
+            .try_build_with_signature(forged_signature, signer.public_key())
+            .expect("the authority key controls the authority");
         assert!(forged.verify_signature().is_err());
         assert!(!native_signer_returned_exact_transaction(
             &forged, &payload, &authority

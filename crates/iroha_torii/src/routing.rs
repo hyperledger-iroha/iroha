@@ -3793,12 +3793,15 @@ fn decode_app_api_detached_signature(signature_b64: &str) -> Result<Signature> {
         ))
     })
 }
+/// Decode a detached Ed25519 authority signature together with the key that
+/// made it; the key must control `expected_authority`, and the caller builds the
+/// transaction under it.
 fn decode_app_api_detached_authority_signature(
     public_key_hex: Option<&str>,
     signature_b64: Option<&str>,
     expected_authority: &AccountId,
     mismatch_message: &'static str,
-) -> Result<Signature> {
+) -> Result<(PublicKey, Signature)> {
     let public_key_hex = public_key_hex
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -3812,10 +3815,10 @@ fn decode_app_api_detached_authority_signature(
     let public_key =
         PublicKey::from_bytes(Algorithm::Ed25519, &public_key_bytes)
             .map_err(|err| conversion_error(format!("invalid public_key_hex: {err}")))?;
-    if AccountId::new(public_key) != *expected_authority {
+    if AccountId::new(public_key.clone()) != *expected_authority {
         return Err(conversion_error(mismatch_message.to_owned()));
     }
-    decode_app_api_detached_signature(signature_b64)
+    Ok((public_key, decode_app_api_detached_signature(signature_b64)?))
 }
 #[cfg(all(feature = "app_api", test))]
 mod app_api_transaction_signing_tests {
@@ -3839,6 +3842,50 @@ mod app_api_transaction_signing_tests {
             )) => message,
             other => panic!("expected conversion error, got {other:?}"),
         }
+    }
+    routing_test! { sync detached_authority_signature_returns_the_key_the_transaction_builds_under
+        use base64::Engine as _;
+        let signer = checked_app_api_fixture_keypair(
+            vec![0x5d; 32],
+            "derive detached authority signer",
+        );
+        let authority = AccountId::new(signer.public_key().clone());
+        let builder = TransactionBuilder::new(
+            routing_test_network_id(0x5d),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
+            .expect("sign the detached payload hash");
+        let public_key_hex = hex::encode(signer.public_key().to_bytes().1);
+        let signature_b64 = base64::engine::general_purpose::STANDARD.encode(signature.payload());
+        let (signer_key, decoded) = decode_app_api_detached_authority_signature(
+            Some(&public_key_hex),
+            Some(&signature_b64),
+            &authority,
+            "public_key_hex does not match authority",
+        )
+        .expect("the authority's own key and signature decode");
+        assert_eq!(&signer_key, signer.public_key());
+        builder
+            .try_build_with_signature(decoded, &signer_key)
+            .expect("the returned key controls the authority")
+            .verify_signature()
+            .expect("the detached signature verifies under the returned key");
+        let other = checked_app_api_fixture_keypair(
+            vec![0x5e; 32],
+            "derive unrelated detached signer",
+        );
+        let message = expect_conversion(
+            decode_app_api_detached_authority_signature(
+                Some(&public_key_hex),
+                Some(&signature_b64),
+                &AccountId::new(other.public_key().clone()),
+                "public_key_hex does not match signer_account_id",
+            )
+            .expect_err("a key that does not control the authority is refused"),
+        );
+        assert_eq!(message, "public_key_hex does not match signer_account_id");
     }
     const CONTRACT_CALL_RESPONSE_FIELDS: [&str; 15] = [
         "ok", "submitted", "dataspace", "contract_address", "code_hash_hex", "abi_hash_hex",
@@ -9651,7 +9698,7 @@ mod multisig_guard_tests {
             vec![MultisigMember::new(signer_keypair.public_key().clone(), 1).unwrap()],
         )
         .unwrap();
-        let multisig_id = AccountId::new_multisig(policy);
+        let multisig_id = AccountId::new_multisig(policy.clone());
         let domain = Domain::new(domain_id.clone()).build(multisig_id.account());
         let multisig_account =
             Account::new(multisig_id.account().clone()).build(multisig_id.account());
@@ -9665,7 +9712,7 @@ mod multisig_guard_tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_executable(Executable::Instructions(Vec::new().into()))
-        .sign_multisig([signer_keypair.private_key()]);
+        .sign_multisig_with_policy(&policy, [signer_keypair.private_key()]);
         tx.verify_signature().expect("valid native multisig witness");
         let rejection = reject_direct_multisig_signing(&state, &tx);
         match rejection {
@@ -9718,7 +9765,7 @@ mod multisig_guard_tests {
             vec![MultisigMember::new(signer_keypair.public_key().clone(), 1).unwrap()],
         )
         .unwrap();
-        let multisig_id = AccountId::new_multisig(policy);
+        let multisig_id = AccountId::new_multisig(policy.clone());
         let domain = Domain::new(domain_id.clone()).build(multisig_id.account());
         let multisig_account =
             Account::new(multisig_id.account().clone()).build(multisig_id.account());
@@ -9733,7 +9780,7 @@ mod multisig_guard_tests {
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_executable(Executable::Instructions(vec![custom].into()))
-        .sign_multisig([signer_keypair.private_key()]);
+        .sign_multisig_with_policy(&policy, [signer_keypair.private_key()]);
         tx.verify_signature().expect("valid native multisig witness");
         let rejection = reject_direct_multisig_signing(&state, &tx);
         match rejection {
@@ -14565,13 +14612,17 @@ async fn submit_asset_transfer_request(
             // The authority binding was checked during normalization. Retain the
             // key here so a future signing-state extension cannot accidentally
             // erase that security-relevant check as dead code.
-            let expected_authority = AccountId::new(public_key);
+            let expected_authority = AccountId::new(public_key.clone());
             if expected_authority != transfer.authority {
                 return Err(conversion_error(
                     "public_key_hex does not control authority".to_owned(),
                 ));
             }
-            let transaction = builder.build_with_signature(signature);
+            let transaction = builder
+                .try_build_with_signature(signature, &public_key)
+                .map_err(|_| {
+                    conversion_error("public_key_hex does not control authority".to_owned())
+                })?;
             transaction.verify_signature().map_err(|error| {
                 conversion_error(format!(
                     "asset transfer detached signature verification failed: {error}"
@@ -14861,7 +14912,9 @@ mod asset_transfer_request_tests {
             &builder.payload_hash_bytes(),
         )
         .expect("sign asset-transfer fixture payload hash");
-        let transaction = builder.build_with_signature(signature.clone());
+        let transaction = builder
+            .try_build_with_signature(signature.clone(), authority_keypair.public_key())
+            .expect("the fixture key controls the transfer authority");
         transaction
             .verify_signature()
             .expect("signed asset-transfer fixture verifies");
@@ -15017,7 +15070,9 @@ mod asset_transfer_request_tests {
             &builder.payload_hash_bytes(),
         )
         .expect("sign payload hash");
-        let final_transaction = builder.build_with_signature(signature);
+        let final_transaction = builder
+            .try_build_with_signature(signature, authority_keypair.public_key())
+            .expect("the authority key controls the transfer authority");
         final_transaction
             .verify_signature()
             .expect("final signature verifies");
@@ -15052,12 +15107,17 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 = Some(signature_base64.clone());
         let (submitted, state) = normalize(request).expect("normalize exact submit");
-        let AssetTransferSigningState::Submit { signature, .. } = state else {
+        let AssetTransferSigningState::Submit {
+            public_key,
+            signature,
+        } = state
+        else {
             panic!("exact signing pair must select submit")
         };
         submitted
             .transaction_builder(fixture_network_id())
-            .build_with_signature(signature)
+            .try_build_with_signature(signature, &public_key)
+            .expect("the submitted key controls the transfer authority")
             .verify_signature()
             .expect("exact submit signature verifies");
         let mut request = fixture_request(&authority_keypair);
@@ -15065,13 +15125,18 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 = Some(signature_base64);
         let (tampered, state) = normalize(request).expect("normalize tampered submit shape");
-        let AssetTransferSigningState::Submit { signature, .. } = state else {
+        let AssetTransferSigningState::Submit {
+            public_key,
+            signature,
+        } = state
+        else {
             panic!("complete signing fields select submit")
         };
         assert!(
             tampered
                 .transaction_builder(fixture_network_id())
-                .build_with_signature(signature)
+                .try_build_with_signature(signature, &public_key)
+                .expect("the submitted key controls the transfer authority")
                 .verify_signature()
                 .is_err(),
             "signature must not verify after an amount change"
@@ -15133,11 +15198,18 @@ mod asset_transfer_request_tests {
                         "canonical non-authority mutation `{field}` should reach signature verification"
                     );
                 }
-                Ok((transfer, AssetTransferSigningState::Submit { signature, .. })) => {
+                Ok((
+                    transfer,
+                    AssetTransferSigningState::Submit {
+                        public_key,
+                        signature,
+                    },
+                )) => {
                     assert!(
                         transfer
                             .transaction_builder(fixture_network_id())
-                            .build_with_signature(signature)
+                            .try_build_with_signature(signature, &public_key)
+                            .expect("the submitted key controls the transfer authority")
                             .verify_signature()
                             .is_err(),
                         "signature must not verify after `{field}` substitution"
@@ -15631,13 +15703,16 @@ pub fn prepare_contract_call_request(
     let code_hash_hex = hex::encode(code_hash.as_ref());
     let abi_hash_hex = hex::encode(abi_hash.as_ref());
     let transaction = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &authority,
             "public_key_hex does not match authority",
         )?;
-        let tx = builder.clone().build_with_signature(signature);
+        let tx = builder
+            .clone()
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| conversion_error("public_key_hex does not match authority".to_owned()))?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "contract call detached signature verification failed: {err}"
@@ -25510,13 +25585,17 @@ pub async fn handle_post_contract_call_multisig_propose(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call propose detached signature verification failed: {err}"
@@ -25686,13 +25765,17 @@ pub async fn handle_post_contract_call_multisig_approve(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call approve detached signature verification failed: {err}"
@@ -25792,13 +25875,17 @@ pub async fn handle_post_multisig_cancel(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig cancel detached signature verification failed: {err}"
@@ -25970,13 +26057,17 @@ pub async fn handle_post_multisig_propose(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig propose detached signature verification failed: {err}"
@@ -26099,13 +26190,17 @@ pub async fn handle_post_multisig_approve(
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let signature = decode_app_api_detached_authority_signature(
+        let (signer_key, signature) = decode_app_api_detached_authority_signature(
             public_key_hex.as_deref(),
             signature_b64.as_deref(),
             &signer_account_id,
             "public_key_hex does not match signer_account_id",
         )?;
-        let tx = builder.build_with_signature(signature);
+        let tx = builder
+            .try_build_with_signature(signature, &signer_key)
+            .map_err(|_| {
+                conversion_error("public_key_hex does not match signer_account_id".to_owned())
+            })?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig approve detached signature verification failed: {err}"
@@ -26440,7 +26535,11 @@ fn recovered_company_account_id(
         }
     }
 }
-fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthDto) -> Result<()> {
+/// Check the detached signer of a regulated recovery request and return the key
+/// a detached submission names (`None` for a request that asks for a draft).
+fn validate_account_recovery_detached_signer(
+    auth: &AccountRecoveryDetachedAuthDto,
+) -> Result<Option<PublicKey>> {
     let signer_algorithm = match auth.signer_account_id.single_key_algorithm() {
         Ok(algorithm) => Some(algorithm),
         Err(iroha_data_model::account::AccountAlgorithmError::NotSingleKey) => {
@@ -26457,7 +26556,7 @@ fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthD
         ));
     }
     match (&auth.public_key_hex, &auth.signature_b64) {
-        (None, None) => Ok(()),
+        (None, None) => Ok(None),
         (Some(public_key_hex), Some(_)) => {
             if auth.creation_time_ms.is_none() {
                 return Err(conversion_error(
@@ -26484,7 +26583,7 @@ fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthD
                     "public_key_hex does not match signer_account_id".to_owned(),
                 ));
             }
-            Ok(())
+            Ok(Some(public_key))
         }
         _ => Err(conversion_error(
             "public_key_hex and signature_b64 must either both be present or both be absent"
@@ -26514,7 +26613,7 @@ instruction: iroha_data_model::isi::InstructionBox,
 (action, endpoint): (&'static str, &'static str),
 ) -> Result<JsonBody<AccountRecoveryMutationResponseDto>> {
     validate_app_api_fee_payment(&auth.fee_payment, false)?;
-    validate_account_recovery_detached_signer(&auth)?;
+    let detached_signer = validate_account_recovery_detached_signer(&auth)?;
     let (_, resolved_active_account_id) =
         resolve_account_recovery_alias(state.as_ref(), &selector.account_alias)?;
     let creation_time_ms = auth.creation_time_ms.unwrap_or_else(current_time_millis);
@@ -26531,9 +26630,16 @@ instruction: iroha_data_model::isi::InstructionBox,
         quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), endpoint)?;
     let fee_payment = builder.payload().fee_payment.clone();
     let (submitted, tx_hash_hex, transaction_payload_b64, signing_message_b64) =
-        if let Some(signature_b64) = auth.signature_b64.as_deref() {
+        // The signer check admits a key and a signature together or neither.
+        if let (Some(signer_key), Some(signature_b64)) =
+            (detached_signer.as_ref(), auth.signature_b64.as_deref())
+        {
             let signature = decode_app_api_detached_signature(signature_b64)?;
-            let transaction = builder.build_with_signature(signature);
+            let transaction = builder
+                .try_build_with_signature(signature, signer_key)
+                .map_err(|_| {
+                    conversion_error("public_key_hex does not match signer_account_id".to_owned())
+                })?;
             transaction.verify_signature().map_err(|error| {
                 conversion_error(format!(
                     "{action} detached signature verification failed: {error}"
@@ -27212,13 +27318,13 @@ mod account_recovery_route_tests {
     }
     #[test]
     fn recovery_participants_must_be_single_key_ed25519_accounts() {
-        fn refusal(result: Result<()>) -> String {
+        fn refusal<T>(result: Result<T>) -> String {
             match result {
                 Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
                     iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
                 ))) => message,
                 Err(other) => panic!("expected a conversion refusal, got {other:?}"),
-                Ok(()) => panic!("expected a refusal"),
+                Ok(_) => panic!("expected a refusal"),
             }
         }
         let multisig = || {
@@ -27277,9 +27383,10 @@ mod account_recovery_route_tests {
     routing_test! { sync detached_recovery_signer_requires_an_exact_complete_ed25519_proof_pair
         let signer = ed25519_keypair();
         let signer_account = single_account(&signer);
-        assert!(
+        assert_eq!(
             validate_account_recovery_detached_signer(&recovery_auth(signer_account.clone()))
-                .is_ok()
+                .expect("a draft request names no detached signer"),
+            None
         );
         let (_, signer_bytes) = signer
             .public_key()
@@ -27289,7 +27396,12 @@ mod account_recovery_route_tests {
         submitted.public_key_hex = Some(hex::encode(signer_bytes));
         submitted.signature_b64 = Some("detached-signature".to_owned());
         submitted.creation_time_ms = Some(1);
-        assert!(validate_account_recovery_detached_signer(&submitted).is_ok());
+        assert_eq!(
+            validate_account_recovery_detached_signer(&submitted)
+                .expect("a complete Ed25519 proof pair"),
+            Some(signer.public_key().clone()),
+            "the checked key is the one the submission builds under"
+        );
         let mut partial = recovery_auth(signer_account.clone());
         partial.public_key_hex = submitted.public_key_hex.clone();
         assert!(validate_account_recovery_detached_signer(&partial).is_err());
@@ -27353,7 +27465,8 @@ mod account_recovery_route_tests {
         let signature = Signature::try_new(signer.private_key(), &decoded.payload_hash_bytes())
             .expect("sign recovery transaction payload");
         decoded
-            .build_with_signature(signature)
+            .try_build_with_signature(signature, signer.public_key())
+            .expect("the signer key controls the recovery authority")
             .verify_signature()
             .expect("matching recovery signer must verify");
         let attacker = KeyPair::try_from_seed(
@@ -27367,7 +27480,8 @@ mod account_recovery_route_tests {
             .expect("sign recovery transaction payload with unrelated key");
         assert!(
             decoded
-                .build_with_signature(signature)
+                .try_build_with_signature(signature, signer.public_key())
+                .expect("the signer key controls the recovery authority")
                 .verify_signature()
                 .is_err(),
             "an unrelated signature must not authorize the recovery transaction"
@@ -32094,14 +32208,14 @@ mod sorafs_capacity_tests {
             .map(|kp| dm::MultisigMember::new(kp.public_key().clone(), 1).expect("member is valid"))
             .collect::<Vec<_>>();
         let policy = dm::MultisigPolicy::new(1, members).expect("policy");
-        let authority = dm::AccountId::new_multisig(policy);
+        let authority = dm::AccountId::new_multisig(policy.clone());
         let tx = dm::TransactionBuilder::new(
             *state.network_id_ref(),
             authority,
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([dm::Log::new(dm::Level::INFO, "too many signatures".into())])
-        .sign_multisig(signers.iter().map(iroha_crypto::KeyPair::private_key));
+        .sign_multisig_with_policy(&policy, signers.iter().map(iroha_crypto::KeyPair::private_key));
         let result = handle_transaction_with_metrics(
             Arc::clone(&queue),
             Arc::clone(&state),
