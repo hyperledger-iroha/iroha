@@ -1136,7 +1136,11 @@ fn transfer_report(
 }
 pub(crate) fn validate_config(config: &Config) -> Result<()> {
     iroha::account_bootstrap::validate_endpoint(&config.torii_api_url)?;
-    if config.account.try_signatory() != Some(config.key_pair.public_key()) {
+    if config
+        .account
+        .bind_signer_key(config.key_pair.public_key())
+        .is_err()
+    {
         eyre::bail!("wallet account must match the configured native signing key");
     }
     Ok(())
