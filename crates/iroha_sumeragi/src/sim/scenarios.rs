@@ -220,9 +220,12 @@ pub fn idle_gossip_with(
     if let Some(delay) = delay {
         sc.net.delay_max = delay;
     }
-    // Sparse work at a long delay can leave fewer than three heights after the last crash
-    // (seed 20 at Δ = 290 committed two); these variants count names, not progress.
-    let progress = if delay.is_some() { 1 } else { 3 };
+    // Sparse work can leave fewer than three heights after the last crash once delivery is
+    // slower than the base scenario's: seed 20 at Δ = 290 committed two, and seed 14 with
+    // `Δ_g = 3 s`, `S = 0` received its third transaction after heal 3.3 s before the end of
+    // the run. The variants count names, not progress; only the base scenario asks for three.
+    let base = gossip == GOSSIP_PERIOD && delay.is_none() && stated.is_none() && slack.is_none();
+    let progress = if base { 3 } else { 1 };
     if let Some(stated) = stated {
         sc.local.load_delay = stated;
     }
