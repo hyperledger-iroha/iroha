@@ -189,7 +189,7 @@ public struct AccountAddress {
             literal: trimmed, expectedPrefix: expectedPrefix
         ) else { throw AccountAddressError.nativeBridgeUnavailable }
         let address = try decodeNativeValidatedCanonicalBytes(parsed.canonicalBytes)
-        try ensureCanonicalI105Literal(trimmed, address: address)
+        try ensureCanonicalI105Literal(trimmed, canonical: parsed.canonicalBytes, address: address)
         return address
     }
 
@@ -197,14 +197,19 @@ public struct AccountAddress {
         return try parseCanonicalI105(encoded, expectedPrefix: expectedPrefix)
     }
 
+    /// The sentinel and chain discriminant of an I105 literal. A named sentinel (`sora`, `test`,
+    /// `dev`) is read from the text and its payload checksummed. A numeric sentinel's digits can
+    /// run into the payload (`n52…` may be chain 5 with a payload that starts with `2`), so such a
+    /// literal is decoded by the Rust owner, which tries every canonical reading of one to five
+    /// digits, and its sentinel is the text before the decoded address's payload.
     public static func inspectI105NetworkPrefix(_ encoded: String,
                                                 expectedPrefix: UInt16? = nil) throws -> AccountAddressNetworkPrefix {
         let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AccountAddressError.invalidLength }
         guard trimmed == encoded else { throw AccountAddressError.unsupportedAddressFormat }
-        let (discriminant, _) = try decodeI105String(trimmed, expectedDiscriminant: expectedPrefix)
+        let discriminant = try i105Discriminant(ofLiteral: trimmed, expectedDiscriminant: expectedPrefix)
         return AccountAddressNetworkPrefix(
-            sentinel: try i105SentinelLiteral(from: trimmed),
+            sentinel: i105Sentinel(for: discriminant),
             chainDiscriminant: discriminant,
             profileName: i105ProfileName(for: discriminant)
         )
@@ -855,36 +860,80 @@ private func lookupI105Digit(_ symbol: String) -> Int? {
     return nil
 }
 
-private func ensureCanonicalI105Literal(_ literal: String, address: AccountAddress) throws {
-    guard let (discriminant, _) = parseI105SentinelAndPayload(literal) else {
+private func ensureCanonicalI105Literal(_ literal: String, canonical: Data, address: AccountAddress) throws {
+    guard let discriminant = try? i105Discriminant(ofLiteral: literal, canonical: canonical) else {
         throw AccountAddressError.unsupportedAddressFormat
     }
-    let canonical = try address.toI105(networkPrefix: discriminant)
-    guard canonical == literal else { throw AccountAddressError.unsupportedAddressFormat }
+    let rendered = try address.toI105(networkPrefix: discriminant)
+    guard rendered == literal else { throw AccountAddressError.unsupportedAddressFormat }
 }
 
-private func decodeI105String(_ encoded: String,
-                              expectedDiscriminant: UInt16? = nil) throws -> (UInt16, Data) {
-    guard let (discriminant, payload) = parseI105SentinelAndPayload(encoded) else {
+/// The chain discriminant of an I105 literal, read as Rust's `decode_i105_literal` reads it: the
+/// payload is decoded first, then compared with `expectedDiscriminant`.
+private func i105Discriminant(ofLiteral literal: String, expectedDiscriminant: UInt16?) throws -> UInt16 {
+    if let named = namedI105Discriminant(literal) {
+        _ = try decodeI105Payload(String(literal.dropFirst(i105Sentinel(for: named).count)))
+        if let expectedDiscriminant, expectedDiscriminant != named {
+            throw AccountAddressError.unexpectedNetworkPrefix(expected: expectedDiscriminant, found: named)
+        }
+        return named
+    }
+    guard literal.hasPrefix(i105SentinelNumericPrefix) else {
         throw AccountAddressError.missingI105Sentinel
     }
-    if let expectedDiscriminant, discriminant != expectedDiscriminant {
-        throw AccountAddressError.unexpectedNetworkPrefix(expected: expectedDiscriminant,
-                                                          found: discriminant)
+    guard let parsed = try NoritoNativeBridge.shared.parseAccountAddress(
+        literal: literal, expectedPrefix: expectedDiscriminant
+    ) else { throw AccountAddressError.nativeBridgeUnavailable }
+    return try i105Discriminant(ofLiteral: literal, canonical: parsed.canonicalBytes)
+}
+
+/// The chain discriminant of `literal`, the I105 spelling of `canonical` as the Rust owner decoded
+/// it. Rust keeps the one numeric reading that decodes to an address spelling the literal, so the
+/// payload is the rendering of `canonical` and the sentinel is the text before it.
+private func i105Discriminant(ofLiteral literal: String, canonical: Data) throws -> UInt16 {
+    let payload = try i105Payload(canonical: canonical)
+    guard literal.hasSuffix(payload) else { throw AccountAddressError.unsupportedAddressFormat }
+    let sentinel = String(literal.dropLast(payload.count))
+    if let named = namedI105Discriminant(sentinel), i105Sentinel(for: named) == sentinel {
+        return named
     }
-    return (discriminant, try decodeI105Payload(String(payload)))
+    let digits = sentinel.dropFirst(i105SentinelNumericPrefix.count)
+    guard sentinel.hasPrefix(i105SentinelNumericPrefix),
+          (1...5).contains(digits.unicodeScalars.count),
+          digits.unicodeScalars.allSatisfy({ (0x30...0x39).contains($0.value) }),
+          let discriminant = UInt16(String(digits)),
+          i105Sentinel(for: discriminant) == sentinel
+    else { throw AccountAddressError.missingI105Sentinel }
+    return discriminant
+}
+
+/// The discriminant of the named sentinel (`sora`, `test`, `dev`) that starts `encoded`.
+private func namedI105Discriminant(_ encoded: String) -> UInt16? {
+    if encoded.hasPrefix(i105SentinelSora) {
+        return i105DiscriminantSora
+    }
+    if encoded.hasPrefix(i105SentinelTest) {
+        return i105DiscriminantTest
+    }
+    if encoded.hasPrefix(i105SentinelDev) {
+        return i105DiscriminantDev
+    }
+    return nil
+}
+
+/// The text after an I105 literal's sentinel: the base-105 digits of `canonical` (one `1` per
+/// leading zero byte) and its six checksum digits.
+private func i105Payload(canonical: Data) throws -> String {
+    let digits = try encodeBaseN(bytes: Array(canonical), base: compressedBase)
+    let checksum = compressedChecksumDigits(canonical: canonical)
+    let alphabet = compressedAlphabet
+    return (digits + checksum).map { alphabet[$0] }.joined()
 }
 
 private func encodeI105String(discriminant: UInt16,
                               canonical: Data,
                               fullWidth: Bool = false) throws -> String {
-    let digits = try encodeBaseN(bytes: Array(canonical), base: compressedBase)
-    let checksum = compressedChecksumDigits(canonical: canonical)
-    let alphabet = compressedAlphabet
-    var parts = [i105Sentinel(for: discriminant)]
-    parts.append(contentsOf: digits.map { alphabet[$0] })
-    parts.append(contentsOf: checksum.map { alphabet[$0] })
-    return parts.joined()
+    return try i105Sentinel(for: discriminant) + i105Payload(canonical: canonical)
 }
 
 private func decodeI105Payload(_ payload: String) throws -> Data {
@@ -986,73 +1035,6 @@ private func i105ProfileName(for discriminant: UInt16) -> String? {
         return "taira"
     case i105DiscriminantDev:
         return "dev"
-    default:
-        return nil
-    }
-}
-
-private func i105SentinelLiteral(from encoded: String) throws -> String {
-    if encoded.hasPrefix(i105SentinelSora) {
-        return i105SentinelSora
-    }
-    if encoded.hasPrefix(i105SentinelTest) {
-        return i105SentinelTest
-    }
-    if encoded.hasPrefix(i105SentinelDev) {
-        return i105SentinelDev
-    }
-    guard encoded.hasPrefix(i105SentinelNumericPrefix) else {
-        throw AccountAddressError.missingI105Sentinel
-    }
-    let tail = encoded.dropFirst(i105SentinelNumericPrefix.count)
-    var digits = ""
-    var index = tail.startIndex
-    while index < tail.endIndex, let value = asciiDigit(from: tail[index]) {
-        digits.append(value)
-        index = tail.index(after: index)
-    }
-    guard !digits.isEmpty, UInt16(digits) != nil else {
-        throw AccountAddressError.missingI105Sentinel
-    }
-    return "\(i105SentinelNumericPrefix)\(digits)"
-}
-
-private func parseI105SentinelAndPayload(_ encoded: String) -> (UInt16, Substring)? {
-    if encoded.hasPrefix(i105SentinelSora) {
-        return (i105DiscriminantSora, encoded.dropFirst(i105SentinelSora.count))
-    }
-    if encoded.hasPrefix(i105SentinelTest) {
-        return (i105DiscriminantTest, encoded.dropFirst(i105SentinelTest.count))
-    }
-    if encoded.hasPrefix(i105SentinelDev) {
-        return (i105DiscriminantDev, encoded.dropFirst(i105SentinelDev.count))
-    }
-
-    let tail: Substring
-    if encoded.hasPrefix(i105SentinelNumericPrefix) {
-        tail = encoded.dropFirst(i105SentinelNumericPrefix.count)
-    } else {
-        return nil
-    }
-
-    var digits = ""
-    var index = tail.startIndex
-    while index < tail.endIndex, let value = asciiDigit(from: tail[index]) {
-        digits.append(value)
-        index = tail.index(after: index)
-    }
-    guard !digits.isEmpty, let parsed = UInt16(digits) else { return nil }
-    return (parsed, tail[index...])
-}
-
-private func asciiDigit(from character: Character) -> Character? {
-    guard let scalar = character.unicodeScalars.first,
-          character.unicodeScalars.count == 1 else {
-        return nil
-    }
-    switch scalar.value {
-    case 0x30...0x39:
-        return character
     default:
         return nil
     }
