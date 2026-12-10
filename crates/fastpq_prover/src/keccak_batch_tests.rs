@@ -86,7 +86,7 @@ fn bounded_jobs_reject_malformed_shapes_before_touching_output() {
     assert_eq!(validate(&wide[..MAX_JOBS], MAX_JOBS).unwrap(), MAX_JOBS * 4);
     assert!(validate(&wide, wide.len()).is_err());
     let mut untouched = vec![[0xA7; 32]; CPU_MAX_JOBS + 1];
-    assert!(hash_cpu(&wide[..CPU_MAX_JOBS + 1], &mut untouched).is_err());
+    assert!(hash_cpu(&wide[..=CPU_MAX_JOBS], &mut untouched).is_err());
     assert!(untouched.iter().all(|digest| *digest == [0xA7; 32]));
     assert!(device_payload_bytes(0, 0).is_err());
     assert!(device_payload_bytes(MAX_JOBS + 1, 0).is_err());
