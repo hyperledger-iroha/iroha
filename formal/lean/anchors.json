@@ -1125,7 +1125,7 @@
   "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(": "6d5f2a234dbc8eeccca5517f0ae16990119516650e91bebf2dc74a3bb95d41e1",
   "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub fn clock_parameters(": "629503c31124d447d791bb238549b9f60f3b3443494bb0fd9e6a01aa0a2c31ad",
   "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub fn execute(": "dbf69b3ff80bb9a86684e1e0e60ad5636a8900be0ba8570b8f1f92b00b89c59a",
-  "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub fn valid_shape(": "e145df576ce558d64fb12f76f50c824ba868360eeb214ab4189ac0498d64ddbc",
+  "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub fn valid_shape(": "762a8493dcca480590d805a5484e204d7fb3268fed34019a51f4dfde34b41bdb",
   "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::pub fn release_blocker<'a>(": "8228a24b7d67050b40d1f62e902a9355c321616a2741ee9cc9b141300c50cfea",
   "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn apply_delta(": "a1c2d1a690072b4fa4d97bcf831d4be00cdd897fffe388ea36316266eb4d4854",
   "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub fn execute_advance(": "da92898d3d0258fff4f0141aa8a21950251c76bacb2621f146100d162a5656b6",
