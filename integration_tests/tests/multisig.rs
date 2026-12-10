@@ -12,12 +12,7 @@ use iroha::{
     },
     config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
     crypto::{ExposedPrivateKey, KeyPair, Signature},
-    data_model::{
-        Level,
-        account::{MultisigMember, MultisigPolicy},
-        isi::AddSignatory,
-        prelude::*,
-    },
+    data_model::{Level, account::AccountClass, isi::AddSignatory, prelude::*},
     executor_data_model::isi::multisig::*,
 };
 use iroha_model_base::domain::DomainId;
@@ -281,21 +276,8 @@ fn register_runtime_domain_and_transfer_to_bob(
     Ok(())
 }
 fn canonical_multisig_account_id(spec: &MultisigSpec) -> AccountId {
-    let members = spec
-        .signatories
-        .iter()
-        .map(|(account, weight)| {
-            let signatory = account
-                .controller()
-                .single_signatory()
-                .expect("multisig signatories must remain single-key accounts");
-            MultisigMember::new(signatory.clone(), u16::from(*weight))
-                .expect("multisig member should derive from valid spec")
-        })
-        .collect();
-    let policy =
-        MultisigPolicy::new(spec.quorum.get(), members).expect("multisig policy should derive");
-    AccountId::new_multisig(policy)
+    spec.account_id()
+        .expect("multisig signatories must remain single-key accounts")
 }
 fn fund_runtime_signers(
     client: &Client,
@@ -1156,7 +1138,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "materialized signatory should be marked as multisig-created"
     );
     assert!(
-        materialized.controller().single_signatory().is_some(),
+        materialized.id().class() == AccountClass::SingleKey,
         "materialized signatory must remain a single-key authority"
     );
     fund_runtime_signers(
@@ -1191,11 +1173,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "proposal transaction authority subject must match materialized proposer"
     );
     assert!(
-        proposal_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        proposal_tx.authority().class() == AccountClass::SingleKey,
         "proposal transaction authority must stay single-key: {}",
         proposal_tx.authority()
     );
@@ -1218,11 +1196,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "approval transaction authority subject must match existing approver"
     );
     assert!(
-        approve_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        approve_tx.authority().class() == AccountClass::SingleKey,
         "approval transaction authority must stay single-key: {}",
         approve_tx.authority()
     );
@@ -1657,7 +1631,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
             .wrap_err("fetch exact resident after multisig registration")?;
         assert_eq!(account.id(), &resident_id);
         assert!(
-            account.controller().single_signatory().is_some(),
+            account.id().class() == AccountClass::SingleKey,
             "resident account unexpectedly became multisig: {}",
             account.id()
         );
@@ -1690,7 +1664,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         .query_single(FindAccountById::new(proposer.0.clone()))?;
     assert_eq!(proposer_account.id(), &proposer.0);
     assert!(
-        proposer_account.controller().single_signatory().is_some(),
+        proposer_account.id().class() == AccountClass::SingleKey,
         "proposer account unexpectedly became multisig before proposal: {}",
         proposer_account.id()
     );
@@ -1719,11 +1693,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         "proposal transaction authority subject must match proposer"
     );
     assert!(
-        proposal_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        proposal_tx.authority().class() == AccountClass::SingleKey,
         "proposal transaction authority unexpectedly became multisig: {}",
         proposal_tx.authority()
     );
@@ -1961,13 +1931,13 @@ fn reserved_roles() {
         return;
     };
     let test_client = network.client();
-    let account_in_another_domain = gen_account_in("garden_of_live_flowers").0;
+    let (_, account_in_another_domain_key) = gen_account_in("garden_of_live_flowers");
     let register = {
         let other_domain = "garden_of_live_flowers";
         let role = format!(
             "MULTISIG_SIGNATORY/{}/{}",
             other_domain,
-            account_in_another_domain.expect_single_signatory()
+            account_in_another_domain_key.public_key()
         )
         .parse()
         .unwrap();

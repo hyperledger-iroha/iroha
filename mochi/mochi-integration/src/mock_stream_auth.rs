@@ -48,6 +48,8 @@ impl StreamAuthority {
         if header("x-iroha-account")? != account {
             return Err(StatusCode::FORBIDDEN);
         }
+        // TODO(account-id cutover): the key comes from the `X-Iroha-Public-Key`
+        // header, bound to `self.account` with `bind_signer_key`.
         let key = self.account.try_signatory().ok_or(StatusCode::FORBIDDEN)?;
         let timestamp = header("x-iroha-timestamp-ms")?
             .parse::<u64>()

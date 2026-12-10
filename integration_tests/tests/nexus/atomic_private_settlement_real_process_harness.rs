@@ -1696,7 +1696,11 @@ fn leakage_canary_needles(
         &mut needles,
         &leakage_canary(request, "account_id")?.name,
         "account_public_key_bytes",
-        account.expect_single_signatory().to_bytes().1.to_vec(),
+        leakage_canary_keypair(&request.payload.variant)?
+            .public_key()
+            .to_bytes()
+            .1
+            .to_vec(),
     );
     push_leakage_canary_needle(
         &mut needles,
