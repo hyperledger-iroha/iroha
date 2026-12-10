@@ -232,12 +232,12 @@ fn signed_with_required_context(
             .collect(),
     )
     .expect("signature policy");
-    let (mut builder, _) = transport_builder(envelope, AccountId::new_multisig(policy));
+    let (mut builder, _) = transport_builder(envelope, AccountId::new_multisig(policy.clone()));
     builder.set_creation_time(CREATION_TIME);
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_ttl(admissible_ttl());
     let signed = builder
-        .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
         .expect("sign the measured transaction");
     signed
         .verify_signature()
@@ -378,7 +378,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                 .collect(),
         )
         .expect("sixteen-member signature policy");
-        let authority = AccountId::new_multisig(policy);
+        let authority = AccountId::new_multisig(policy.clone());
         for row in &fixtures.rows {
             let mut envelope = fixture_envelope(&row.envelope_norito);
             if let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement) =
@@ -437,7 +437,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
             builder.set_nonce(NonZeroU32::MAX);
             builder.set_ttl(admissible_ttl());
             let signed = builder
-                .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+                .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
                 .expect("sign maximum bundle");
             signed
                 .verify_signature()
@@ -588,7 +588,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     .expect("sixteen-member policy");
     let mut builder = TransactionBuilder::new(
         instruction.envelope().statement.context().network_id,
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         maximal_fee_intent(),
     )
     .with_instructions([instruction])
@@ -597,7 +597,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_ttl(admissible_ttl());
     let signed = builder
-        .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+        .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
         .expect("sign sixteen-member bundle");
     signed
         .verify_signature()

@@ -2208,7 +2208,9 @@ fn transaction_builder_exports_signable_payload_and_accepts_external_signature()
     signature
         .verify(key_pair.public_key(), &payload_hash_bytes)
         .expect("checked external transaction fixture signature verifies prehash");
-    let signed = builder.build_with_signature(signature);
+    let signed = builder
+        .try_build_with_signature(signature, key_pair.public_key())
+        .expect("the authority's own key");
     assert!(signed.verify_signature().is_ok());
 }
 #[test]
@@ -2515,12 +2517,14 @@ fn signed_transaction_fixed_v1_wire_binds_full_authorization_proof() {
     .expect("one-of-two multisig policy");
     let builder = TransactionBuilder::new(
         test_network_id(0x32),
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_instructions([Log::new(Level::INFO, "authorization-sensitive wire".into())]);
-    let first_proof = builder.clone().sign_multisig([signer_a.private_key()]);
-    let second_proof = builder.sign_multisig([signer_b.private_key()]);
+    let first_proof = builder
+        .clone()
+        .sign_multisig_with_policy(&policy, [signer_a.private_key()]);
+    let second_proof = builder.sign_multisig_with_policy(&policy, [signer_b.private_key()]);
     first_proof
         .verify_signature()
         .expect("first proof is valid");

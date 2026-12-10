@@ -215,13 +215,13 @@ fn verify_signature_rejects_multisig_bundle_for_single_controller() {
     );
 }
 #[test]
-fn transaction_builder_try_sign_multisig_rejects_empty_signers() {
+fn transaction_builder_try_sign_multisig_with_policy_rejects_empty_signers() {
     let chain = test_network_id(0x23);
     let signer = checked_random_keypair();
     let member =
         MultisigMember::new(signer.public_key().clone(), 1).expect("multisig member valid");
     let policy = MultisigPolicy::new(1, vec![member]).expect("multisig policy valid");
-    let authority = AccountId::new_multisig(policy);
+    let authority = AccountId::new_multisig(policy.clone());
     let builder = TransactionBuilder::new(
         chain,
         authority,
@@ -229,9 +229,12 @@ fn transaction_builder_try_sign_multisig_rejects_empty_signers() {
     )
     .with_instructions([Log::new(Level::INFO, "empty multisig".into())]);
     let err = builder
-        .try_sign_multisig(core::iter::empty::<&iroha_crypto::PrivateKey>())
+        .try_sign_multisig_with_policy(&policy, core::iter::empty::<&iroha_crypto::PrivateKey>())
         .expect_err("empty signer set must be rejected");
-    assert!(matches!(err, TransactionSignatureError::NoSignatures));
+    assert!(matches!(
+        err,
+        super::MultisigSigningError::Signature(TransactionSignatureError::NoSignatures)
+    ));
 }
 #[test]
 fn verify_signature_rejects_empty_multisig_bundle() {
@@ -329,13 +332,13 @@ fn verify_signature_accepts_mixed_algorithms() {
         MultisigMember::new(secp.public_key().clone(), 1).expect("member"),
     ];
     let policy = MultisigPolicy::new(2, members).expect("policy");
-    let authority = AccountId::new_multisig(policy);
+    let authority = AccountId::new_multisig(policy.clone());
     let tx = TransactionBuilder::new(
         chain,
         authority,
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
-    .sign_multisig(vec![ed.private_key(), secp.private_key()]);
+    .sign_multisig_with_policy(&policy, vec![ed.private_key(), secp.private_key()]);
     assert_eq!(tx.signature_count(), 2);
     tx.verify_signature()
         .expect("mixed-algorithm multisig should verify");
@@ -355,7 +358,7 @@ fn multisig_bundle_matches_individual_payload_signatures_and_weights() {
     .unwrap();
     let builder = TransactionBuilder::new(
         test_network_id(0x29),
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_instructions([Log::new(Level::INFO, "shared payload".into())]);
@@ -371,7 +374,7 @@ fn multisig_bundle_matches_individual_payload_signatures_and_weights() {
     );
     let partial = builder
         .clone()
-        .try_sign_multisig([secp.private_key()])
+        .try_sign_multisig_with_policy(&policy, [secp.private_key()])
         .unwrap();
     assert_eq!(
         partial.verify_signature(),
@@ -386,17 +389,19 @@ fn multisig_bundle_matches_individual_payload_signatures_and_weights() {
     assert_eq!(
         partially_signed
             .clone()
-            .try_sign_multisig([secp.private_key()]),
-        Err(TransactionSignatureError::NonCanonicalMultisigSignatures)
+            .try_sign_multisig_with_policy(&policy, [secp.private_key()]),
+        Err(super::MultisigSigningError::Signature(
+            TransactionSignatureError::NonCanonicalMultisigSignatures
+        ))
     );
     let completed = partially_signed
-        .try_sign_multisig([ed.private_key()])
+        .try_sign_multisig_with_policy(&policy, [ed.private_key()])
         .unwrap();
     assert_eq!(completed.multisig_signatures(), Some(&expected));
     completed.verify_signature().unwrap();
 
     let complete = builder
-        .try_sign_multisig([secp.private_key(), ed.private_key()])
+        .try_sign_multisig_with_policy(&policy, [secp.private_key(), ed.private_key()])
         .unwrap();
     assert_eq!(complete.multisig_signatures(), Some(&expected));
     complete.verify_signature().unwrap();
@@ -420,10 +425,10 @@ fn multisig_reports_the_first_invalid_witness_even_after_quorum() {
     .unwrap();
     let mut transaction = TransactionBuilder::new(
         test_network_id(0x2A),
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
-    .try_sign_multisig(keys.iter().map(KeyPair::private_key))
+    .try_sign_multisig_with_policy(&policy, keys.iter().map(KeyPair::private_key))
     .unwrap();
     assert_eq!(
         transaction.verify_signature(),
@@ -584,8 +589,10 @@ fn member_indices_name_each_signer_in_the_canonical_member_list() {
         .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
         .collect();
     let policy = MultisigPolicy::new(2, members).unwrap();
-    let signed = multisig_builder(0x6B, policy.clone())
-        .sign_multisig([signers[2].private_key(), signers[0].private_key()]);
+    let signed = multisig_builder(0x6B, policy.clone()).sign_multisig_with_policy(
+        &policy,
+        [signers[2].private_key(), signers[0].private_key()],
+    );
     let bundle = signed.multisig_signatures().expect("multisig bundle");
     let indices = bundle.member_indices(&policy).unwrap();
     assert_eq!(indices.len(), bundle.signatures.len());
@@ -655,7 +662,8 @@ fn authority_witness_views_the_embedded_controller() {
     let signer = checked_random_keypair();
     let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
     let policy = MultisigPolicy::new(1, vec![member]).unwrap();
-    let multisig = multisig_builder(0x6D, policy).sign_multisig([signer.private_key()]);
+    let multisig = multisig_builder(0x6D, policy.clone())
+        .sign_multisig_with_policy(&policy, [signer.private_key()]);
     let witness = multisig.authority_witness();
     assert_eq!(witness.class(), AccountClass::Multisig);
     assert!(witness.binds(multisig.authority()));
@@ -678,7 +686,8 @@ fn fee_metered_bytes_bill_the_payload_frame_alone() {
     let signer = checked_random_keypair();
     let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
     let policy = MultisigPolicy::new(1, vec![member]).unwrap();
-    let multisig = multisig_builder(0x6E, policy).sign_multisig([signer.private_key()]);
+    let multisig = multisig_builder(0x6E, policy.clone())
+        .sign_multisig_with_policy(&policy, [signer.private_key()]);
     let mut without_bundle = multisig.clone();
     without_bundle.multisig_signatures = None;
     assert_eq!(
