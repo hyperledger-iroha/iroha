@@ -747,7 +747,8 @@ immediately.
 | Musubi compact release envelope (`musubi/src/publish.rs`) | `authority_witness` | `AuthorityWitness` | after `multisig_signatures` | no | the rebuilt `SignedTransaction` passes section 5.3 | `PublicationError::InvalidEvidence` |
 | Private-settlement manifest and intent sponsor (`nexus/private_settlement.rs`; checked by `validate_private_settlement_sponsor_v1`) | `sponsor_policy` | `Option<MultisigPolicy>` | after `sponsor` | yes (manifest digest, carrier transaction payload) | sponsor not protocol class; policy present exactly when the sponsor is multisig; `AccountId::new_multisig(policy) == sponsor`; carrier-signer geometry within `PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1` | `PrivateSettlementValidityErrorV1::SponsorWitness` (new) for class, presence and binding; `SponsorQuorum` (existing) for geometry |
 | `PrivateSettlementAuditPayerAuthorizationV1`, `PrivateSettlementAuditViewKeyAuthorizationV1` (`nexus/private_settlement.rs`; verified in `iroha_core_privacy` `atomic_private_settlement/relation.rs`) | `account_policy` | `Option<MultisigPolicy>` | after `signatures` | no (`body` is signed) | authorized account not protocol class; policy present exactly when multisig; single key: one entry with `AccountId::new(entry.signer) == account`; multisig: binding, signers sorted and unique, members; signatures; weight | `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` |
-| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today); this validation also carries the Check's key disjointness (next row) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayCheckV1` (`sorafs/stream_token_gateway/native/check.rs`) | none: membership in the current policy's maps stands in for a witness | | | | stateless `validate_binding`: `expected_operator != expected_observer` only, key disjointness dropped; then Core `roles()`: both IDs members of the current policy's maps (gateway Check rule below) | stateless: `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`; `roles()`: Core `TransitionError::BindingMismatch` |
 | `SignerPurposeBindingV1::MusubiProviderAttestation` (`sorafs_manifest/src/signer/protocol.rs`; irohad `external_software_signer/musubi_subject.rs`, `musubi_attestation.rs`) | `provider_owner_controller`, `completion_signer_controller` | `Vec<u8>`, canonical Norito `AccountController` | each after its account field | yes (governed policy digest) | canonical decode within `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`; `account_id()` equals the account bytes; all before any private-key operation; member weights and thresholds then read from these controllers | the daemon's existing invalid-binding refusal |
 | Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1` and its digest domain are deleted, because the ID already commits to the controller | `MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification` |
 | `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
@@ -759,6 +760,49 @@ immediately.
 | Iroha Connect approval | `account_public_key` | `PublicKey` | after `account_id` | **yes** | section 6.4 | section 6.4 |
 | KAGEMUSHA enrollment and account authorization | `account_public_key` | `PublicKey` (Ed25519) | after `account` | **yes** (originals digest) | section 6.5 | section 6.5 |
 | DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest receives the verified controller from canonical auth (section 6.3) | section 7.1 |
+
+**Gateway Check rule.** At the cutover the stateless
+`StreamTokenGatewayCheckV1::validate_binding` keeps only
+`expected_operator != expected_observer` and drops the disjointness of the two
+accounts' keys: it runs inside `StreamTokenGatewayRequestV1::validate()` before
+any policy is read, and an ID no longer yields its controller. The property is
+carried by the stateful path, because every Check route in Core
+(`evaluate_check` and `evaluate_current_rows`,
+`query/stream_token_gateway/check.rs`) reads the current policy right after
+the stateless validation, `roles()` refuses with `BindingMismatch` unless the
+expected observer is in the policy's `observers` and the expected operator in
+its `operators`, and `StreamTokenGatewayPolicyV1::validate()`, run when a
+policy is configured and whenever a stored policy is read back, refuses a key
+shared between the two maps. No controller is carried in the Check, no second
+copy is stored, and `roles()` gains no check.
+
+- Observable change: a Check naming two different accounts that share a key
+  (for example a single-key operator and a threshold-one multisig observer over
+  that key) is refused today by the stateless check:
+  `StreamTokenGatewayRequestV1::validate()` returns
+  `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`, which Core maps to
+  `TransitionError::Invalid` before it reads the policy, so the instruction fails
+  with `InvalidParameter(SmartContract("stream-token gateway rejected:
+  Invalid"))`. After the cutover the stateless check accepts the pair and Core
+  refuses it at `roles()` with `TransitionError::BindingMismatch` ("stream-token
+  gateway rejected: BindingMismatch"), or earlier with whichever stateful
+  refusal precedes `roles()` on that route (execution binding, floor or network
+  `BindingMismatch`, `Unavailable` for a missing policy, `Conflict` for a stale
+  policy revision or digest). The rejection reason is part of the transaction
+  result, so this is declared under `execution_semantics` (section 9.1). The
+  other callers of `request.validate()`, `iroha_wallet` gateway setup and
+  irohad's native gateway runtime, validate only Configure and Admit actions
+  and see no change.
+- Tests at the cutover: the data-model test
+  `gateway_check_rejects_distinct_accounts_with_shared_controller_keys`
+  (`native/request/tests/check.rs`) is inverted to assert that the stateless
+  check accepts such a pair and still refuses equal IDs. `iroha_core` gains one
+  test that such a Check is refused through the policy route (`evaluate_check`
+  against an installed valid policy, refused with `TransitionError::BindingMismatch`
+  by `roles()`) and one that a policy whose `operators` and `observers` share a
+  key cannot be installed (its Configure is refused through
+  `StreamTokenGatewayPolicyV1::validate()`), so the argument is pinned by
+  tests, not by reading.
 
 Objects whose verifier already holds the key only change the comparison to
 `AccountId::new(key) == id`: configuration parsers that pair an account with a
@@ -1319,7 +1363,7 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `state_layout` | `fresh_genesis` | Every storage, event and instruction definition containing `AccountId` (including `world.accounts`, so the pinned baseline `specs/runtime_baseline_catalog.json` is regenerated), the new `world.account_controllers`, `NewAccount`, and `MultisigAccountState` and `MultisigSpec` without stored policy fields (section 7.3) |
 | `execution_root` | `fresh_genesis` | World keys, order and root |
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
-| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3) |
+| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, inside Taira's fresh genesis and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
 | `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
 

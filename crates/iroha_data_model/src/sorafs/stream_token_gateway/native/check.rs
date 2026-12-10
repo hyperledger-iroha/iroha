@@ -235,9 +235,17 @@ impl StreamTokenGatewayCheckV1 {
         use StreamTokenGatewayCheckSubjectV1 as Subject;
 
         self.floor.validate()?;
-        // TODO(account-id cutover): the controllers are the current policy's
-        // carried ones (`StreamTokenGatewayPolicyV1::operator_controllers` and
-        // `observer_controllers`); an ID no longer embeds its controller.
+        // TODO(account-id cutover): keep only `expected_operator !=
+        // expected_observer` and drop the key-disjointness test below with its
+        // two `controller()` reads (`specs/account_id_commitment.md` section
+        // 6.2, gateway Check rule). This check runs before any policy is read,
+        // and an ID no longer embeds its controller. Key disjointness is then
+        // carried by the stateful path: Core `roles()` refuses with
+        // `BindingMismatch` unless both expected IDs are members of the current
+        // policy's maps, and `StreamTokenGatewayPolicyV1::validate()` refuses a
+        // key shared between those maps. A shared-key pair, refused here today
+        // (`BindingMismatch`, which Core reports as `Invalid`), is then refused
+        // by `roles()` with `BindingMismatch`.
         let operator = [(&self.expected_operator, self.expected_operator.controller())];
         let observer = [(&self.expected_observer, self.expected_observer.controller())];
         if self.challenge == [0; 32]
