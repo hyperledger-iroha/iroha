@@ -13574,6 +13574,7 @@
    "model": "Iroha.Isi.Finance.Oracle.ObserveError.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::impl Execute for SubmitOracleObservation",
+    "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn observation_provider_key(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_provider_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_window_fresh_and_unprocessed(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn retained_history_event",
@@ -13707,6 +13708,7 @@
    "model": "Iroha.Isi.Finance.Oracle.ObserveValue.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::impl Execute for SubmitOracleObservation",
+    "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn observation_provider_key(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_provider_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_window_fresh_and_unprocessed(",
     "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn retained_history_event",
@@ -29126,6 +29128,7 @@
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
+    "crates/iroha_data_model/src/runtime/mod.rs::pub const KAGEMUSHA_SPARTAN_WIRE_IDS: [&str; 3] = [",
     "crates/iroha_core/src/state.rs::pub(crate) fn register_kagemusha_suffix_proofs(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn activate_verified(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)"
@@ -29215,6 +29218,7 @@
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
+    "crates/iroha_data_model/src/runtime/mod.rs::pub const KAGEMUSHA_SPARTAN_WIRE_IDS: [&str; 3] = [",
     "crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs::pub(crate) fn redemption_available(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(super) fn require_verifier_manager("
@@ -29304,6 +29308,7 @@
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(",
     "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition",
+    "crates/iroha_data_model/src/runtime/mod.rs::pub const KAGEMUSHA_SPARTAN_WIRE_IDS: [&str; 3] = [",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn settle_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)",
@@ -53462,6 +53467,7 @@
     "crates/iroha_core/src/smartcontracts/isi/sorafs_provider_admission.rs::fn apply_inner(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::pub(super) fn apply_governed_provider_owner_action(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::fn grant_repair_worker_permission(",
+    "crates/iroha_core/src/state.rs::pub fn add_account_permission(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::fn refresh_provider_musubi_locations("
    ],
    "obligations": [
