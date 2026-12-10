@@ -392,8 +392,8 @@ same function.
   the transaction witness of section 5.2, a controller as algorithm-tagged key
   bytes that decoding never turns into keys. Its `Single` variant is also the
   key witness of signed queries and sealed commitments (sections 5.5 and 5.6). `AuthorityWitness` gains
-  `account_id()` over those bytes, and `SignedTransaction::authority_witness()`
-  returns the borrowed view. Consumers check a binding with
+  `account_id()` over those bytes. A transaction's witness is read through the
+  checked accessors below, never directly. Consumers check a binding with
   `witness.binds(&authority)` (a controller: `authority.is_bound_to(&controller)`)
   and never compare `commitment_id_bytes()` with an ID. Step A of section 5.3
   has one conversion into keys: `AuthorityWitnessRef::single_public_key()` and,
@@ -401,6 +401,26 @@ same function.
   `-> Result<PublicKey, WitnessKeyError>`. `WitnessKeyError` separates
   `NotSingleKey` (a multisig witness), `UnsupportedImplementation` and
   `MalformedKey`, and the decoded key's payload equals the witness bytes.
+- A carried witness is untrusted input until steps W1 to W4 of section 5.3
+  pass, so no API on `SignedTransaction` yields a key, an algorithm or a policy
+  member before they do. The accessors (`transaction/signed.rs`, re-exported
+  from `iroha_data_model::transaction`):
+
+  | Accessor | Checks | Yields |
+  | --- | --- | --- |
+  | `SignedTransaction::bound_authority_witness() -> Result<BoundAuthorityWitness<'_>, TransactionSignatureError>` | W1, W2, W2b, W3 and W4, in that order; decodes no key | the bound witness |
+  | `BoundAuthorityWitness::view() -> AuthorityWitnessRef<'_>` | none further | the witness, whose keys and members are the authority's own |
+  | `BoundAuthorityWitness::authorizing_keys() -> Result<AuthorizingKeys<'_>, TransactionSignatureError>` | for multisig, the section 5.4 bundle checks in their order; decodes no key | `AuthorizingKeys::Single { algorithm, key }`, or `AuthorizingKeys::Multisig { policy, members }` with the member each bundle entry names, in bundle order: the keys step A admits |
+  | `SignedTransaction::carried_authority_witness() -> CarriedAuthorityWitness<'_>` | none | the bare encoding (`encode()`) and its length (`encoded_len()`), for encoding, size accounting (section 5.8) and diagnostics; no key, algorithm or member accessor |
+
+  `SignedTransaction::authority_witness()` is removed.
+  `SignedTransaction::verify_signature` is built on `bound_authority_witness()`
+  and `authorizing_keys()`, so Core does not copy the checks. The reason is the
+  forgery input: a payload naming the authority of one account, with the
+  witness and signature of another key. A key read from the carried witness
+  without W4 verifies that signature, and the transaction is accepted under the
+  first account's authority. Section 5.3 lists the paths that must take their
+  key from the checked accessor.
 - `AccountId` gains `class()`, `curve_id() -> Option<u8>` (the clear byte of a
   single-key ID), the fallible `single_key_algorithm()` of section 2.3 and
   `is_bound_to(&AccountController) -> bool`.
@@ -430,16 +450,32 @@ same function.
   takes the public key for an external single-key signature. Signing with a
   private key (`sign`) derives the witness from the key. The client builder
   follows. `build_with_signature(signature)`, `try_sign_multisig(signers)` and
-  `sign_multisig(signers)` read the controller out of the ID. A series commit
-  moves their callers to the surviving APIs, and they are deleted at the flip
-  (section 9.4).
+  `sign_multisig(signers)` read the controller out of the ID. Preparation moves
+  every caller whose surviving form needs nothing the series adds; the series
+  commit that adds what a remaining caller needs moves it. They are deleted at
+  the flip (section 9.4).
+- `TransactionBuilder::try_build_with_multisig_signatures(policy, signatures)`
+  is new: it builds a multisig transaction from external signatures, as
+  `try_build_with_signature` does for one key. In order:
+  1. The authority must be `AccountId::new_multisig(policy)`, or
+     `AuthorityPolicyMismatch`.
+  2. It merges any bundle attached with `with_multisig_signatures` and sorts
+     the entries by member.
+  3. It runs the section 5.4 checks in the order verification uses:
+     `NoSignatures`, then `NonCanonicalMultisigSignatures` for a duplicate
+     member, then `UnknownMultisigSigner` for an index past the members.
+  4. It takes the first entry's signature as the primary signature and
+     attaches the policy as the witness.
+
+  It verifies no signature and runs no payload-state check, as
+  `try_build_with_signature`.
 - New errors join the enum of their nearest siblings (paths below
   `crates/`):
 
   | Error | Enum | File | Raised |
   | --- | --- | --- | --- |
   | `ProtocolAuthority`, `AuthorityWitnessMismatch`, `MalformedAuthorityWitness` | `TransactionSignatureError` | `iroha_data_model/src/transaction/signed.rs` | steps W1, W2 and W4, W3 and A (section 5.3); the sealed-commitment order and `try_sign` (section 5.6) |
-  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | `TransactionBuilder::try_sign_multisig_with_policy` (section 5.2) |
+  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | the builder only: `TransactionBuilder::try_sign_multisig_with_policy` (section 5.2) and `try_build_with_multisig_signatures` (above); admission never raises it |
   | `AuthorityWitnessMismatch` | `SignatureRejectionCode` | `iroha_core/src/tx.rs` | rejection code of W2 and W4 |
   | `AuthorityKeyMismatch` | `SignedQueryValidationError` | `iroha_data_model/src/query/mod.rs` | witness variant and binding of a signed query (section 5.5) |
   | `MultisigRegistrationRequired`, `AccountControllerConflict` | `AccountAdmissionError`, reported at execution start as `ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(_))` | `iroha_data_model/src/isi/mod.rs` | execution start (section 7.1, order); `MultisigRegistrationRequired` also at implicit receive (section 7.3) |
@@ -451,18 +487,30 @@ same function.
   `MalformedAuthorityWitness(String)` carries diagnostic text, as
   `CryptoError(String)` does. `TransactionSignatureError` derives no codec
   (`Debug, Clone, PartialEq, Eq, Error`), so the text is never stored, hashed
-  or emitted as an event. Core maps the variant to a fixed code in
-  `signature_rejection_code` (`iroha_core/src/tx.rs`):
-  `SignatureRejectionCode::MalformedSignature`, `PRTRY:TX_SIGNATURE_MALFORMED`
-  (section 5.3). The text survives only in `SignatureVerificationFail.detail`,
+  or emitted as an event. Core maps each new variant to a fixed code in
+  `signature_rejection_code` (`iroha_core/src/tx.rs`); the first three rows are
+  the codes of the section 5.3 table:
+
+  | Variant | `SignatureRejectionCode` | Code |
+  | --- | --- | --- |
+  | `ProtocolAuthority` | `UnsupportedAuthority` (existing) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` |
+  | `AuthorityWitnessMismatch` | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` |
+  | `MalformedAuthorityWitness` | `MalformedSignature` (existing) | `PRTRY:TX_SIGNATURE_MALFORMED` |
+  | `AuthorityPolicyMismatch` | `AuthorityWitnessMismatch` | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` |
+
+  `AuthorityPolicyMismatch` is raised only by the builder. Every total map over
+  `TransactionSignatureError` that needs a rejection code gives it
+  `AuthorityWitnessMismatch`'s code. The diagnostic text survives only in
+  `SignatureVerificationFail.detail`,
   which has no codec either. Torii returns it to the submitter in the HTTP
   error envelope beside the `x-iroha-reject-code` header
   (`lib_pipeline_handlers.rs` `accept_transaction_metadata`), and logs it. MCP's
   `signature_error_code` (`iroha_torii/src/mcp/transaction_artifacts.rs`) maps
   every variant to a closed `SignatureFailureCode` and echoes no diagnostics.
-  It gains `protocol_authority`, `authority_witness_mismatch`,
-  `malformed_authority_witness` and `authority_policy_mismatch`, one per new
-  variant, as it names the existing ones.
+  It gains `protocol_authority`, `authority_witness_mismatch` and
+  `malformed_authority_witness`, one per new admission variant, as it names the
+  existing ones, and maps `AuthorityPolicyMismatch` to
+  `authority_witness_mismatch`.
 
 ## 5. Controller witness
 
@@ -509,9 +557,9 @@ so decoding a transaction never decodes a point; step W3 checks the witness's
 structure and step A builds a `PublicKey` only for the keys the transaction
 uses (section 5.3). `AccountController` is not the transaction witness: its
 `PublicKey` members decode points as they are decoded.
-`SignedTransaction::authority_witness()` returns the borrowed view
-`AuthorityWitnessRef<'_>`, and `AuthorityWitness::account_id()` hashes the
-bytes as encoded.
+`SignedTransaction::bound_authority_witness()` returns the witness only after
+steps W1 to W4, and `carried_authority_witness()` yields its encoding and no
+key (section 4). `AuthorityWitness::account_id()` hashes the bytes as encoded.
 
 Norito encoding. `AuthorityWitness`, `AuthorityWitnessPolicy` and
 `AuthorityWitnessMember` (`account/witness.rs`) derive the codec in the layout
@@ -535,7 +583,9 @@ JSON form. A witness's JSON is the JSON form of `AccountController`:
 ...]}}`, where `<key>` is the `PublicKey` text spelling
 (`account/witness/json.rs`). The decoder reads each key's algorithm and bytes
 from that text (`iroha_crypto::public_key_text_parts`) without decoding the
-key, and leaves the structure to step W3. It inherits the `PublicKey` text cap
+key, and leaves the structure to step W3. It refuses an unknown field at
+every level: the witness envelope (`kind`, `payload`), the policy and each
+member. It inherits the `PublicKey` text cap
 of `MAX_PUBLIC_KEY_PAYLOAD_BYTES` (8,258 payload bytes), which the Norito
 decoder does not apply. Every witness that passes step W3 fits under the cap;
 a W3-invalid key longer than the cap encodes to JSON but does not decode from
@@ -598,14 +648,14 @@ policy with the bundle and checks `AccountId::new_multisig(policy) == payload.au
 The checks run in stateless `accept` (`crates/iroha_core/src/tx.rs`
 `validate_with_now_and_signature_check`), in this order, on every path: the
 ordinary path, the single-Ed25519 fast paths (`has_single_ed25519_signature`,
-`parsed_single_ed25519_key`), `verify_signature_for_check` and the batch Ed25519
-precheck, which applies steps L to A before it adds a transaction to a batch.
-No path skips or reorders a step.
+`parsed_single_ed25519_key`), `verify_signature_for_check` and the batch
+prechecks, each of which applies steps L to A before it adds a transaction to a
+batch. No path skips or reorders a step.
 
 | Step | Check | `TransactionSignatureError` | Rejection code |
 | --- | --- | --- | --- |
 | L | Limits: signature count as `SignedTransaction::signature_count` reports it at most `max_signatures`; envelope length, witness included, at most `max_tx_bytes` | the existing limit errors | as today |
-| W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` |
+| W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` (`SignatureRejectionCode::UnsupportedAuthority`) |
 | W2 | Witness variant matches the class | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` (new `SignatureRejectionCode::AuthorityWitnessMismatch`) |
 | W2b | Bundle presence matches the class: absent for single key, present for multisig | `UnexpectedMultisigSignatures` / `MissingMultisigSignatures` (existing, moved here) | as today |
 | W3 | Witness structure, decoding no key. Single key: the key bytes pass the algorithm's structural envelope (`iroha_crypto::validate_public_key_structure(algorithm, payload)`: exact length for every fixed-length algorithm; for SM2 the identifier prefix, UTF-8 identifier, length and SEC1 tag; section 5.7). Multisig: version 1, 1 to 65,535 members, members strictly increasing in canonical order, non-zero weights, non-zero threshold at most the total weight, every member key structurally valid | `MalformedAuthorityWitness` (new) | `PRTRY:TX_SIGNATURE_MALFORMED` |
@@ -631,6 +681,30 @@ Notes:
   with the embedded controller (`AuthorityWitnessRef::binds`), which was
   decoded with the ID, so a key that binds decodes. Both refusals become
   reachable at the flip.
+- **Step A's placement.** Today Core's algorithm admission
+  (`ensure_signing_allowed`, `tx.rs`) runs before `verify_signature_for_check`,
+  ahead of every witness check, and reads every policy member. It runs after
+  W1 to W4 and the section 5.4 bundle checks instead: Core calls
+  `bound_authority_witness()`, then `authorizing_keys()` (section 4), and
+  admits exactly the keys `AuthorizingKeys` returns. Verification then decodes
+  those keys and runs S.
+- **Checked accessor on every fast path.** A path that accepts without the full
+  `verify_signature` takes its key from the checked accessor
+  (`bound_authority_witness()`, then `authorizing_keys()`), never from the
+  carried witness. The paths:
+
+  | Path | Site |
+  | --- | --- |
+  | Core's prechecked single-Ed25519 path | `tx.rs` `verify_signature_for_check`, `SignatureCheck::PrecheckedSingleEd25519` with `has_single_ed25519_signature`, which returns before verification |
+  | The prepared-key path | `tx.rs` `parsed_single_ed25519_key`, stored as `PreparedTransactionMetadata::single_ed25519_key` and read by `verify_signature_for_check`'s batch verification, `single_ed25519_precheck_parts`, block `verify_ed25519_groups` and gossip `verify_ingress_ed25519_batches` |
+  | Signature-check overrides | `SignatureCheck::Override`, which carries a precheck's verdict into admission (`validate_with_now_with_signature_result_and_prepared_metadata`; `validate_entrypoint_with_signature_check` with `signature_prechecked`) |
+  | The block BLS batch precheck | `block.rs` `precheck_bls_transaction_signatures` |
+  | Torii's Ed25519 batch precheck | `lib.rs` `precheck_transaction_batch_ed25519`, then `into_accepted_after_single_ed25519_precheck` |
+
+  Each path has a test with the forgery input of section 4: authority `V`,
+  the witness `Single { Ed25519, Ka }` of another key `Ka`, and `Ka`'s
+  signature over the payload hash. The test expects refusal at W4
+  (`AuthorityWitnessMismatch`) and no admission.
 - **Batch prechecks.** No batch path applies L to A before batching today:
   block validation (`block.rs` `precheck_bls_transaction_signatures` and
   `verify_ed25519_groups`), gossip ingress (`gossiper.rs`
@@ -742,6 +816,18 @@ borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
 binding checks pass; the verifier then decodes it with
 `AuthorityWitnessRef::single_public_key()`.
 
+Signing attaches the key. `QueryRequestWithAuthority::try_sign` attaches the
+signing key pair's public key as the `Single` witness. It does not refuse a key
+that does not bind `payload.authority`, and its error type stays
+`iroha_crypto::Error`; `verify_signature` refuses such a query with
+`AuthorityKeyMismatch`. Today a query signed with a key that does not bind its
+authority is refused as `InvalidSignature`; from series step 2 (section 9.4) it
+is refused as `AuthorityKeyMismatch`. A bound key with a foreign signature
+stays `InvalidSignature`. Torii's signed-query execution
+(`iroha_torii/src/routing/signed_query_execution.rs`) maps
+`AuthorityKeyMismatch` to `ValidationFail::NotPermitted` with a fixed reason,
+as it maps `AuthorityNotSingleKey`.
+
 ### 5.6 Sealed commitments
 
 `SignedSealedTransactionCommitment` gains `authority_key: AuthorityWitness` as
@@ -765,8 +851,9 @@ and, before it signs, refuses with `AuthorityWitnessMismatch` when that witness
 does not bind `payload.authority`; no single key binds a multisig or protocol
 authority, so those are refused the same way. Its error type becomes
 `TransactionSignatureError`, which already converts the signing backend's
-`iroha_crypto::Error`. Today `try_sign` signs any payload without this check, so
-the refusal is a behaviour change made at the cutover.
+`iroha_crypto::Error`, and `sign` panics where `try_sign` refuses. Today
+`try_sign` signs any payload without this check, so the refusal is a behaviour
+change made at the cutover.
 
 ### 5.7 Size limits
 
@@ -1322,6 +1409,8 @@ payload to the witness.
 `PRIVACY_BRIDGE_ABI_VERSION_V1` (`iroha_data_model/src/privacy/protocol.rs`,
 exported as `CONNECT_NORITO_BRIDGE_ABI_VERSION`) moves from 33 to 34, with every
 loader check, packaging script and README that names ABI 33 (about 160 files).
+It moves once, at series step 6. Each export below changes in the series step
+that needs it to compile, and by step 6 at the latest (section 9.4).
 Finalizers that gain a parameter:
 
 | Export | Gains |
@@ -1474,7 +1563,8 @@ regenerates.
   model's genesis authenticator follows the same rule:
   `sumeragi_finality/genesis.rs` `authenticated_genesis` (through
   `authenticate_with_policy`) takes the signer from the first transaction's
-  `authority_witness().single_public_key()` and checks every genesis
+  bound witness (`bound_authority_witness()`, then `view().single_public_key()`,
+  section 4) and checks every genesis
   authority with `bind_signer_key`, and `authenticate_signed_genesis_v1`
   checks every authority with `bind_signer_key` against its pinned genesis
   key. The node's trust input stays the configured genesis account, which
@@ -1831,6 +1921,16 @@ reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
 and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
 Taira's fresh genesis invalidates.
+
+Pinned frames that fail from the series step that changes their layout until
+phase 4 regenerates them (section 9.4):
+
+| Artifact | Checked by | Fails from | Generator |
+| --- | --- | --- | --- |
+| `fixtures/norito_rpc/transaction_fixtures.manifest.json` | `iroha_data_model/tests/norito_chain_layout.rs`; `connect_norito_bridge/src/transaction_layout/tests.rs`; `iroha_data_model/src/transaction/dense_fixture_tests.rs` and `signed_norito_rpc_fixture_tests.rs` | series step 1 (the witness field and the `MultisigSignature` layout) | `norito_codegen_exporter` (`tools/norito_codegen_exporter/src/norito_rpc.rs`), run through `xtask/src/norito_rpc.rs` |
+| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1 | `kagami advanced schema` |
+| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` | `tests/manual_frame_identity/query_time.rs` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
+| `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs` | series step 2 | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
 
 The defaults themselves are built from keys, so they take the build's layout:
 `pipeline::gas_tech_account()` (from `governance::bond_escrow_account()`),
@@ -2428,15 +2528,24 @@ only):
 
 ### 9.4 Landing order
 
-Every commit compiles, and its logic tests pass. The pinned-byte fixtures and
-goldens of section 9.1 cannot pass throughout: the transaction frame changes at
-series step 1, when the witness field is added, and again at the flip, and they
-regenerate once, in phase 4. They are expected to fail from the first series
-commit until regeneration, and no series commit is deployable. The cutover lands
-in four phases.
+Every commit compiles, and its logic tests pass, except the SDK suites that
+need a native bridge built from the commit, which run from series step 6
+(native bridge, below). The pinned-byte fixtures and goldens of section 9.1
+cannot pass throughout: the transaction frame changes at series step 1, when
+the witness field is added, and again at the flip, and they regenerate once, in
+phase 4. Each is expected to fail from the series step that changes its layout
+(section 9.1 lists the transaction and query frames) until regeneration, and no
+series commit is deployable. The cutover lands in four phases.
 
 1. **Preparation.** Additive changes, each deployable to Taira's current chain:
-   - consumers move off the APIs that section 4 deletes;
+   - consumers move off the APIs that section 4 deletes wherever the
+     replacement needs nothing the series adds. This includes every caller of
+     `build_with_signature(signature)`, `try_sign_multisig(signers)` and
+     `sign_multisig(signers)` that can use `try_build_with_signature`,
+     `try_sign_multisig_with_policy` or `sign_multisig_with_policy`, which
+     exist today. A remaining caller moves in the series commit that adds what
+     it needs, for example `try_build_with_multisig_signatures` (series step
+     1);
    - `AuthorityWitness`, `AuthorityWitnessPolicy` and
      `AuthorityWitnessMember` gain their Norito codec, schema and JSON form
      (section 5.2), and `AuthorityWitnessRef::check_structure` gives step W3
@@ -2464,8 +2573,8 @@ in four phases.
    4. the controller record, with registration, rekey and the multisig single
       source (sections 7.1 and 7.3);
    5. the IVM ABI change (section 6.6);
-   6. the Torii header requirement, with Connect (section 6.4), bridge ABI 34
-      and the SDKs (sections 6.3 and 6.7).
+   6. the Torii header requirement, with Connect (section 6.4), the native
+      bridge ABI's one move to 34 and the SDKs (sections 6.3 and 6.7).
 
    Series step 1 is one commit. It spans the data model (the carried witness
    and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
@@ -2475,7 +2584,29 @@ in four phases.
    verifies the signature under a key the sender chose, so the sender could
    name any authority. The single-Ed25519 fast paths
    (`has_single_ed25519_signature`, `parsed_single_ed25519_key`), for example,
-   verify without calling `verify_signature`.
+   verify without calling `verify_signature`. Each takes its key from the
+   checked accessor of section 4 (section 5.3, checked accessor on every fast
+   path).
+
+   In series step 2, `SignedQuery::authority_key()` and
+   `SignedSealedTransactionCommitment::authority_key()` bind the carried field
+   with `bind_signer_witness`. The crate-private
+   `AccountId::embedded_signer_witness`, whose last users they were, is
+   deleted. `embedded_signer_key` stays until the flip for the other section
+   6.2 accessors.
+
+   Native bridge. An export's signature changes in the series step that needs
+   it to compile: the committed-query finalize export and its JNI form
+   (section 6.7) in step 2, when `SignedQuery` gains its field. Every other
+   change in the section 6.7 table lands by step 6. The ABI constant
+   (`PRIVACY_BRIDGE_ABI_VERSION_V1`) moves from 33 to 34 once, at step 6, so
+   ABI 34 names one set of exports. From step 1 the bridge's transaction frames
+   differ from those of an ABI 33 artifact, and from step 2 its exports do, so
+   no ABI 33 artifact is built from a series commit. The SDK suites that load
+   the bridge (the native-dependent Kotlin `core-jvm` tests, the Android
+   host-native tests and the Swift package tests) need one built from the
+   commit under test, so they run from step 6. Their pinned-byte fixtures fail
+   until phase 4, as the others do.
 
    The first series commit adds the section 9.1 declaration to
    `first_release_history_cutover.md` and `first_release_history_cutover.json`.
@@ -2757,14 +2888,45 @@ Decided during implementation (2026-12-10), for owner review:
 - The surviving signing APIs are `try_sign_multisig_with_policy` (with
   `sign_multisig_with_policy`) and `try_build_with_signature`.
   `build_with_signature`, `try_sign_multisig` and `sign_multisig` are deleted
-  at the flip after a series commit moves their callers (section 4).
+  at the flip. Preparation moves every caller whose surviving form needs
+  nothing the series adds, and the series commit that adds what a remaining
+  caller needs moves it (sections 4 and 9.4).
 - `MalformedAuthorityWitness` carries diagnostic text, which no stored, hashed
-  or event output contains. MCP gains one closed code per new
-  `TransactionSignatureError` variant (section 4).
-- Logic tests pass at every commit. The pinned-byte fixtures and goldens fail
-  from the first series commit until regeneration. Series step 1 is one commit
-  across the data model, Core's W1 to W4 on every path and the compile-time
-  consumers (section 9.4).
+  or event output contains. MCP gains one closed code per new admission
+  variant of `TransactionSignatureError` (section 4).
+- Logic tests pass at every commit, except the SDK suites that need a native
+  bridge built from the commit. Each pinned-byte fixture and golden fails from
+  the series step that changes its layout until regeneration; section 9.1
+  lists the transaction and query frames with their generators. Series step 1
+  is one commit across the data model, Core's W1 to W4 on every path and the
+  compile-time consumers (section 9.4).
+- No API on `SignedTransaction` yields a key, an algorithm or a policy member
+  before W1 to W4 pass. `authority_witness()` is removed for
+  `bound_authority_witness()`, `BoundAuthorityWitness::authorizing_keys()` and
+  `carried_authority_witness()`, which yields only the encoding and its length.
+  Every fast path that accepts without full verification takes its key from
+  the checked accessor, and a test with the forgery input pins each one
+  (sections 4 and 5.3).
+- Core's algorithm admission (step A) runs after W1 to W4 and the bundle
+  checks, on the keys `authorizing_keys()` returns (section 5.3).
+- `try_build_with_multisig_signatures(policy, signatures)` builds a multisig
+  transaction from external signatures. It runs the section 5.4 bundle checks,
+  attaches the policy and verifies no signature (section 4).
+- `AuthorityPolicyMismatch` is raised only by the builder. A total map that
+  needs a rejection code gives it `AuthorityWitnessMismatch`'s code (section
+  4).
+- The witness JSON decoder refuses an unknown field in the envelope, the policy
+  and each member (section 5.2).
+- Query signing attaches the signing key and does not refuse a key that does
+  not bind the authority. A query signed with such a key is refused as
+  `AuthorityKeyMismatch` rather than `InvalidSignature` (section 5.5). Series
+  step 2 deletes the crate-private `AccountId::embedded_signer_witness`
+  (section 9.4).
+- An export of the native bridge changes in the series step that needs it to
+  compile (the committed-query finalize export in step 2), and every section
+  6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
+  ABI 33 artifact is built from a series commit, so the SDK suites that load
+  the bridge run from step 6 (sections 6.7 and 9.4).
 - The SDK canonical-request auth object carries the public key and the signer
   stays a signing callback. The key is optional until series step 6 and
   required for single-key requests after it, and every SDK classes
