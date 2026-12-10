@@ -212,7 +212,10 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    the driver (§12.1), sent whenever the answer of its *work predicate* changes. The predicate
    is the payload builder's own selection, read the same way at the leader and at every other
    member: a build of the next height over the applied state would select a transaction (the
-   first 4 096 queued inputs in admission order, the global route only, so an input routed to
+   window the builder's next build reads: at most 4 096 queued inputs in admission order from
+   the builder's sampling cursor, which any removal resets to the oldest input and which wraps
+   to the front after the newest; the predicate reads it without moving the cursor,
+   `queue::pending_order::peek_window`; the global route only, so an input routed to
    a native lane is not work; within the governed block bytes less the payload reserve; at the
    local clock less the governed `max_clock_drift`, so an input another member may still hold
    as future is not work; an input that expires within `refresh + S` does not count), and that
@@ -234,13 +237,28 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    left the view earlier, entered the height later, or was down) leaves a gap the next sample
    does not bridge. A timeout of view `w` carries `loaded_since = Some(since)` exactly when the
    run reaches `w` (`last = w`, `pacemaker::run_since`), with `since` clamped to the *load
-   window* `since ≥ w − 63` (`message::LOAD_WINDOW = 64`, `load_in_window`): the statement
+   window* `since ≥ w − 63` (`message::LOAD_WINDOW = 64`, `load_in_window`; its reach is
+   stated below, after the encoding): the statement
    "loaded at my anchor of every view `since ≤ y ≤ w` of `h`", signed as `load_preimage(h, w, since)` (§3.3) and
    aggregated with the timeout's own signature into its one `sig`. For a failed view slot
    `x < a_h` (`a_h = n − |D_h|`, the rotation period, so `L(h, y) = L(h, x)` for `y ≡ x mod a_h`),
    `c(x)` = the number of TC entries whose run `[since, tc.view]` contains a view `y ≡ x
    (mod a_h)` (`message::run_covers`; `Sumeragi.LoadAttestation.runCovers_iff`): such a signer
    was loaded at an anchor of a view led by `L(h, x)` and at every anchor after it.
+   *Reach of the load window.* The window has two effects.
+   - It bounds the verification cost of a TC: at most 64 load groups. This has an effect only
+     when `q > 64`, i.e. `n ≥ 96`, because a TC has at most `q` entries.
+   - It changes a naming verdict only when `a_h > 64`: a run of 64 views covers every slot of
+     a rotation of at most 64 members. That is never at `n ≤ 64`, always at `n ≥ 96`
+     (`a_h ≥ q ≥ 65`), and at `65 ≤ n ≤ 95` only while fewer than `n − 64` members are
+     demoted.
+
+   The first release's frozen `n ≤ 31` (§3) is inside both bounds, so there the window changes
+   neither a verdict nor a cost. It is kept for the committees of 96 or more members that the
+   decode bound `MAX_COMMITTEE_SIZE = 1024` admits: without it, a TC at `n = 1024` could carry up
+   to 683 distinct `since` groups. It is also a validity rule at every `n`: a timeout or TC entry
+   with `since < view − 63` is invalid (`HqAboveView`). Every implementation therefore applies it,
+   and an honest member never violates it (`run_since` clamps).
    *Restart.* Nothing new is persisted: `RecordedTimeout` stays `(view, high_pqc)` and the run
    lives in memory. A re-sent timeout signs the identical `tmo_preimage` and carries the
    attestation of the run as it stands when it is signed (none after a restart, whose run is
@@ -275,9 +293,22 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    through the justifying TC's view, and that signed a timeout of that view: (a) `H_m = ∅` ⇒ `m`
    is not named, because only faulty entries cover `m`'s slot, at most `f < f + 1`
    (`Sumeragi.LoadAttestation.idle_count`); (b′) `|H_m| ≥ 2f + 1`
-   ⇒ `m` is named, because a TC omits `n − q = f` members and so carries at least `f + 1` of
-   them (`loaded_count`, `recorded_of_quorum_holders`). Neither the signers nor the aggregator
-   can move `m` across these bounds. For `1 ≤ |H_m| ≤ 2f` the faulty members decide: which `q`
+   ⇒ the justifying TC covers `m` more than `f` times, because a TC omits `n − q = f` members and
+   so carries at least `f + 1` of them (`loaded_count`, `recorded_of_quorum_holders`). `m` is
+   then named if the proposal that TC justifies is fresh. Neither the signers nor the aggregator
+   can move `m` across these bounds.
+   *Names travel only in fresh headers.* When the TC has a `high_pqc`, the proposal re-proposes
+   that block, whose header (and hash) is fixed by `Q`. It is checked only against `Q`
+   (§6.2 step 6), so it names nobody. Two consequences follow, and they bound (b′):
+   - A faulty leader whose own block is re-proposed is never named for that view. It sends its
+     block to `f + 1` honest members; the faulty members form the PrepareQC, withhold it, and
+     reveal it in the TC. It can repeat this at every turn.
+   - A silent faulty leader of a view `≥ 1` is shielded while an earlier withheld lock of the
+     same height forces re-proposals.
+
+   Strengthening this would need names outside the re-proposed header that still enter
+   committed data (demotion reads committed headers only), which is a new committed field and
+   validity rule. This round does not add it. For `1 ≤ |H_m| ≤ 2f` the faulty members decide: which `q`
    timeouts a TC carries, and whether faulty entries attest. No rule over committed data can
    name `m` whenever `f + 1` honest members hold work and still never name an idle leader: at
    `n = 4` a faulty member attesting a run in an idle height and a faulty leader 1 withholding
@@ -289,8 +320,10 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    those views' leaders (`machine::tests::idle_demotion`). Under load attestation, demoting an
    honest leader `m` needs at least one honest member holding work at its anchor while `m`'s
    view still fails; by the gossip assumption below this needs network-level control, keeping
-   gossiped work away from `m` for a whole view while it reaches others. A leader that fails
-   under load visible to every live honest member is still always named: every live honest
+   gossiped work away from `m` for a whole view while it reaches others, or a commit slower than
+   the view (the unchecked part of (G2)). A leader that fails under load visible to every live
+   honest member is still named whenever the proposal justified by that TC is fresh (above):
+   every live honest
    member holds work at every anchor from its view on (work leaves a queue only with a commit,
    and after GST an honest member reaches every anchor of the views it times out), so its run
    covers the leader's view, and `n − f ≥ 2f + 1` of them sign the TC's view: P4 (§8.2) holds
@@ -306,25 +339,51 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    driver's slack. With the node's `S = gossip_period + Δ` this says that one gossip round is
    not lost: an admitted transaction is sent at the next gossip tick and arrives within `Δ`.
    Then an honest member that counts a transaction as work at its anchor (it was admitted `S`
-   earlier) has it held by the leader by that anchor, and both select it, since the predicate is
-   the builder's selection. (G2) `build_timeout + 6Δ < T(0)`: a leader holding work by a
-   member's anchor builds within `build_timeout`, and its proposal is delivered, voted,
+   earlier) has it held by the leader by that anchor, and both select it, because the predicate
+   is the builder's selection over the window the next build reads. Both read the same window
+   whenever the leader's queue holds at most 4 096 resident inputs, or its cursor is at the
+   front (any removal resets it). Beyond that, an empty or uncommitted build of the height can
+   leave the leader's cursor past the input. The leader then builds `EMPTY` from a later window
+   while members attest the input from theirs. This window condition is part of (G1) and is not
+   checked.
+   (G2) `build_timeout + E + A + 6Δ < T(level)`: a leader holding work by a member's anchor
+   builds within `build_timeout`; its body reaches the voters within `A` (a full
+   `max_block_bytes` body, 16 MiB at the defaults, at the slowest honest voter's bandwidth); it
+   executes within `E` at the slowest honest voter (§9.2); and its proposal is delivered, voted,
    certified and committed (five message delays, plus `Δ` of view-entry skew) before that
-   member's view timer `anchor + T(level)` expires. `Core::new` refuses a configuration with
+   member's view timer `anchor + T(level)` expires. Only the part without `E` and `A` is
+   checked: `Core::new` refuses a configuration with
    `build_timeout + 6 · load_delay ≥ T_base` (`ConfigError::LoadAttestationTiming`, §9.4;
    operators state `Δ` as `sumeragi.load_attestation_delay_ms`, default 250 ms, so the
    defaults admit `Δ < 300 ms` where the previous form `Δ_g + build_timeout + 6Δ < T(0)` with
-   the one-second gossip period admitted only `Δ ≤ 133 ms`). Under (G), after GST, an honest
-   running leader's view fails only when no honest member held work at its anchor, so (a)
-   leaves it unnamed (tested in the simulator, not proved:
-   `sim::tests::gossiped_idle_work_never_names_a_running_honest_leader`).
-   *When (G) fails.* A view led by an honest running leader can fail while honest members
-   attest work (the leader received it too late, or its commit took longer than `T(level)`);
-   if more than `f` of the TC's entries attest it, the header names the leader and it is
-   demoted for at most `W` heights (§2.1 item 2): it loses its leader and set-A positions,
-   nothing else. Safety is unaffected (the attestation enters no voting, locking or commit
-   rule) and liveness is unaffected (`a_h ≥ q`); at most `f_h` members are demoted at a time.
-   The cost is the throughput of a demoted honest leader's slots. Observed
+   the one-second gossip period admitted only `Δ ≤ 133 ms`). `E` and `A` are an unchecked
+   assumption. §9.2 raises the level after a slow execution or a slow committing view, so `T(level)`
+   follows them only from the next height on. Under (G), with its unchecked parts (the window
+   condition of (G1), and `E` and `A` in (G2)), after GST an honest running leader's view fails
+   only when no honest member held work at its anchor, so (a) leaves it unnamed (tested in the
+   simulator, not proved: `sim::tests::gossiped_idle_work_never_names_a_running_honest_leader`).
+   Without them that claim is false.
+   *When (G) fails.* A view led by an honest running leader can fail while honest members attest
+   work: the leader received the work too late, its window missed it, or its commit took longer
+   than `T(level)`. If more than `f` of the TC's entries attest it, the header names the leader,
+   which is then demoted for at most `W` heights (§2.1 item 2). It loses its leader and set-A
+   positions, nothing else. With every member honest, a view-0 block whose execution or body
+   delivery outlasts `T(level)` does this: every honest member was loaded at its anchor, so
+   every entry of `TC(0)` attests view 0. Safety is unaffected, because the attestation enters no
+   voting, locking or commit rule. Liveness is unaffected, because `a_h ≥ q`. At most `f_h`
+   members are demoted at a time.
+   The cost is more than a demoted honest leader's slots. When `f` honest members are demoted
+   and `f` members are faulty, `a_h = n − f = q`:
+   - every set A (the first `q` positions of the order) contains every faulty member;
+   - the faulty share of leader and proxy-tail turns rises from `f/n` to `f/(2f + 1)`, close to
+     one half;
+   - every faulty leader's turn can fail.
+
+   Lowering the bound on `|D_h|` would cap that share, but also the number of faulty members
+   that can be demoted at once. This round keeps `f`: the cost needs (G) to fail for `f` honest
+   leaders within one window `W`. The chain-quality oracle O-CQ (§13) measures only windows that
+   start `W` heights after the last header naming an honest member, so it does not bound this
+   cost. Observed
    (`sim::tests::gossip_bound_names_honest_leaders_only_beyond_it`, idle gossip with work
    every 2–25 s, `n ∈ {4, 5, 7}`, 100 worlds per row, of which 50 crash `f` members and 50 run
    `f` faulty attesters), running honest members named:
@@ -2230,66 +2289,276 @@ admission before first signing. Successful Prepare bytes are persisted through t
 safety barrier before they enter a vote pool or transport. They are reused exactly on retry,
 rebroadcast and restart. There is no alternate signature journal or retired-layout decoder.
 
-**Body durability.** Every body the core accepts is handed to `StoreBody`, and a `PersistSafety`
-is durable only after every earlier `StoreBody` (§12.3 O2). Hence the body of every block this node
-proposed or Prepare-voted is durable before that signature leaves the node. The driver keeps stored
-bodies of height `x` until `x` is applied (the committed body then lives in the block store).
-Consequence (liveness): the block of every PrepareQC is durably held by ≥ `q − f ≥ f + 1` honest
-members until its height is applied, and every committed block is held by them until its height is
-durably in their block stores. Bodies must not be deleted merely because a newer Prepare
-replaced an earlier local record: an older valid PrepareQC may still arrive and require that
-body. The production store has a finite 1 GiB cap (`BodyLimits::max_bytes`) and fails closed on
-exhaustion. This limitation never authorizes an empty block.
+**Body durability.** Every body the core accepts is handed to `StoreBody`. A `PersistSafety` is
+durable only after every earlier `StoreBody` has been written or finally refused (§12.3 O2), and a
+refused body is never signed for. The driver holds a block's `Executed` verdict while a write of its
+body is pending. If the store refuses that body, the driver drops the verdict, so the core never
+Prepare-votes the block. It also drops every proposal of the block and Prepare vote for it that
+leaves the core afterwards. Hence the body of every block this node proposed or Prepare-voted is
+durable before that signature leaves the node.
 
-**Body store bound (open defect; the rules below are designed, not implemented).**
+The driver keeps stored bodies of height `x` until `x` is applied (the committed body then lives in
+the block store), or until a rule of the body store bound below deletes them. A Commit vote needs
+neither the body nor its execution (§6.5), so a committer is not a holder. Consequence (liveness):
+the block of every PrepareQC is durably held by its `≥ q − f ≥ f + 1` honest Prepare voters until
+its height is applied, unless one of those rules deleted it at all of them; a committed block never
+is (points 4 and 5). Bodies are never deleted merely because a newer Prepare replaced an earlier
+local record: an older valid PrepareQC may still arrive and require that body.
 
-1. *What is exposed now.* Every failed view of one height may leave one fresh body of up to
-   `max_block_bytes` in the store of every member that accepted its proposal, until the height is
-   applied. No faulty member is needed: under asynchrony an honest leader's proposal can reach
-   members that then fail to form a quorum, view after view. At the defaults (1 GiB cap, 16 MiB
-   blocks) 64 such views at one height fill the store; the next `StoreBody` fails like a full
-   disk, is retried forever, and holds every later safety record behind it (O2), so the member
-   stops signing. It does not recover: `CommitBlock`, whose apply would prune the store, waits
-   behind the same records (§12.3 O2).
-2. *Why no rule bounds the store under the present certificate rules.* For a body `b` that
-   `f + 1` honest members stored and Prepare-voted at view `y`, the `f` faulty members can form
-   `PrepareQC(b, y)` with their own votes and withhold it. An honest member that did not see it
-   cannot tell it from "no certificate exists". Revealed later as a TC's `max hq`, the TC rule
-   (§7.3) makes every later proposal re-propose `b`, which only members that stored it can serve.
-   So a rule that deletes a voted, uncertified body before its height applies can lose every
-   honest copy of a body the protocol later requires (a permanent stall of that height; safety is
-   unaffected), and a rule that keeps all of them needs storage linear in the number of failed
-   views. Restoring a voter-side lock check would avoid this but is rejected for liveness (§7.3).
-3. *Rule R, sound reclamation.* Let `y(b)` be the highest view at which this member stored or
-   Prepare-voted `b` (its stored view, raised by its recorded Prepare vote for `b`). `b` may be
-   deleted before its height applies when (i) it is not the block of `high_pqc`, of
-   `high_tc.high_pqc`, of the held or recorded proposal, or of `pending_apply`, and (ii) the
-   member holds verified timeouts or TC entries of the current height from `q` distinct signers
-   whose `hq > y(b)`. Proof: those `q` statements include at least `f + 1` honest signers whose
-   locks exceed `y(b)` and never decrease; every later TC at a view above theirs shares an honest
-   signer with them (`2q − n ≥ f + 1`), so its `max hq > y(b)` and no certificate at or below
-   `y(b)` can again justify a re-proposal. If `b` is certified at some `z > y(b)`, its voters at
-   `z` keep it under the same rule. A committed block is never deleted: its `≥ q − f` honest
-   committers hold it as `high_pqc`, and every later `PrepareQC` of its height is for it. Rule R
-   reclaims everything below a certificate that a quorum has seen; it cannot reclaim bodies of
-   views in which no certificate formed, by point 2.
-4. *Eviction at the cap.* When a body would exceed the cap after rule R, delete unprotected
-   bodies (protection as in rule R (i)) in increasing `y(b)`, then height, then hash, until it
-   fits, and never stop. The exposure that remains: once every honest voter of `b` evicted it, a
-   faulty minority that withheld `PrepareQC(b, y)` can reveal it after GST and stall that height
-   permanently. Abstaining instead of evicting is worse: when `q` honest members are full and no
-   certificate exists at the height, no fresh body can be certified, without any faulty member.
-5. *Complete fix, a baseline protocol extension (designed, not reviewed or modelled).* A member
-   that cannot obtain the body of `TC.high_pqc` within `fetch_retry`, or that sees `f + 1` valid
-   statements for it, signs `Unavailable(h, block_hash)` and from then on never Prepare- or
-   Commit-votes that block at `h`; the safety record holds the statement before it leaves (O2).
-   `q` statements form `UC(h, block_hash)`, and a fresh proposal justified by `TC(w)` together with
-   `UC(h, TC(w).high_pqc.block_hash)` is valid. Safety: a committed block has `≥ q − f` honest
-   committers that hold it and never sign for it, and every `q` signers intersect them in an
-   honest member; a block with a `UC` is never committed later, since its `q` signers never vote
-   for it and every quorum intersects them in an honest member. Liveness after GST: either some
-   honest member serves the body, or every honest member signs (directly or after `f + 1`
-   statements) and the `UC` forms. With rule R and eviction this bounds the store by its cap.
+The production store has a finite 1 GiB cap (`BodyLimits::max_bytes`). A body that does not fit is
+refused (`StorageFull` with the store's own `BodyCapacityRefusal` marker):
+- the refusal is final for that write, and the persistence queue holds nothing behind it;
+- the driver reports `LocalFault(BodyStoreFull{height, block_hash})` and abstains on that block as
+  above, until the height is applied.
+
+A filesystem `ENOSPC` is not this refusal: like any I/O error it fails the write, which is retried
+and never skipped (§12.5), so a disk that fills and recovers loses nothing.
+
+A body write that fails while a `Prune` of its height is queued or done is dropped. This limitation
+never authorizes an empty block. Before this rule (reviewer finding F1), the refused write went back
+to the head of the queue and was retried for ever. It held every later record, every send and the
+`CommitBlock` whose apply would prune the store, so the member stopped permanently, even with every
+member honest. A restart did not reliably recover: a failing body in flight returned to the head in
+front of the `Prune` of its height.
+
+**Body store bound.** The rules below use the following terms.
+- `y(b)`: the highest view at which this member stored `b` or reserved a Prepare for `b` (point 3).
+- Protected blocks `Π`: the blocks of `high_pqc`, of `high_tc.high_pqc`, of the held proposal, of
+  the recorded proposal, of the recorded Prepare, and of `pending_apply`.
+- To *hold* a body is to have it durably stored and readable.
+
+1. *Exposure without reclamation.* Every failed view of one height may leave one fresh body of up to
+   `max_block_bytes` in the store of every member that accepted its proposal.
+   - No faulty member is needed: under asynchrony an honest leader's proposal can reach members
+     that then fail to form a quorum, view after view. At the defaults (1 GiB cap, 16 MiB blocks),
+     64 such views at one height fill the store.
+   - A full member abstains on each body it cannot store. It still times out, votes for blocks it
+     holds, commits and applies, and its apply of the height prunes its store.
+   - If fewer than `q` members can still store a fresh body of the height, no fresh block can be
+     certified there. With no PrepareQC forcing a block they hold, the height then stalls. With
+     the faulty members silent, one full honest member is enough.
+
+2. *Why no rule is both bounded and live under the present certificate rules.* Take a body `b` that
+   `f + 1` honest members stored and Prepare-voted at view `y`.
+   - The `f` faulty members can add their own votes, form `PrepareQC(b, y)`, and withhold it. Once
+     it is revealed as a TC's highest `hq`, the TC rule (§7.3) makes every later proposal
+     re-propose `b`, and only members that hold `b` can serve it.
+   - An honest member that did not see the certificate cannot tell it from "no certificate exists".
+     Neither can anyone else when an honest member formed it and its messages are delayed
+     (point 5).
+   - So a rule that deletes a Prepare-voted body before a quorum has shown a higher lock can lose
+     every honest copy of a body the protocol later requires. A rule that keeps all of them needs
+     storage linear in the number of failed views.
+   - Restoring a voter-side lock check would avoid this, but it is rejected for liveness (§7.3).
+
+3. *`y(b)` and restarts.* `y(b)` is raised to the member's view when it stores `b`, and to the view
+   of every Prepare it reserves for `b`; it never decreases. A restart must not lower it below any
+   view at which the member Prepare-voted `b`. Either implementation conforms:
+   (a) persist `y(b)` with the body, raise-only, durable before any Prepare for `b` at that view
+       leaves (the body write precedes the record, O2);
+   (b) after a restart, set `y(b) := max(origin_view(b), V_rec)` for every body of the record's
+       height. `V_rec` is the highest view named in the restored record: `proposal.view`,
+       `prepare.view`, `timeout.view`, `lock.view` and `high_tc.view + 1`.
+
+   (b) is an upper bound for every view at which the member Prepare-voted `b`: that reservation was
+   durable before the vote left, and later record writes at the height only raise these views. It
+   can fall below a view at which the member only stored `b`, but no argument below relies on an
+   unvoted copy.
+
+   Without (a) or (b), a restart loses `y(b)` (reviewer finding F4). The body file carries no view,
+   a held body is never rewritten, and the record keeps only the last Prepare, so Rule R can delete
+   a body that its voters later need. Schedule F4 of point 8 does this.
+
+4. *Rule R: reclamation below a quorum's locks.* Delete a body `b` of the current height `h` before
+   `h` is applied when both hold:
+   - `b ∉ Π`;
+   - the member holds verified statements of height `h` from `q` distinct signers whose `hq` views
+     exceed `y(b)`.
+
+   A statement is either a timeout of height `h` (its `hq`) or an entry of a verified TC of height
+   `h` (its signed `hq` view). The TC's `high_pqc` is the maximum of its entries, and the member
+   adopts it (§6.7). Rule R does not depend on point 6, and its effects are local.
+   - *No committed block is deleted before it is applied.* Let `c` commit at view `v`. By Lemma 1
+     and the Theorem of §7.5, every PrepareQC of height `h` at a view `≥ v` is for `c`. Suppose a
+     member that Prepare-voted `c` at `v` deletes it. Then `y(c) ≥ v`, and the member holds
+     statements above `y(c)`. It therefore adopted a PrepareQC above `v`, which is for `c`, so
+     `c ∈ Π`, a contradiction. Hence every one of the `≥ f + 1` honest Prepare voters of the
+     committing PrepareQC holds `c` until it applies `h`.
+   - *No forced body is lost for more than finitely many views.* Let `z*` be the highest view of a
+     PrepareQC for `b` at `h`. Its `≥ f + 1` honest voters each have `y(b) ≥ z*`.
+     - Suppose each of them, `X`, deleted `b`. `X` held statements from `q` signers with
+       `hq > y_X(b) ≥ z*`. At least `f + 1` of those signers are honest, and an honest lock never
+       decreases.
+     - A TC of view `w` meets those honest signers in at least `q + f + 1 − n ≥ 1` member. If `w`
+       is at least that member's statement view, the member's entry has `hq > z*`. The TC's
+       `high_pqc` is then above every PrepareQC for `b`, so the TC forces some other block.
+     - Only TCs below the highest honest statement view used by such an `X` can therefore force
+       `b`. These are finitely many views, which honest members leave and never revisit (§6.7
+       rule 4 ignores a lower TC), and each fails at most once. (A TC of a lower view can be
+       composed later from old timeouts; it costs at most that view.)
+     - If PrepareQCs for `b` form at ever higher views, their voters hold `b` each time.
+   - Rule R reclaims every body below a certificate that a quorum has seen. It cannot reclaim the
+     bodies of views in which no certificate formed (point 2), so it does not bound the store.
+   - Agreement is unaffected: no body enters a safety or validity rule.
+
+5. *Eviction at a TC: bounded, with an exposure.* When a body does not fit after Rule R, delete
+   bodies `b ∉ Π` with `y(b) ≤ high_tc.view`, in increasing `y(b)`, then height, then hash, until it
+   fits. If it still does not fit, refuse it (body durability above). The store then holds at most
+   the protected bodies (six blocks) and the bodies stored at views above the highest held TC.
+   - *No committed block is evicted before it is applied.* Let `c` commit at `v`, and let `X` be an
+     honest Prepare voter at `v`, so `y_X(c) ≥ v`. By Lemma 3 and the Theorem of §7.5, every TC of
+     `h` at a view `≥ v` has a `high_pqc` for `c`, and `X` adopts it when it accepts such a TC
+     (§6.7 rule 3). So once `X` holds a TC of a view `≥ v`, `c ∈ Π` through `high_pqc`. Each of
+     the two conditions of the rule keeps `c` until then:
+     - The TC bound: evicting `c` needs a held TC of view `w ≥ y_X(c) ≥ v`.
+     - The recorded Prepare in `Π`: `X`'s recorded Prepare stays `(v, c)` until `X` Prepare-votes
+       at a later view `u`. That needs a proposal justified by `TC(u − 1)`, with `u − 1 ≥ v`, which
+       `X` accepts first (§6.2 step 3).
+
+     After a restart the same holds: the record's lock is at least its `high_tc.high_pqc`,
+     because §6.7 rule 3 precedes the write. Hence, as with Rule R, all `≥ f + 1` honest Prepare
+     voters of a committing PrepareQC hold the block until they apply its height. Agreement is
+     unaffected.
+
+     Either condition alone suffices, and the model checks each alone (point 8). Without both, a
+     member can evict `c` before it accepts the TC (a body for another purpose arrives first),
+     then accept the TC and become a non-holder that may sign point 6's statement.
+   - *The exposure: a forced body can lose every honest copy, and the height then stalls for ever
+     without point 6.* Two schedules reach it; the second needs no faulty member.
+     - Faulty withholding: the `f` faulty members form `PrepareQC(b, y)` from `f + 1` honest votes
+       and withhold it. The honest voters accept a TC of a view `≥ y` whose `high_pqc` is not for
+       `b`, vote for other blocks, and evict `b` at the cap. The faulty members then reveal the
+       certificate in a timeout, and every later TC forces `b`.
+     - Honest aggregator: `q` honest members store and vote `b` at `y`. Another honest member `M`
+       forms `PrepareQC(b, y)` without holding the body, locks it, and Commit-votes. `M`'s messages
+       are delayed before GST while the voters time out, vote for other blocks, and evict `b`.
+       After GST, `M`'s lock reaches every member and every TC forces `b`.
+
+     Rule R alone deletes nothing in either schedule, because no `q` statements exceed `y`.
+     Abstaining instead of evicting has the stall of point 1.
+
+   Without point 6, the choice is therefore:
+   - Rule R only: no stall from reclamation, but an unbounded store and the abstention of point 1;
+   - Rule R with eviction: a bounded store, with the exposure above.
+
+6. *Per-view unavailability certificate (designed, not implemented; consensus-visible).* It removes
+   the exposure of point 5.
+   - **Statement.** `Unavailable(h, w, bh)` is signed with the consensus key over a new,
+     domain-separated preimage `(I, epoch, h, w, bh)`. A member signs it only when all of these
+     hold:
+     - it is in round `(h, w + 1)`;
+     - it holds a verified `TC(h, w)` whose `high_pqc` names `bh`;
+     - it holds no copy of `bh`'s body when it signs;
+     - its acquisition of `bh` has run for `unavailable_wait` in that view. This is a local timer.
+       `f + 1` valid statements for `(h, w, bh)` from other members may end the wait early, but
+       they never let a holder sign.
+
+     The member sends the statement to `L(h, w + 1)` and to the other members. A signer may still
+     fetch, store and Prepare-vote `bh` at view `w + 1`. The statement binds nothing beyond its view,
+     and it is not recorded: two statements of one member for one `(h, w, bh)` are identical, so
+     there is no sign-once obligation.
+   - **Certificate.** `UC(h, w, bh)` consists of valid statements from `q` distinct members of `C_h`,
+     aggregated like a QC.
+     - A proposal at view `w + 1` justified by `TC(h, w)` with `high_pqc = Some(Q)` may be a fresh
+       block if it also carries `UC(h, w, Q.block_hash)`, covered by the leader's signature
+       (`att_digest`).
+     - The fresh-block header checks of §6.2 step 6 then apply.
+     - A `UC` justifies nothing at any other view, and a `UC` for a block other than the one
+       `TC(w)` names is invalid.
+   - **Safety.** Let `c` commit at view `v`, and take any `w ≥ v`.
+     - Each of the `≥ q − f` honest Prepare voters of the committing PrepareQC stored `c` before it
+       voted at `v`. It holds `c` until it applies `h` (points 4 and 5), and it can sign for
+       `(h, w, c)` only in round `(h, w + 1)`, after its vote, so it never signs.
+     - At most `(n − f) − (q − f) = n − q` honest members can therefore sign, and with the faulty
+       members at most `n − q + f < q` (because `2q − n ≥ f + 1`). So `UC(h, w, c)` does not exist.
+     - §7.5's Theorem then extends by one case: a fresh proposal at a view `u + 1 > v` needs
+       `UC(h, u, c)`, since by Lemma 3 `TC(u)` names `c`. That certificate does not exist, so every
+       PrepareQC at a view `≥ v` is still for `c`.
+   - **Liveness after GST.** Let `TC(w)` force `bh`, with an honest leader at `w + 1` and every
+     honest member in round `(h, w + 1)` within `Δ`.
+     - If an honest member holds `bh`: every honest member obtains it within the fetch bound
+       (`unavailable_wait` exceeds that bound), stores it (`bh ∈ Π` through `high_tc`, so eviction
+       makes room), and votes. The re-proposal is certified exactly as without the certificate.
+     - If no honest member holds it: every honest member signs, and `n − f ≥ q` statements reach the
+       leader, which proposes a fresh block justified by `TC(w)` and `UC(h, w, bh)`.
+     - A faulty member can serve `bh` late in the view to some honest members, so that neither path
+       completes. Those members then hold `bh` (it is in their `Π`), so at the next view an honest
+       holder exists and the first case applies.
+   - With Rule R and eviction, the store is then bounded by its cap.
+   - Owed when implemented:
+     - the message, its preimage and their vectors;
+     - the `UC` in `ProposalMessage` and `att_digest`;
+     - the fresh-block branch of §6.2 step 6;
+     - the `unavailable_wait` parameter;
+     - the acquisition timer in the core.
+
+     A statement signed by a holder is not attributable (holding is local), so there is no
+     evidence.
+
+7. *Why the earlier certificate was wrong (reviewer findings F2, F3).*
+   - The earlier design had no view in the statement. A member signed it if it could not fetch the
+     body, *or if it saw `f + 1` statements*. A signer never voted for the block at that height
+     again, and the safety proof assumed that committers hold the block.
+   - F2, unsafe: the amplification lets holders sign, and a committer need not hold the block. With
+     `n = 4` (A, B and C honest, F faulty):
+     1. A and B store `b` and vote for it at `v`.
+     2. F forms `PrepareQC(b, v)` and gives it to A and C only.
+     3. A, C and F Commit-vote, and F withholds the CommitQC.
+     4. `TC(v)` forces `b`. C cannot fetch `b` and signs, and F signs.
+     5. A and B see `f + 1` statements and sign.
+     6. A fresh block commits at `v + 1`.
+     7. F reveals `CommitQC(b, v)`.
+   - F3, not live: the stickiness. With the same members:
+     1. A forms `PrepareQC(b, v)` from A, B and F.
+     2. `TC(v)` forces `b`.
+     3. Before GST, C fails to fetch `b` and signs.
+     4. F crashes.
+     5. Every re-proposal of `b` gets two votes, and the certificate one signature, for ever.
+
+8. *Model.* `scripts/formal/sumeragi_body_store_model.py` enumerates every choice of the network and
+   of one faulty member for `n = 4` and three views before GST. In a second world all four members
+   are honest and only the network chooses. The model checks every view boundary for:
+   - agreement, counting withheld CommitQCs;
+   - the honest holders of a committed block;
+   - progress after GST, when the faulty member reveals any certificate and crashes.
+
+   | Rule set | Faulty member | All honest |
+   |---|---|---|
+   | No reclamation | none | none |
+   | Earlier text (Rule R with a volatile `y(b)`, eviction of any body outside the earlier `Π`, point 7's certificate) | unsafe, stall | unsafe, stall |
+   | Points 3–6 (Rule R, eviction at a TC, per-view certificate) | none | none |
+   | Rule R with a durable `y(b)`, nothing else | none | none |
+   | Eviction at a TC without the certificate | stall | stall at three views (replayed) |
+   | Per-view certificate, eviction of any body outside the earlier `Π` (no recorded Prepare) | unsafe | — |
+   | Per-view certificate, eviction at a TC, recorded Prepare not in `Π` | none | — |
+   | Per-view certificate, eviction of any body outside `Π`, recorded Prepare in `Π` | none | — |
+   | Per-view certificate that holders sign on `f + 1` statements | unsafe | — |
+   | Per-block certificate signed by non-holders only, sticky | stall | — |
+
+   The search covers two views before GST: at most about 1.9 million states per rule set, in
+   under two minutes with five processes. The earlier text is unsafe even with every member
+   honest:
+   1. An aggregator forms `PrepareQC(b, 0)` without the body, and the CommitQC is delayed.
+   2. A voter evicts `b` before it accepts `TC(0)`.
+   3. These two non-holders sign, and the holders sign on their two statements.
+   4. A fresh block commits beside the delayed CommitQC.
+
+   `--schedules` replays F2, F3, F4 and the honest-aggregator stall. These need up to four views,
+   beyond the exhaustive bound:
+   - F2 is unsafe under the earlier text; under points 3–6, its fresh proposal has no certificate.
+   - F3 stalls under the earlier text and progresses under points 3–6.
+   - F4 (four views) stalls under Rule R with a volatile `y(b)` and progresses with a durable one.
+   - The aggregator schedule stalls under eviction at a TC without the certificate, and progresses
+     under points 3–6 and under Rule R alone.
+
+   The model's reductions:
+   - views advance in lock step, and every honest member adopts each view's TC (one member per
+     view may adopt it only after the deletions);
+   - a member stores a body only to vote for it;
+   - a faulty leader does not equivocate.
+
+   None of these can add an honest holder that the arguments above rely on. The model does not
+   cover more than one faulty member, more than two views exhaustively, or timing.
 
 **Persist-before-send (O2).** No externally visible effect of anything a node does after a
 `PersistSafety` may exist outside the node until that record is durable: no message, no
@@ -3608,8 +3877,18 @@ backing without replacement or reencoding.
   `StoreBody` takes effect only after that record is durable. In particular `Send`, `Broadcast`,
   `CommitBlock` (and anything later served from the block store), `ServeBlocks`, `ServePayload`,
   `FetchPayload`, `DisseminatePayload` and `ReportEvidence` wait. A `PersistSafety` counts as durable only after every
-  `StoreBody` emitted before it is durable. Records replace each other atomically; a failed write
-  is retried (the instance is silent meanwhile), never skipped.
+  `StoreBody` emitted before it is durable or finally refused. A body the store refuses for
+  capacity (its own bound, not a filesystem `ENOSPC`, which is retried) is not retried and holds
+  nothing behind it. The driver then:
+  - reports `LocalFault(BodyStoreFull{height, block_hash})`;
+  - until that height is applied, drops every proposal of that block and Prepare vote for it that
+    leaves the core;
+  - never delivers that block's `Executed` verdict to the core.
+
+  The driver also holds a block's `Executed` verdict while a write of its body is pending (§7.4
+  body durability). A body write that fails at a height already pruned (a `Prune` queued or
+  performed for it) is dropped. Records replace each other atomically. Every other failed write is
+  retried (the instance is silent meanwhile) and never skipped.
 - **O3 Commit order.** `CommitBlock` actions are applied strictly in height order. The block and
   its CommitQC are durable in the block store before `BlockApplied` is reported, and
   `BlockApplied` events are reported in height order, one per height, each with the header of the
@@ -4948,6 +5227,9 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC449 | Native socket qualification passes every selected row during its armed deprivation window | `sumeragi::node::tests::dataspace_roots::selective_rs16_tests::native_socket_selective_signed_rows_preserve_partial_delivery_and_original_paid_recovery` | Harness causality control: four real BLS validators finalize paid work while a nonvoting native socket node receives metadata and only d−1 data rows per stripe from all sources. Disabling actual row withholding must fail the exact no-Apply assertion; ordinary repair restores the same paid input and signed table after release. This in-process control does not qualify daemon-process closure. |
 | HC987 | Dispatch a queued acquisition after the worker completes custody for its source | `completed_custody_retires_only_already_queued_acquires_for_its_full_source` | The original completion reaches Core once. A queued retry for its full source retires, another height configuration for the same hash survives, and a subsequent want can acquire again. |
 | HC988 | Dispatch another acquisition while Core awaits acceptable local custody | `pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool` | Pending custody suppresses duplicate work only for the exact wanted source and allocation pool. A different full configuration or pool keeps the acquisition live. |
+| HC817 | Retry a failed body write at a height already pruned | `a_failed_body_at_a_pruned_height_is_dropped`, `a_body_failing_in_flight_behind_the_prune_of_its_height_is_dropped` | A body that fails in flight while the `Prune` of its height is queued is dropped. The `Prune` runs, and nothing waits in the queue (§7.4, F1). |
+| HC818 | Retry a body the store refused for capacity | `a_body_refused_for_capacity_holds_nothing_behind_it`, `a_full_body_store_holds_no_record_and_the_apply_frees_it` | The refusal is final, and the record behind it becomes durable and releases its effects. The `CommitBlock` of the height is applied, and its `Prune` empties the store (§7.4, F1). |
+| HC819 | Let a refused body be signed for | `no_vote_or_proposal_of_a_refused_body_leaves` | The core never receives the refused block's `Executed` verdict. No Prepare vote for that block leaves, before or after the refusal is known, while other effects leave. A stored body's verdict waits for its write (§7.4 body durability). |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
 | HC418 | Read-only lane source discards post-open NotFound | `read_only_post_open_not_found_retains_original_source` | A genuine signed frame is opened and decoded before its original authority returns actual native NotFound. Retry must retain its original funded source and schedule rather than reopen identical bytes from a replacement inode. Original disk identity is restored and all temporary custody refunded before the assertion. |
 | HC416 | Lane startup splits transfer from cancellation ownership | `cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes` | The actual original joiner observes Ready, then the coordinator cancels and transfers that same four-worker owner. The original joiner must accept and physically join every handle; cancellation cannot close its receiver after ownership transfer. The real held executor and joiner are released before the exact causal assertion. |
