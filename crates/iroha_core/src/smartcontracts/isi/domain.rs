@@ -5238,7 +5238,7 @@ mod tests {
                     iroha_data_model::nexus::PublicLaneValidatorRecord {
                         lane_id: LaneId::SINGLE,
                         validator: account_id.clone(),
-                        peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                        peer_id: PeerId::from(checked_keypair().public_key().clone()),
                         stake_account: account_id.clone(),
                         total_stake: Quantity::from(1_u32),
                         self_stake: Quantity::from(1_u32),
@@ -5264,7 +5264,7 @@ mod tests {
                     iroha_data_model::nexus::PublicLaneValidatorRecord {
                         lane_id: LaneId::new(1),
                         validator: account_id.clone(),
-                        peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                        peer_id: PeerId::from(checked_keypair().public_key().clone()),
                         stake_account: account_id.clone(),
                         total_stake: Quantity::from(1_u32),
                         self_stake: Quantity::from(1_u32),

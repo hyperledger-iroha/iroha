@@ -13347,10 +13347,12 @@ state_test! { sync set_nexus_rejects_configured_lane_retirement_without_pruning_
     );
 }
 
-fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)]) {
+/// Install a native lane manifest registry whose validators are the accounts of `keypairs`,
+/// each bound to the peer of its own key.
+fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)]) {
     let nexus = state.nexus_snapshot();
     let mut bindings_by_lane = BTreeMap::new();
-    for (lane_id, dataspace_id, validators) in lanes {
+    for (lane_id, dataspace_id, keypairs) in lanes {
         let lane = nexus
             .lane_catalog
             .lanes()
@@ -13361,7 +13363,7 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
             lane.dataspace_id, *dataspace_id,
             "manifest fixture binds the exact route"
         );
-        let_row! { validator_bindings = validators .iter() .map(|validator| ManifestValidatorBinding { validator: validator.clone(), peer_id: PeerId::from( validator .try_signatory() .expect("manifest test validators must be single-signatory") .clone(), ), torii_url: None, }) .collect() };
+        let_row! { validator_bindings = keypairs .iter() .map(|keypair| ManifestValidatorBinding { validator: AccountId::new(keypair.public_key().clone()), peer_id: peer_id_for_keypair(keypair), torii_url: None, }) .collect() };
         bindings_by_lane.insert(*lane_id, validator_bindings);
     }
     let registry = Arc::new(
@@ -13376,12 +13378,16 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
 /// Construct isolated stale route claims; they must never be installed as native authority.
 fn stale_lane_manifest_registry_for_test(
     state: &State,
-    lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)],
+    lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)],
 ) -> LaneManifestRegistryHandle {
     let nexus = state.nexus_snapshot();
     let statuses = lanes
         .iter()
-        .map(|(lane_id, dataspace_id, validators)| {
+        .map(|(lane_id, dataspace_id, keypairs)| {
+            let validators = keypairs
+                .iter()
+                .map(|keypair| AccountId::new(keypair.public_key().clone()))
+                .collect::<Vec<_>>();
             let lane = nexus
                 .lane_catalog
                 .lanes()
@@ -13402,9 +13408,10 @@ fn stale_lane_manifest_registry_for_test(
                     validators: validators.clone(),
                     validator_bindings: validators
                         .iter()
-                        .map(|validator| ManifestValidatorBinding {
+                        .zip(keypairs)
+                        .map(|(validator, keypair)| ManifestValidatorBinding {
                             validator: validator.clone(),
-                            peer_id: peer_id_for_account(validator),
+                            peer_id: peer_id_for_keypair(keypair),
                             torii_url: None,
                         })
                         .collect(),
@@ -13422,9 +13429,8 @@ fn install_lane_manifest_registry_for_keypairs(
     lane_ids: &[LaneId],
     keypairs: &[KeyPair],
 ) {
-    let_row! { validators = keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect::<Vec<_>>() };
     let nexus = state.nexus_snapshot();
-    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, validators.clone()) }) .collect::<Vec<_>>() };
+    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, keypairs.to_vec()) }) .collect::<Vec<_>>() };
     install_lane_manifest_registry(state, &lanes);
 }
 fn install_lane_manifest_registry_with_bindings(
@@ -13557,7 +13563,7 @@ state_test! { sync lane_manifest_fixtures_preserve_exact_catalog_identity_across
         if explicit_bindings {
             install_lane_manifest_registry_with_bindings(&state, lane.id, lane.dataspace_id, &(validators.clone()), bindings.clone());
         } else {
-            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, validators.clone())]);
+            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, keys.clone())]);
         }
         let assert_registry = |registry: &LaneManifestRegistry| {
             let status = registry.status(lane.id).unwrap();
@@ -13747,13 +13753,8 @@ fn seed_da_pin_intent_world_indexes_for_test(
     );
     block.commit();
 }
-fn peer_id_for_account(account: &AccountId) -> PeerId {
-    PeerId::from(
-        account
-            .try_signatory()
-            .expect("test validator account must be single-signatory")
-            .clone(),
-    )
+fn peer_id_for_keypair(keypair: &KeyPair) -> PeerId {
+    PeerId::new(keypair.public_key().clone())
 }
 fn seed_consensus_keys_with_pops(state: &State, keypairs: &[KeyPair]) {
     let mut world_block = state.world.block();
@@ -13976,11 +13977,11 @@ state_test! { sync same_dataspace_stake_authority_projects_to_public_sibling_lan
 
 state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 4);
+    let (_, keypairs) = bls_accounts_in("validators", 4);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs.clone())],
     );
     {
         let world = state.world.view();
@@ -14007,11 +14008,11 @@ state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
 
 state_test! { sync oversubscribed_lane_authority_still_requires_verified_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 5);
+    let (_, keypairs) = bls_accounts_in("validators", 5);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs)],
     );
     assert!(matches!(
         state.resolve_lane_committee_at_height(
@@ -14042,7 +14043,7 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
             (
                 source_lane,
                 DataSpaceId::UNIVERSAL,
-                validators.clone(),
+                keypairs.clone(),
             ),
             (target_lane, DataSpaceId::UNIVERSAL, Vec::new()),
         ],
@@ -14099,12 +14100,12 @@ state_test! { sync static_manifest_authority_ignores_conflicting_autoscale_manif
             (
                 LaneId::SINGLE,
                 DataSpaceId::UNIVERSAL,
-                vec![static_validator.clone()],
+                vec![static_keypair],
             ),
             (
                 autoscale_lane,
                 DataSpaceId::UNIVERSAL,
-                vec![elastic_validator.clone()],
+                vec![elastic_keypair],
             ),
         ],
     );
@@ -15379,16 +15380,16 @@ state_test! { sync autoscale_lane_creation_ignores_conflicting_existing_elastic_
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
 
-    let (static_validators, static_keypairs) = bls_accounts_in("validators", 4);
-    let (elastic_validators, elastic_keypairs) = bls_accounts_in("validators", 4);
+    let (_, static_keypairs) = bls_accounts_in("validators", 4);
+    let (_, elastic_keypairs) = bls_accounts_in("validators", 4);
     let mut live_keypairs = static_keypairs.clone();
-    live_keypairs.extend(elastic_keypairs);
+    live_keypairs.extend(elastic_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
         &[
-            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_validators),
-            (existing_lane, DataSpaceId::UNIVERSAL, elastic_validators),
+            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_keypairs.clone()),
+            (existing_lane, DataSpaceId::UNIVERSAL, elastic_keypairs),
         ],
     );
 
@@ -15414,14 +15415,14 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
     );
     let height = seed_lane_committee_beacon_for_test(&state);
     seed_latest_lane_authority_height_for_test(&state, height);
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 6);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 6);
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.extend(manifest_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15432,7 +15433,7 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
         topology.commit();
     }
     let pinned = repin_autoscale_lane_from_current_sources_for_test(&state, lane_id, height);
-    let_row! { manifest_peers: BTreeSet<_> = manifest_validators .iter() .map(peer_id_for_account) .collect() };
+    let_row! { manifest_peers: BTreeSet<_> = manifest_keypairs .iter() .map(peer_id_for_keypair) .collect() };
     let committee = state
         .resolve_lane_committee_at_height(
             LaneAuthorityRoute::new(lane_id, DataSpaceId::UNIVERSAL),
@@ -15465,7 +15466,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (manifest_validator, manifest_keypair) = bls_account_in("validators");
+    let (_, manifest_keypair) = bls_account_in("validators");
     let_row! { topology_keypairs: Vec<_> = (0..4) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.push(manifest_keypair.clone());
@@ -15475,7 +15476,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         &[(
             lane_id,
             DataSpaceId::UNIVERSAL,
-            vec![manifest_validator.clone()],
+            vec![manifest_keypair.clone()],
         )],
     );
     {
@@ -15545,14 +15546,10 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_do_not_fallback_from_stal
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (stale_validator, _) = bls_account_in("validators");
+    let (_, stale_keypair) = bls_account_in("validators");
     install_lane_manifest_registry(
         &state,
-        &[(
-            lane_id,
-            DataSpaceId::UNIVERSAL,
-            vec![stale_validator.clone()],
-        )],
+        &[(lane_id, DataSpaceId::UNIVERSAL, vec![stale_keypair])],
     );
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     seed_consensus_keys_with_pops(&state, &topology_keypairs);
@@ -15667,7 +15664,7 @@ state_test! { sync authoritative_lane_peers_ignore_future_created_autoscale_elas
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15815,11 +15812,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_geometry_for_remov
         .expect("apply active catalog");
     let stale_lane = LaneId::new(1);
     let_row! { stale_geometry_catalog = LaneCatalog::new( NonZeroU32::new(2).expect("non-zero lane count"), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-geometry".to_owned(), ..LaneConfig::default() }, ], ) .expect("stale geometry catalog") };
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator.clone()])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15855,11 +15852,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_manifest_for_unkno
     set_staking_minimum_for_test(&mut state.world, 1);
 
     let stale_lane = LaneId::new(1);
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15940,9 +15937,9 @@ state_test! { sync authoritative_lane_validators_ignore_manifest_for_rebound_dat
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
-    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator])]);
+    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator_keypair])]);
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
     let mut view = state.view();
@@ -15978,12 +15975,12 @@ state_test! { sync same_dataspace_authority_rejects_rebound_active_sibling_manif
 
     let target_lane = LaneId::SINGLE;
     let sibling_lane = LaneId::new(1);
-    let (validator, keypair) = bls_account_in("validators");
+    let (_, keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
         &[
-            (target_lane, DataSpaceId::UNIVERSAL, vec![validator]),
+            (target_lane, DataSpaceId::UNIVERSAL, vec![keypair]),
             (sibling_lane, DataSpaceId::new(9), Vec::new()),
         ],
     );
@@ -16076,7 +16073,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_duplicate_peer_bindin
     );
     assert_ne!(
         shared_peer,
-        peer_id_for_account(&validators[0]),
+        peer_id_for_keypair(&ALICE_KEYPAIR),
         "test fixture should use an explicit peer binding rather than signatory inference"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16189,7 +16186,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_undeclared_validator_
         "undeclared explicit bindings must not grant account authority or fall back to declared signatory inference"
     );
     assert_ne!(
-        peer_id_for_account(&declared_validator),
+        peer_id_for_keypair(&declared_keypair),
         rogue_peer,
         "test fixture should use different declared and rogue peers"
     );
@@ -16243,8 +16240,8 @@ state_test! { sync manifest_lane_validators_reject_duplicate_declared_validators
         "duplicate declared validators must fail closed instead of deduplicating into account authority"
     );
     assert_eq!(
-        peer_id_for_account(&validator),
-        PeerId::new(keypair.public_key().clone()),
+        validator,
+        AccountId::new(keypair.public_key().clone()),
         "test fixture should otherwise have a live signatory peer"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16289,7 +16286,7 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         .iter()
         .map(|keypair| PeerId::new(keypair.public_key().clone()))
         .collect::<Vec<_>>();
-    let (mut validators, _) = bls_accounts_in("validators", 4);
+    let (mut validators, validator_keypairs) = bls_accounts_in("validators", 4);
     install_lane_manifest_registry_with_bindings(
         &state,
         lane_id,
@@ -16325,10 +16322,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         "account authority must follow explicit manifest peer bindings instead of inferring the validator account signatory as a peer"
     );
     assert!(
-        validators
+        validator_keypairs
             .iter()
-            .zip(&bound_peers)
-            .all(|(validator, peer)| peer_id_for_account(validator) != *peer),
+            .all(|keypair| !bound_peers.contains(&peer_id_for_keypair(keypair))),
         "test fixture must use explicit peer bindings instead of signatory inference"
     );
 }
@@ -16363,9 +16359,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_manifest_for_admin_
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 2);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 2);
     seed_consensus_keys_with_pops(&state, &manifest_keypairs);
-    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_validators)]);
+    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_keypairs.clone())]);
     let_row! { mut expected: Vec<_> = manifest_keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect() };
     expected.sort();
     assert_eq!(

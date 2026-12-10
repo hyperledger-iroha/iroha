@@ -153,7 +153,7 @@ impl<'a> AssetEventSnapshot<'a> {
 fn format_asset_id_for_snapshot(asset_id: &AssetId) -> String {
     let account = asset_id.account();
     let account_str = ACCOUNT_ALIAS_BY_ID.get(account).map_or_else(
-        || format!("{}@{}", account.expect_single_signatory(), DOMAIN_STR),
+        || format!("{account}@{DOMAIN_STR}"),
         |alias| format!("{alias}@{DOMAIN_STR}"),
     );
     if asset_id.definition() == &*ASSET {
