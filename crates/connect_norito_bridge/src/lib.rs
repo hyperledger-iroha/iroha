@@ -4930,7 +4930,8 @@ mod detached_transaction_scaffold_tests {
         .expect("placeholder scaffold signature");
         TransactionBuilder::from_payload(payload)
             .expect("valid detached scaffold payload")
-            .build_with_signature(placeholder_signature)
+            .try_build_with_signature(placeholder_signature, authority_keypair.public_key())
+            .expect("the scaffold authority is the account of its own key")
     }
     fn contract_scaffold(authority_keypair: &KeyPair) -> SignedTransaction {
         let authority = AccountId::new(authority_keypair.public_key().clone());
@@ -5989,24 +5990,14 @@ mod detached_transaction_scaffold_tests {
 
         let keypair = fixture_keypair(0x37);
         let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
-        let authority =
-            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("valid policy"));
-        let payload = TransactionBuilder::new(
+        let policy = MultisigPolicy::new(1, vec![member]).expect("valid policy");
+        let multisig = TransactionBuilder::new(
             detached_test_network_id(),
-            authority,
+            AccountId::new_multisig(policy.clone()),
             FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(9_000_000)),
         )
         .with_executable(contract_scaffold(&keypair).instructions().clone())
-        .into_payload()
-        .expect("valid multisig-authority payload");
-        let signature = Signature::try_new(
-            keypair.private_key(),
-            iroha_crypto::HashOf::new(&payload).as_ref(),
-        )
-        .expect("placeholder scaffold signature");
-        let multisig = TransactionBuilder::from_payload(payload)
-            .expect("valid multisig-authority payload")
-            .build_with_signature(signature);
+        .sign_multisig_with_policy(&policy, [keypair.private_key()]);
         assert!(inspect_detached_transaction_scaffold(&multisig.encode_versioned()).is_err());
     }
     #[test]
@@ -7026,12 +7017,17 @@ define_ed25519_signed_transaction_wrapper! {
         )?;
         // TODO(account-id cutover): the member key comes from the policy the
         // export then takes (see `account_read_permission_multisig_builder`).
-        let policy = builder.payload().authority.multisig_policy().ok_or(BridgeError::Authority)?;
+        let policy = builder
+            .payload()
+            .authority
+            .multisig_policy()
+            .ok_or(BridgeError::Authority)?
+            .clone();
         if policy.members()[0].public_key() != &PublicKey::from(private_key.clone()) {
             return Err(BridgeError::Authority);
         }
         let signed = builder
-            .try_sign_multisig([&private_key])
+            .try_sign_multisig_with_policy(&policy, [&private_key])
             .map_err(|_| BridgeError::TransactionSign)?;
         let signed_bytes = signed.encode_versioned();
         let mut hash_bytes = [0u8; 32];
