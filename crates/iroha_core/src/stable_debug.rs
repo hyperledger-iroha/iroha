@@ -91,6 +91,7 @@ mod tests {
     #[test]
     fn structures_keep_their_shape_and_the_alternate_form() {
         #[derive(Debug)]
+        #[expect(dead_code, reason = "the fields are read only through Debug")]
         struct Alias<'a> {
             label: &'a str,
             domain: Option<&'a str>,
