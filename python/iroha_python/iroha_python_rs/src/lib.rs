@@ -805,6 +805,9 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
     };
     Ok(AssetId::with_scope(definition, account, scope))
 }
+// TODO(account-id cutover): an ID no longer yields a key, so its one caller,
+// `AccountId.public_key_hex`, is removed from the Python API
+// (`specs/account_id_commitment.md` section 6.7, bridge ABI 34).
 fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResult<&'a PublicKey> {
     account.try_signatory().ok_or_else(|| {
         PyValueError::new_err(format!(
@@ -812,9 +815,34 @@ fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResu
         ))
     })
 }
+/// The algorithm of a single-key `account`, read from its curve rather than
+/// from a key in the ID (`specs/account_id_commitment.md` section 6.2).
+fn require_single_key_algorithm(
+    account: &AccountId,
+    context: &str,
+    key_context: &str,
+) -> PyResult<Algorithm> {
+    account.single_key_algorithm().map_err(|error| match error {
+        iroha_data_model::account::AccountAlgorithmError::NotSingleKey => PyValueError::new_err(
+            format!("{context} requires a single-key account controller"),
+        ),
+        iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_) => {
+            PyValueError::new_err(format!("{key_context} is malformed: {error}"))
+        }
+    })
+}
+/// The key bytes of a transaction's single-key authority, read from the
+/// witness it carries (`specs/account_id_commitment.md` section 5.2), and
+/// `None` for a multisig authority.
+fn single_authority_key_bytes(transaction: &SignedTransaction) -> Option<&[u8]> {
+    match transaction.authority_witness() {
+        iroha_data_model::account::AuthorityWitnessRef::Single { key, .. } => Some(key),
+        iroha_data_model::account::AuthorityWitnessRef::Multisig(_) => None,
+    }
+}
 fn ensure_ed25519_account(account: &AccountId) -> PyResult<()> {
-    let signatory = require_single_signatory(account, "account")?;
-    let (algorithm, _) = public_key_to_bytes(signatory, "account signatory public key")?;
+    let algorithm =
+        require_single_key_algorithm(account, "account", "account signatory public key")?;
     algorithm_guard(algorithm)
 }
 fn ensure_allowed_kwargs<'py>(
@@ -5180,6 +5208,95 @@ mod tests {
             Python::initialize();
         });
     }
+    fn one_member_multisig(key: &PublicKey) -> AccountId {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let member = MultisigMember::new(key.clone(), 1).expect("valid multisig member");
+        AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("valid policy"))
+    }
+    #[test]
+    fn single_key_algorithm_is_read_without_extracting_a_key() {
+        ensure_python();
+        let ed25519 = KeyPair::try_from_seed(vec![0xB1; 32], Algorithm::Ed25519)
+            .expect("derive Ed25519 fixture key");
+        let secp256k1 = KeyPair::try_from_seed(vec![0xB2; 32], Algorithm::Secp256k1)
+            .expect("derive secp256k1 fixture key");
+        let single = AccountId::new(ed25519.public_key().clone());
+        assert_eq!(
+            require_single_key_algorithm(&single, "account", "account key").expect("single key"),
+            Algorithm::Ed25519
+        );
+        ensure_ed25519_account(&single).expect("Ed25519 account");
+        let foreign_curve = AccountId::new(secp256k1.public_key().clone());
+        assert_eq!(
+            require_single_key_algorithm(&foreign_curve, "account", "account key")
+                .expect("single key"),
+            Algorithm::Secp256k1
+        );
+        let multisig = one_member_multisig(ed25519.public_key());
+        Python::attach(|_py| {
+            let error = require_single_key_algorithm(&multisig, "query authority", "key")
+                .expect_err("multisig has no single-key algorithm");
+            assert!(
+                error
+                    .to_string()
+                    .contains("query authority requires a single-key account controller")
+            );
+            let error = ensure_ed25519_account(&multisig).expect_err("multisig is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("account requires a single-key account controller")
+            );
+            let error = ensure_ed25519_account(&foreign_curve).expect_err("secp256k1 is refused");
+            assert!(error.to_string().contains(ERR_EXPECTED_ED25519));
+        });
+    }
+    #[test]
+    fn single_authority_key_bytes_reads_the_transaction_witness() {
+        ensure_python();
+        let keypair = KeyPair::try_from_seed(vec![0xB3; 32], Algorithm::Ed25519)
+            .expect("derive Ed25519 fixture key");
+        let authority = AccountId::new(keypair.public_key().clone());
+        let fee_payment = parse_fee_payment_intent_json(authority_fee_payment_json())
+            .expect("authority fee payment parses");
+        let signed =
+            ModelTransactionBuilder::new(python_test_network_id().inner, authority, fee_payment)
+                .try_sign(keypair.private_key())
+                .expect("Ed25519 transaction signs");
+        let (_, expected) = keypair.public_key().to_bytes();
+        assert_eq!(single_authority_key_bytes(&signed), Some(expected));
+    }
+    #[test]
+    fn query_signer_must_hold_the_authority_key() {
+        ensure_python();
+        let request = || {
+            QueryRequest::Start(QueryWithParams {
+                query: (),
+                query_payload: norito::codec::Encode::encode(&FindTransactions),
+                item: QueryItemKind::CommittedTransaction,
+                predicate_bytes: norito::codec::Encode::encode(
+                    &CompoundPredicate::<CommittedTransaction>::PASS,
+                ),
+                selector_bytes: norito::codec::Encode::encode(
+                    &SelectorTuple::<CommittedTransaction>::default(),
+                ),
+                params: QueryParams::default(),
+            })
+        };
+        let authority = canonical_i105_from_seed(0xB4);
+        let network = python_test_network_id();
+        sign_query_request(&authority, &[0xB4; 32], network.as_inner(), request())
+            .expect("the authority's own key signs its query");
+        Python::attach(|_py| {
+            let error = sign_query_request(&authority, &[0xB5; 32], network.as_inner(), request())
+                .expect_err("a foreign key cannot sign for the authority");
+            assert!(
+                error
+                    .to_string()
+                    .contains("query private key does not match the authority account")
+            );
+        });
+    }
     #[test]
     fn confidential_registration_uses_exact_key_profile() {
         ensure_python();
@@ -9348,6 +9465,8 @@ impl PyAccountId {
     fn value(&self) -> String {
         self.inner.to_string()
     }
+    // TODO(account-id cutover): removed with the embedded key; see
+    // `require_single_signatory`.
     #[getter]
     fn public_key_hex(&self) -> PyResult<String> {
         let signatory = require_single_signatory(&self.inner, "AccountId")?;
@@ -11833,9 +11952,11 @@ impl TransactionBuilder {
     }
     /// Finalize the transaction using a wallet-provided external signature.
     fn build_with_signature(&mut self, signature: &[u8]) -> PyResult<SignedTransactionEnvelope> {
-        let signatory =
-            require_single_signatory(&self.authority, "external transaction signature")?;
-        let (algorithm, _) = public_key_to_bytes(signatory, "account signatory public key")?;
+        let algorithm = require_single_key_algorithm(
+            &self.authority,
+            "external transaction signature",
+            "account signatory public key",
+        )?;
         self.validate_executable()?;
         if signature.len() != algorithm.signature_payload_len() {
             return Err(PyValueError::new_err(format!(
@@ -11844,6 +11965,10 @@ impl TransactionBuilder {
                 signature.len()
             )));
         }
+        // TODO(account-id cutover): the transaction carries its authority
+        // witness, so this method takes the signer's public key and builds
+        // with `try_build_with_signature` (`specs/account_id_commitment.md`
+        // sections 5.2 and 6.7).
         let signed = self.to_model_builder().build_with_signature(
             checked_signature_from_bytes_for_algorithm(
                 signature,
@@ -12047,8 +12172,11 @@ impl SignedTransactionEnvelope {
             ));
         }
         let decoded = decode_canonical_signed_transaction_v1(&signed_transaction_versioned)?;
-        let signatory = require_single_signatory(decoded.authority(), "transaction authority")?;
-        let (algorithm, _) = public_key_to_bytes(signatory, "authority public key")?;
+        let algorithm = require_single_key_algorithm(
+            decoded.authority(),
+            "transaction authority",
+            "authority public key",
+        )?;
         let expected_signature_len = algorithm.signature_payload_len();
         if signature.len() != expected_signature_len {
             return Err(PyValueError::new_err(format!(
@@ -12285,11 +12413,20 @@ fn sign_query_request(
     let key_pair = KeyPair::from_private_key(private).map_err(|error| {
         PyValueError::new_err(format!("failed to reconstruct key pair: {error}"))
     })?;
-    let authority_signatory = require_single_signatory(&authority, "query authority")?;
-    if key_pair.public_key() != authority_signatory {
-        return Err(PyValueError::new_err(
-            "query private key does not match the authority account",
-        ));
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
+    match authority.bind_signer_key(key_pair.public_key()) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(PyValueError::new_err(
+                "query authority requires a single-key account controller",
+            ));
+        }
+        Err(_) => {
+            return Err(PyValueError::new_err(
+                "query private key does not match the authority account",
+            ));
+        }
     }
     let creation_time_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -12851,13 +12988,8 @@ fn project_authenticated_committed_transaction(
         .transpose()?
         .unwrap_or(json::Value::Null);
     let signer_public_key_hex = external_transaction
-        .and_then(|transaction| transaction.authority().controller().single_signatory())
-        .map(|public_key| {
-            let (_, bytes) =
-                public_key_to_bytes(public_key, "verified transaction signer public key")?;
-            Ok::<_, PyErr>(hex_encode(bytes))
-        })
-        .transpose()?;
+        .and_then(single_authority_key_bytes)
+        .map(hex_encode);
     let (result_ok, rejection_code, rejection_message, contract_rejection, ivm_fault) =
         match committed.result().as_ref() {
             Ok(_) => (true, None, None, None, None),
@@ -13344,8 +13476,9 @@ fn signed_transaction_envelope_from_model_v1(
     })?;
     let signature: Signature = signed.signature().payload().clone();
     let hash: HashOf<SignedTransaction> = signed.hash();
-    let signatory = require_single_signatory(signed.authority(), "transaction authority")?;
-    let (_, public_key_bytes) = public_key_to_bytes(signatory, "authority public key")?;
+    let public_key_bytes = single_authority_key_bytes(signed).ok_or_else(|| {
+        PyValueError::new_err("transaction authority requires a single-key account controller")
+    })?;
     let network_id = signed.network_id().copied().ok_or_else(|| {
         PyValueError::new_err(
             "genesis-domain transactions cannot be represented as client envelopes",
@@ -13610,6 +13743,10 @@ fn verify_python_account_onboarding_receipt_v1(
         }
     }
     let canonical_hash = body.canonical_hash();
+    // TODO(account-id cutover): the receipt carries no key, so the issuer key
+    // is read from the ID. The receipt then gains `authority_public_key`,
+    // bound with `expected_authority.bind_signer_key` before verification
+    // (`specs/account_id_commitment.md` section 6.2).
     let signatory = expected_authority.try_signatory().ok_or_else(|| {
         PyValueError::new_err("account onboarding authority must have one signatory")
     })?;
