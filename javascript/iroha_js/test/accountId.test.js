@@ -13,8 +13,10 @@ import {
   accountCurveForWireTag,
   accountCurveWireTag,
   accountIdClass,
+  encodeAccountController,
   isSingleKeyAccountId,
   readAccountController,
+  readAccountControllerPrefix,
 } from "../src/accountId.js";
 import { CurveId, getCurveEntryByAlgorithm } from "../src/curveRegistry.js";
 
@@ -144,4 +146,67 @@ test("controller reader refuses malformed widths", () => {
   for (const [bytes, message] of cases) {
     assert.throws(() => readAccountController(Uint8Array.from(bytes)), message);
   }
+});
+
+test("controller reader names each layout fault", () => {
+  const cases = [
+    [[0x02], "truncated"],
+    [[0x02, 0x00], "truncated"],
+    [[0x02, 0x03], "unknown-tag"],
+    [[0x02, 0x00, 0x01, 0x20, ...new Array(31).fill(0)], "truncated"],
+    [[0x02, 0x00, 0x01, 0x20, ...new Array(33).fill(0)], "trailing"],
+    [[0x02, 0x02, 0x01, 0x00, 0x20, ...new Array(32).fill(0)], "short-extended"],
+    [[...CORPUS.get("multisig-one")].slice(0, -1), "truncated"],
+    [[...CORPUS.get("multisig-one"), 0], "trailing"],
+  ];
+  for (const [bytes, reason] of cases) {
+    assert.throws(
+      () => readAccountController(Uint8Array.from(bytes)),
+      (error) => error instanceof AccountIdLayoutError && error.reason === reason,
+      `${bytes.slice(0, 6)} -> ${reason}`,
+    );
+  }
+});
+
+test("controller walk checks each curve where Rust does and leaves trailing bytes to the caller", () => {
+  class CurveFault extends Error {}
+  const checkCurve = (curve) => {
+    if (curve === 0x63) throw new CurveFault(String(curve));
+  };
+  const valid = [...CORPUS.get("single-01")];
+  const cases = [
+    // A curve fault comes before any missing byte after the curve.
+    [[0x02, 0x00, 0x63], CurveFault],
+    [[0x02, 0x00, 0x63, 0x20, 1, 2, 3], CurveFault],
+    [[0x02, 0x02, 0x63, 0x00, 0x20, ...new Array(32).fill(0)], CurveFault],
+    // Member 0's curve fault comes before member 1's missing bytes.
+    [[0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x63, 0, 1, 0, 1, 7, 0x01, 0x00], CurveFault],
+    // Member 0's missing bytes come before member 1's curve.
+    [[0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 9, 7], AccountIdLayoutError],
+  ];
+  for (const [bytes, fault] of cases) {
+    assert.throws(() => readAccountControllerPrefix(Uint8Array.from(bytes), { checkCurve }), fault, `${bytes}`);
+  }
+  // Without a curve check the same bytes are layout faults.
+  assert.throws(() => readAccountController(Uint8Array.from([0x02, 0x00, 0x63])), AccountIdLayoutError);
+  const trailing = readAccountControllerPrefix(Uint8Array.from([...valid, 0, 0]), { checkCurve });
+  assert.equal(trailing.end, valid.length);
+  assert.deepEqual(trailing.controller, readAccountController(Uint8Array.from(valid)));
+  const multisig = [...CORPUS.get("multisig-mixed")];
+  assert.equal(readAccountControllerPrefix(Uint8Array.from([...multisig, 9])).end, multisig.length);
+});
+
+test("controller writer is the reader's inverse on every corpus ID", () => {
+  for (const [name, bytes] of CORPUS) {
+    const controller = readAccountController(bytes);
+    assert.deepEqual(
+      Uint8Array.from([bytes[0], ...encodeAccountController(controller)]),
+      bytes,
+      name,
+    );
+  }
+  assert.throws(
+    () => encodeAccountController({ kind: "single", curve: 1, publicKey: new Uint8Array(0x10000) }),
+    (error) => error instanceof AccountIdLayoutError && error.reason === "key-too-long",
+  );
 });

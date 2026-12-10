@@ -43,11 +43,17 @@ export const ACCOUNT_CURVE_WIRE_TAGS = Object.freeze(
 
 const CURVE_BY_WIRE_TAG = new Map([...ACCOUNT_CURVE_WIRE_TAGS].map(([curve, tag]) => [tag, curve]));
 
-/** Raised when bytes are not a well-formed account ID of the current layout. */
+/**
+ * Raised when bytes are not a well-formed account ID of the current layout.
+ * `reason` is "truncated", "trailing", "short-extended", "unknown-tag",
+ * "key-too-long", "too-many-members" or "header", so callers can report the same
+ * fault codes they always have.
+ */
 export class AccountIdLayoutError extends Error {
-  constructor(message) {
+  constructor(message, reason = "header") {
     super(message);
     this.name = "AccountIdLayoutError";
+    this.reason = reason;
   }
 }
 
@@ -83,60 +89,93 @@ function u16(bytes, offset) {
   return (bytes[offset] << 8) | bytes[offset + 1];
 }
 
+const PAYLOAD_FAULT = "invalid account address payload";
+const SINGLE_KEY_FAULT = "invalid single-key controller";
+const MULTISIG_FAULT = "invalid multisig account width";
+
 /**
- * Read the key or multisig policy out of admitted canonical account-ID bytes.
+ * Read the key or multisig policy that follows the header, in the order Rust's
+ * `decode::controller` reads it: a missing byte or an unknown tag where the walk
+ * meets it, and `checkCurve(curve)` as each curve byte is read, before anything
+ * after that byte is checked. Bytes after the controller are not a fault here;
+ * `end` is where the controller ends, so a caller can check keys and the policy
+ * before trailing bytes, as Rust does.
  * Controller tag 0 is a key with a u8 length, 2 a key longer than 255 bytes with a
- * big-endian u16 length, 1 a multisig policy. The whole input must be consumed.
- * @returns {{kind: "single", curve: number, publicKey: Uint8Array}
+ * big-endian u16 length, 1 a multisig policy.
+ * @param {ArrayLike<number>} canonical
+ * @param {{checkCurve?: (curve: number) => void}} [options]
+ * @returns {{controller: {kind: "single", curve: number, publicKey: Uint8Array}
  *   | {kind: "multisig", version: number, threshold: number,
- *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}}
+ *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}, end: number}}
  */
-export function readAccountController(canonical) {
+export function readAccountControllerPrefix(canonical, { checkCurve } = {}) {
   const bytes = Uint8Array.from(canonical);
-  if (bytes.length < 4) {
-    throw new AccountIdLayoutError("invalid account address payload");
+  if (bytes.length < 2) {
+    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
   }
   const tag = bytes[1];
-  if (tag === 0 || tag === 2) {
-    let length;
-    let cursor;
-    if (tag === 0) {
-      length = bytes[3];
-      cursor = 4;
-    } else {
-      if (bytes.length < 5) {
-        throw new AccountIdLayoutError("invalid account address payload");
-      }
-      length = u16(bytes, 3);
-      cursor = 5;
-      if (length <= 0xff) {
-        throw new AccountIdLayoutError(
-          "invalid single-key controller: short public keys must use the compact controller tag",
-        );
-      }
-    }
-    if (bytes.length - cursor !== length) {
-      throw new AccountIdLayoutError("invalid single-key controller");
-    }
-    return { kind: "single", curve: bytes[2], publicKey: bytes.subarray(cursor) };
+  if (tag !== 0 && tag !== 1 && tag !== 2) {
+    throw new AccountIdLayoutError(PAYLOAD_FAULT, "unknown-tag");
   }
-  if (tag !== 1) {
-    throw new AccountIdLayoutError("invalid account address payload");
+  if (tag === 1) {
+    return readMultisigController(bytes, checkCurve);
+  }
+  if (bytes.length < 3) {
+    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
+  }
+  checkCurve?.(bytes[2]);
+  let length;
+  let cursor;
+  if (tag === 0) {
+    if (bytes.length < 4) {
+      throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
+    }
+    length = bytes[3];
+    cursor = 4;
+  } else {
+    if (bytes.length < 5) {
+      throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
+    }
+    length = u16(bytes, 3);
+    cursor = 5;
+    if (length <= 0xff) {
+      throw new AccountIdLayoutError(
+        "invalid single-key controller: short public keys must use the compact controller tag",
+        "short-extended",
+      );
+    }
+  }
+  if (bytes.length - cursor < length) {
+    throw new AccountIdLayoutError(SINGLE_KEY_FAULT, "truncated");
+  }
+  return {
+    controller: { kind: "single", curve: bytes[2], publicKey: bytes.subarray(cursor, cursor + length) },
+    end: cursor + length,
+  };
+}
+
+function readMultisigController(bytes, checkCurve) {
+  if (bytes.length < 4) {
+    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
   }
   if (bytes.length < 7) {
-    throw new AccountIdLayoutError("invalid multisig account width");
+    throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
   }
   const count = u16(bytes, 5);
   let cursor = 7;
   const members = [];
   for (let index = 0; index < count; index += 1) {
+    if (cursor >= bytes.length) {
+      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
+    }
+    checkCurve?.(bytes[cursor]);
     if (cursor + 5 > bytes.length) {
-      throw new AccountIdLayoutError("invalid multisig account width");
+      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
     }
     const length = u16(bytes, cursor + 3);
     const start = cursor + 5;
     if (start + length > bytes.length) {
-      throw new AccountIdLayoutError("invalid multisig account width");
+      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
     }
     members.push({
       curve: bytes[cursor],
@@ -145,8 +184,77 @@ export function readAccountController(canonical) {
     });
     cursor = start + length;
   }
-  if (cursor !== bytes.length) {
-    throw new AccountIdLayoutError("invalid multisig account width");
+  return {
+    controller: { kind: "multisig", version: bytes[2], threshold: u16(bytes, 3), members },
+    end: cursor,
+  };
+}
+
+/**
+ * Read the key or multisig policy out of admitted canonical account-ID bytes; the
+ * whole input must be the controller.
+ * @returns {{kind: "single", curve: number, publicKey: Uint8Array}
+ *   | {kind: "multisig", version: number, threshold: number,
+ *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}}
+ */
+export function readAccountController(canonical) {
+  const { controller, end } = readAccountControllerPrefix(canonical);
+  if (end !== canonical.length) {
+    throw new AccountIdLayoutError(
+      controller.kind === "single" ? SINGLE_KEY_FAULT : MULTISIG_FAULT,
+      "trailing",
+    );
   }
-  return { kind: "multisig", version: bytes[2], threshold: u16(bytes, 3), members };
+  return controller;
+}
+
+function pushU16(out, value) {
+  out.push((value >> 8) & 0xff, value & 0xff);
+}
+
+/**
+ * Write the controller bytes that follow the header: the inverse of
+ * `readAccountController`. A key longer than 255 bytes takes the extended tag 2.
+ * Callers validate curves, keys, weights and thresholds; this only lays them out.
+ * @param {{kind: "single", curve: number, publicKey: Uint8Array}
+ *   | {kind: "multisig", version: number, threshold: number,
+ *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}} controller
+ * @returns {Uint8Array}
+ */
+export function encodeAccountController(controller) {
+  if (controller.kind === "single") {
+    const key = Uint8Array.from(controller.publicKey);
+    if (key.length > 0xffff) {
+      throw new AccountIdLayoutError("single-key controller key exceeds 65535 bytes", "key-too-long");
+    }
+    const extended = key.length > 0xff;
+    const out = [extended ? 2 : 0, controller.curve];
+    if (extended) {
+      pushU16(out, key.length);
+    } else {
+      out.push(key.length);
+    }
+    const prefix = Uint8Array.from(out);
+    const result = new Uint8Array(prefix.length + key.length);
+    result.set(prefix, 0);
+    result.set(key, prefix.length);
+    return result;
+  }
+  if (controller.members.length > 0xffff) {
+    throw new AccountIdLayoutError("multisig policy exceeds 65535 members", "too-many-members");
+  }
+  const out = [1, controller.version];
+  pushU16(out, controller.threshold);
+  pushU16(out, controller.members.length);
+  for (const member of controller.members) {
+    const key = Uint8Array.from(member.publicKey);
+    if (key.length > 0xffff) {
+      throw new AccountIdLayoutError("multisig member key exceeds 65535 bytes", "key-too-long");
+    }
+    out.push(member.curve);
+    pushU16(out, member.weight);
+    pushU16(out, key.length);
+    for (const byte of key) out.push(byte);
+  }
+  return Uint8Array.from(out);
 }
