@@ -1,5 +1,5 @@
 import {
-  connectSignatureLength, connectSignatureSuite, connectSignatureTag, verifyConnectSignature,
+  connectSignatureLength, connectSignatureTag, verifyConnectSignature,
   MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_ACCOUNT_SIGNATURE_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD,
 } from "./connectApproval.js";
 import { getCurveEntryById, getCurveEntryByAlgorithm } from "./curveRegistry.js";
@@ -15,6 +15,7 @@ import {
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { AccountAddress, validatePublicKeyForCurve } from "./address.js";
+import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
 import { blake2b256 } from "./blake2b.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
@@ -505,6 +506,7 @@ function accountInfo(value, context, expectedDiscriminant) {
   if (canonical !== literal) {
     fail(INVALID_ACCOUNT, `${context} must use its exact${TEXT_CANONICAL}I105 form`);
   }
+  // controllerInfo() is the address model's snapshot of what the account-ID owner read.
   const controller = parsed.address.controllerInfo();
   const algorithm = getCurveEntryById(controller?.curve)?.algorithm;
   if (controller?.tag !== 0 || !algorithm) {
@@ -1064,11 +1066,19 @@ function constVecBytes(bytes) {
   return Buffer.concat([u64(bytes.length), ...Array.from(bytes, (byte) => field(Buffer.of(byte)))]);
 }
 
+// The Norito AccountId of a single-key account: controller variant 0 carrying the
+// key's wire tag (from the account-ID owner) and bytes.
 function accountArchive(info) {
+  const wireTag = accountCurveWireTag(getCurveEntryByAlgorithm(info.algorithm).id);
   return Buffer.concat([
     enumTag(0),
-    field(constVecBytes(Buffer.concat([Buffer.of(connectSignatureTag(info.algorithm)), info.publicKey]))),
+    field(constVecBytes(Buffer.concat([Buffer.of(wireTag), info.publicKey]))),
   ]);
+}
+
+function accountArchiveAlgorithm(wireTag) {
+  const curve = accountCurveForWireTag(wireTag);
+  return curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
 }
 
 function decodeBase58(value, context) {
@@ -1726,10 +1736,8 @@ function validateAccountArchive(payload, context) {
     MAX_ACCOUNT_PUBLIC_KEY_BYTES + 1,
   );
   reader.assertEof();
-  let algorithm;
-  try {
-    algorithm = connectSignatureSuite(controller[0]).algorithm;
-  } catch {
+  const algorithm = accountArchiveAlgorithm(controller[0]);
+  if (algorithm === undefined) {
     fail(UNSUPPORTED_ALGORITHM, `${context} has an unknown account algorithm tag`);
   }
   const publicKey = controller.subarray(1);
@@ -2407,7 +2415,7 @@ function validateTransactionPayloadEnvelope(
     );
   }
   reader.assertEof();
-  return assertedAuthority ?? { algorithm: connectSignatureSuite(authorityPublicKey[0]).algorithm, publicKey: authorityPublicKey.subarray(1) };
+  return assertedAuthority ?? { algorithm: accountArchiveAlgorithm(authorityPublicKey[0]), publicKey: authorityPublicKey.subarray(1) };
 }
 
 /**
