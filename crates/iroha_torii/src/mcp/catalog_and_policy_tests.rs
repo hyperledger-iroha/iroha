@@ -808,7 +808,7 @@ fn every_mcp_post_response_is_private_and_non_cacheable() {
     );
 }
 fn checked_submission_receipt_signer_fixture() -> iroha_crypto::KeyPair {
-    iroha_crypto::KeyPair::try_random()
+    iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
         .expect("generate checked MCP submission-receipt fixture signer keypair")
 }
 #[test]
