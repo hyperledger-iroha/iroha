@@ -11950,8 +11950,16 @@ impl TransactionBuilder {
         self.clear_transaction_state();
         Ok(envelope)
     }
-    /// Finalize the transaction using a wallet-provided external signature.
-    fn build_with_signature(&mut self, signature: &[u8]) -> PyResult<SignedTransactionEnvelope> {
+    /// Finalize the transaction using a wallet-provided external signature
+    /// made with `public_key`, the payload bytes of the authority's own key.
+    /// The key must control the authority (`AccountId::new(key) ==
+    /// authority`); the transaction carries it as its witness
+    /// (`specs/account_id_commitment.md` sections 5.2 and 6.7).
+    fn build_with_signature(
+        &mut self,
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> PyResult<SignedTransactionEnvelope> {
         let algorithm = require_single_key_algorithm(
             &self.authority,
             "external transaction signature",
@@ -11965,17 +11973,20 @@ impl TransactionBuilder {
                 signature.len()
             )));
         }
-        // TODO(account-id cutover): the transaction carries its authority
-        // witness, so this method takes the signer's public key and builds
-        // with `try_build_with_signature` (`specs/account_id_commitment.md`
-        // sections 5.2 and 6.7).
-        let signed = self.to_model_builder().build_with_signature(
-            checked_signature_from_bytes_for_algorithm(
-                signature,
-                algorithm,
-                "transaction signature",
-            )?,
-        );
+        let signature = checked_signature_from_bytes_for_algorithm(
+            signature,
+            algorithm,
+            "transaction signature",
+        )?;
+        let public_key = parse_public_key_for_algorithm(algorithm, public_key)?;
+        let signed = self
+            .to_model_builder()
+            .try_build_with_signature(signature, &public_key)
+            .map_err(|err| {
+                PyValueError::new_err(format!(
+                    "public_key does not control the transaction authority: {err}"
+                ))
+            })?;
         signed.verify_signature().map_err(|err| {
             PyValueError::new_err(format!("signature verification failed: {err}"))
         })?;

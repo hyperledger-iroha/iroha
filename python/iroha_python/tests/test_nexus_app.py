@@ -18,6 +18,7 @@ from iroha_python.nexus_app import (
     NexusApprovedAccount,
     NexusConnectOptions,
     NexusConnectSession,
+    NexusSignableTransaction,
     NexusTransferInput,
     NexusWalletSignature,
 )
@@ -1319,3 +1320,40 @@ def test_nexus_app_multisig_approval_requires_a_supported_signing_controller():
     with pytest.raises(NexusAppError) as failure:
         client.await_approval(_nexus_connect_session())
     assert failure.value.code == "missing_signing_public_key"
+
+
+def test_default_codec_finalizer_gives_the_native_builder_the_signing_key():
+    """The native builder carries the key as the transaction's witness and refuses a key
+    that does not control the authority (``try_build_with_signature``)."""
+
+    class Envelope:
+        signed_transaction_versioned = b"signed"
+
+        def hash_hex(self):
+            return "d" * 64
+
+    class RecordingBuilder:
+        def __init__(self):
+            self.calls = []
+
+        def build_with_signature(self, signature, public_key):
+            self.calls.append((signature, public_key))
+            return Envelope()
+
+    builder = RecordingBuilder()
+    signable = NexusSignableTransaction(
+        payload_bytes=FIXTURE_PAYLOAD,
+        payload_hash_hex="c" * 64,
+        authority=FIXTURE_ACCOUNT_ID,
+        signature_algorithm="ed25519",
+        native=builder,
+    )
+    finalized = DefaultNexusTransactionCodec().finalize_signed_transaction(
+        signable,
+        NexusWalletSignature(signature=FIXTURE_SIGNATURE, algorithm="ed25519"),
+        bytearray(FIXTURE_PUBLIC_KEY),
+    )
+    assert builder.calls == [(FIXTURE_SIGNATURE, FIXTURE_PUBLIC_KEY)]
+    assert type(builder.calls[0][1]) is bytes
+    assert finalized["signed_transaction"] == b"signed"
+    assert finalized["hash_hex"] == "d" * 64

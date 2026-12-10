@@ -863,7 +863,6 @@ class DefaultNexusTransactionCodec:
         signature: NexusWalletSignature,
         signing_public_key: bytes,
     ) -> Mapping[str, Any]:
-        _ = signing_public_key
         builder = signable.native
         if builder is None or not hasattr(builder, "build_with_signature"):
             raise NexusAppError(
@@ -871,7 +870,7 @@ class DefaultNexusTransactionCodec:
                 "native transaction builder is required to finalize a wallet-signed transaction",
             )
         try:
-            envelope = builder.build_with_signature(signature.signature)
+            envelope = builder.build_with_signature(signature.signature, bytes(signing_public_key))
         except Exception as exc:  # pragma: no cover - native error formatting
             raise NexusAppError("invalid_signature", str(exc)) from exc
         return {

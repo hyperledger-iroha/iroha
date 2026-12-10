@@ -64,8 +64,8 @@ def test_external_transaction_signature_uses_exact_authority_algorithm(algorithm
     changed = bytearray(signature)
     changed[-1] ^= 1
     with pytest.raises(ValueError):
-        builder.build_with_signature(bytes(changed))
-    envelope = builder.build_with_signature(signature)
+        builder.build_with_signature(bytes(changed), pair.public_key)
+    envelope = builder.build_with_signature(signature, pair.public_key)
     assert envelope.authority == authority
     assert bytes(envelope.signature) == signature
 
@@ -112,7 +112,7 @@ def test_all_full_controller_owners_preserve_rust_fixture(item):
         with pytest.raises(ValueError):
             builder.sign(bytes(32))
         with pytest.raises(ValueError):
-            builder.build_with_signature(bytes(64))
+            builder.build_with_signature(bytes(64), raw[(4 if raw[1] == 0 else 5):])
     policy = item["policy"]
     if policy is None:
         offset = 4 if raw[1] == 0 else 5
