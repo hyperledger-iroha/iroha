@@ -125,7 +125,7 @@ object AnonymousBallotApiV1 {
  * `Content-Type: application/x-norito` and nothing else this SDK controls. It never carries the
  * configured default headers (an API token, `Authorization`, cookies, correlation, request-id or
  * tracing headers), canonical account authentication (`X-Iroha-Account`, `X-Iroha-Signature`,
- * `X-Iroha-Timestamp-Ms`, `X-Iroha-Nonce`), a witness, or a client-wide
+ * `X-Iroha-Timestamp-Ms`, `X-Iroha-Nonce`, `X-Iroha-Public-Key`), a witness, or a client-wide
  * [ClientConfig.canonicalAuth]. The client accepts no [ClientObserver] and emits no telemetry, so
  * ballot bytes never reach application logging hooks, and none of its errors renders the request
  * body or the server's text. The HTTP library still adds its own fixed framing headers

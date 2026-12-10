@@ -1260,6 +1260,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             CanonicalRequestSigner.HEADER_SIGNATURE.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),

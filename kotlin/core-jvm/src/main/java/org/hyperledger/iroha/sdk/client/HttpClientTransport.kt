@@ -3137,6 +3137,7 @@ class HttpClientTransport private constructor(
             CanonicalRequestSigner.HEADER_SIGNATURE,
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
             CanonicalRequestSigner.HEADER_NONCE,
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY,
         )
 
         /**
