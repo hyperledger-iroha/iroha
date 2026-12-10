@@ -45,7 +45,18 @@ fn key(algorithm: Algorithm, index: u32) -> PublicKey {
 fn member(key: PublicKey, weight: u16) -> MultisigMember {
     MultisigMember::new(key, weight).unwrap()
 }
-fn account_case(name: &str, account: &AccountId) -> Value {
+fn multisig_case(name: &str, policy: &MultisigPolicy) -> Value {
+    account_case(name, &AccountId::new_multisig(policy.clone()), Some(policy))
+}
+/// One positive vector. `policy` is the multisig policy the account was built
+/// from (`None` for a single key); it must bind the account, since an account ID
+/// does not yield its policy (`specs/account_id_commitment.md` section 6.2).
+fn account_case(name: &str, account: &AccountId, policy: Option<&MultisigPolicy>) -> Value {
+    assert_eq!(
+        account.bind_signer_policy(policy),
+        Ok(policy),
+        "{name}: the fixture policy binds the account"
+    );
     let canonical = norito::encode_canonical(account).unwrap();
     assert_eq!(
         norito::decode_canonical::<AccountId>(&canonical).unwrap(),
@@ -58,7 +69,7 @@ fn account_case(name: &str, account: &AccountId) -> Value {
         flags, 0x02,
         "fixture advertises the canonical compact-field layout"
     );
-    let policy = account.multisig_policy().map_or(Value::Null, |policy| {
+    let policy = policy.map_or(Value::Null, |policy| {
         object([
             ("version", u64::from(policy.version()).into()),
             ("threshold", u64::from(policy.threshold()).into()),
@@ -134,7 +145,7 @@ pub fn emit() {
             ControllerFields::Single(public_key.clone()).encode(),
             account.encode()
         );
-        positives.push(account_case(algorithm.as_static_str(), &account));
+        positives.push(account_case(algorithm.as_static_str(), &account, None));
     }
     let base = MultisigPolicy::new(
         2,
@@ -144,56 +155,47 @@ pub fn emit() {
         ],
     )
     .unwrap();
-    positives.push(account_case(
-        "weighted-two",
-        &AccountId::new_multisig(base.clone()),
-    ));
-    positives.push(account_case(
+    positives.push(multisig_case("weighted-two", &base));
+    positives.push(multisig_case(
         "threshold-three",
-        &AccountId::new_multisig(MultisigPolicy::new(3, base.members().to_vec()).unwrap()),
+        &MultisigPolicy::new(3, base.members().to_vec()).unwrap(),
     ));
-    positives.push(account_case(
+    positives.push(multisig_case(
         "weights-swapped",
-        &AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                base.members()
-                    .iter()
-                    .map(|m| member(m.public_key().clone(), 3 - m.weight()))
-                    .collect(),
-            )
-            .unwrap(),
-        ),
+        &MultisigPolicy::new(
+            2,
+            base.members()
+                .iter()
+                .map(|m| member(m.public_key().clone(), 3 - m.weight()))
+                .collect(),
+        )
+        .unwrap(),
     ));
-    positives.push(account_case(
+    positives.push(multisig_case(
         "all-eleven-algorithms",
-        &AccountId::new_multisig(
-            MultisigPolicy::new(
-                11,
-                keys.into_iter()
-                    .enumerate()
-                    .map(|(index, key)| {
-                        member(
-                            key,
-                            u16::try_from(index + 1).expect("fixture member weight fits u16"),
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        ),
+        &MultisigPolicy::new(
+            11,
+            keys.into_iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    member(
+                        key,
+                        u16::try_from(index + 1).expect("fixture member weight fits u16"),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap(),
     ));
-    positives.push(account_case(
+    positives.push(multisig_case(
         "members-256",
-        &AccountId::new_multisig(
-            MultisigPolicy::new(
-                256,
-                (0..256)
-                    .map(|index| member(key(Algorithm::Ed25519, 1000 + index), 1))
-                    .collect(),
-            )
-            .unwrap(),
-        ),
+        &MultisigPolicy::new(
+            256,
+            (0..256)
+                .map(|index| member(key(Algorithm::Ed25519, 1000 + index), 1))
+                .collect(),
+        )
+        .unwrap(),
     ));
 
     let fields = PolicyFields {
