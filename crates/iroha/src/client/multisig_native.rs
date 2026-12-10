@@ -159,8 +159,13 @@ impl NativeMultisigIntent {
             context.signer_public_key.algorithm() == Algorithm::Ed25519,
             "detached multisig authority must use Ed25519"
         );
+        // `AccountId::new(key) == signer` (`specs/account_id_commitment.md`
+        // section 6.2).
         ensure!(
-            context.signer_account_id.try_signatory() == Some(&context.signer_public_key),
+            context
+                .signer_account_id
+                .bind_signer_key(&context.signer_public_key)
+                .is_ok(),
             "detached multisig key does not control the exact signer"
         );
         context

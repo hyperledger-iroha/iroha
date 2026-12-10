@@ -231,6 +231,10 @@ fn validate_canonical_request_account_encoded_size(account: &AccountId) -> Resul
     };
     // One byte is the address-class/domain header. The remaining lengths are
     // the exact `AccountAddress` controller wire prefixes.
+    //
+    // TODO(account-id cutover): an ID has a fixed size and no controller, so
+    // this walk is deleted (`specs/account_id_commitment.md` section 6.3); the
+    // literal check below remains.
     let mut canonical_bytes = 1_usize;
     match account.controller() {
         iroha_data_model::account::AccountController::Single(public_key) => {

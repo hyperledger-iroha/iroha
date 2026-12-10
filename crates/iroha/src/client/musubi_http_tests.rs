@@ -2,7 +2,7 @@
 
 use super::{
     Client,
-    capability_test_support::AsyncOnlyTransport,
+    capability_test_support::{AsyncOnlyTransport, multisig_member_context},
     evidence_http_tests::{base_url, client_with_base_url},
     musubi::{MAX_RESPONSE_BYTES, QueryResult},
 };
@@ -208,6 +208,16 @@ async fn public_musubi_query_rejects_legacy_witness_injection_before_dispatch() 
         Duration::ZERO,
         Duration::from_secs(1),
     );
+    // A multisig member key is not the account's own single key.
+    assert!(matches!(
+        multisig_member_context(&client)
+            .account_client()
+            .unwrap()
+            .musubi()
+            .exact_package(&package_query())
+            .await,
+        Err(Error::InvalidRequest { operation: OP, .. })
+    ));
     let mut builder = client.to_builder();
     builder
         .headers
