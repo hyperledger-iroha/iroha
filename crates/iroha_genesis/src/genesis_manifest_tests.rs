@@ -653,7 +653,9 @@ fn explicit_creation_time_makes_signed_genesis_reproducible() {
         ])
         .expect("explicit canonical fixture policy"),
     });
-    let keypair = checked_genesis_fixture_keypair();
+    // Byte-identical signatures need a deterministic scheme: ML-DSA, the default algorithm,
+    // signs with fresh randomness, so this fixture signs with Ed25519.
+    let keypair = checked_genesis_fixture_keypair_with_algorithm(Algorithm::Ed25519);
     let batch_count = u64::try_from(
         manifest
             .clone()
