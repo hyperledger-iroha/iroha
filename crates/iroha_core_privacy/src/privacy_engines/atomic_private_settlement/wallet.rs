@@ -1756,6 +1756,9 @@ pub(super) mod tests {
         super::super::stark::tests::check_quotient_mask_proofs(&intent, &statement, &witness);
     }
 
+    // The full seed-741 proof pin over frozen inputs recorded from this funded case.
+    mod apz1_proof_pin;
+
     #[test]
     fn apz1_quotient_mask_sampling_failure_returns_randomness_without_a_candidate() {
         use crate::privacy_engines::{

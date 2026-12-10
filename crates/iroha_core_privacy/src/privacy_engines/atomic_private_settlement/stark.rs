@@ -553,11 +553,13 @@ pub(super) mod tests {
         .expect("fixed APZ1 layout")
     }
 
+    /// Run the seed-742, corrupted-opening and old-split controls; return the
+    /// seed-741 and seed-742 proofs they checked.
     pub(in super::super) fn check_quotient_mask_proofs(
         intent: &PrivateSettlementProofIntentV1,
         statement: &PrivateSettlementProofStatementV1,
         witness: &super::super::relation::AtomicPrivateSettlementProverWitnessV1,
-    ) {
+    ) -> (Vec<u8>, Vec<u8>) {
         use rand::SeedableRng as _;
         use rand_chacha::ChaCha12Rng;
 
@@ -697,6 +699,7 @@ pub(super) mod tests {
             verify(&unmasked),
             Err(ProofManagedNoteStarkErrorV1::Composition)
         );
+        (first, second)
     }
 
     #[test]
