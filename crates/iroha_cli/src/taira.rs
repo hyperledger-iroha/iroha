@@ -13072,6 +13072,7 @@ mod tests {
                     "x-iroha-signature",
                     "x-iroha-timestamp-ms",
                     "x-iroha-nonce",
+                    "x-iroha-public-key",
                 ] {
                     assert!(
                         request.header_values(header).is_empty(),
@@ -13318,6 +13319,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
         ] {
             assert_eq!(
                 request.header_values(header).len(),

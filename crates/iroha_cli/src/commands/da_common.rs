@@ -4,7 +4,8 @@ use eyre::{Result, WrapErr, eyre};
 use iroha::{
     client::{
         canonical_network_request_signature_message, canonical_request_account_header_value,
-        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
     },
     config::Config,
     crypto::{KeyPair, PublicKey, Signature},
@@ -44,6 +45,7 @@ const HEADER_IROHA_ACCOUNT: &str = "x-iroha-account";
 const HEADER_IROHA_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_IROHA_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_IROHA_NONCE: &str = "x-iroha-nonce";
+const HEADER_IROHA_PUBLIC_KEY: &str = "x-iroha-public-key";
 
 #[cfg(test)]
 mod manifest_tests;
@@ -238,6 +240,9 @@ impl DaPublisher {
             .header(HEADER_IROHA_TIMESTAMP_MS, auth.timestamp_ms)
             .header(HEADER_IROHA_NONCE, auth.nonce)
             .body(request_json);
+        if let Some(public_key) = auth.public_key {
+            request = request.header(HEADER_IROHA_PUBLIC_KEY, public_key);
+        }
         if let Some((ref login, ref password)) = self.basic_auth {
             request = request.basic_auth(login, Some(password));
         }
@@ -313,6 +318,14 @@ impl DaPublisher {
             timestamp_ms: canonical_request_timestamp_header_value(timestamp_ms)
                 .wrap_err("failed to encode canonical DA request timestamp")?,
             nonce,
+            // A single-key owner names its signing key (`specs/account_id_commitment.md`
+            // section 6.3), as the Rust client does; Torii treats it as optional until the
+            // cutover.
+            public_key: (self.account.class()
+                == iroha_data_model::account::AccountClass::SingleKey)
+                .then(|| canonical_request_public_key_header_value(self.key_pair.public_key()))
+                .transpose()
+                .wrap_err("failed to encode canonical DA request public key")?,
         })
     }
 }
@@ -321,6 +334,7 @@ struct CanonicalAuthHeaders {
     signature: String,
     timestamp_ms: String,
     nonce: String,
+    public_key: Option<String>,
 }
 struct DaIngestResponse {
     status: String,
@@ -817,6 +831,12 @@ mod tests {
             assert_eq!(
                 request_header(raw, HEADER_IROHA_ACCOUNT),
                 canonical_request_account_header_value(&account).expect("canonical account")
+            );
+            assert_eq!(
+                request_header(raw, HEADER_IROHA_PUBLIC_KEY),
+                canonical_request_public_key_header_value(&public_key)
+                    .expect("canonical public key"),
+                "a single-key owner names its signing key"
             );
             let timestamp_ms = request_header(raw, HEADER_IROHA_TIMESTAMP_MS)
                 .parse::<u64>()

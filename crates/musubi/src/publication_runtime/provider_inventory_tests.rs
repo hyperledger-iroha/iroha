@@ -194,6 +194,10 @@ fn publisher_inventory_acquires_exact_three_with_manager_identity_and_reuses_ful
         assert!(headers.contains("x-iroha-signature: "));
         assert!(headers.contains("x-iroha-timestamp-ms: "));
         assert!(headers.contains("x-iroha-nonce: "));
+        assert!(
+            headers.contains("x-iroha-public-key: "),
+            "a single-key publisher names its signing key"
+        );
         assert!(!headers.contains("authorization:"));
         assert!(!headers.contains("x-api-token:"));
         assert_eq!(

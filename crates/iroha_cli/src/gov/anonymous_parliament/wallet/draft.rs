@@ -9,8 +9,8 @@ use eyre::{Result, ensure, eyre};
 use iroha::{
     client::{
         Client, canonical_network_request_signature_message,
-        canonical_request_account_header_value, canonical_request_signature_header_value,
-        canonical_request_timestamp_header_value,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
     },
     config::HttpTransportPolicy,
 };
@@ -61,20 +61,11 @@ pub(super) fn verify_draft(
         request = request.timeout(client.torii_request_timeout());
     }
     for (name, value) in client.headers() {
-        if !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "x-iroha-account"
-                | "x-iroha-signature"
-                | "x-iroha-timestamp-ms"
-                | "x-iroha-nonce"
-                | "x-iroha-witness"
-                | "content-type"
-                | "accept"
-        ) {
+        if !is_reserved_draft_header(name) {
             request = request.header(name, value);
         }
     }
-    let response = request
+    let mut request = request
         .header(
             "X-Iroha-Account",
             canonical_request_account_header_value(client.account())?,
@@ -89,9 +80,11 @@ pub(super) fn verify_draft(
         )
         .header("X-Iroha-Nonce", nonce)
         .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()?;
+        .header("Accept", "application/json");
+    if let Some(public_key) = draft_public_key_header(client)? {
+        request = request.header("X-Iroha-Public-Key", public_key);
+    }
+    let response = request.body(body).send()?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "credential draft returned HTTP {}",
@@ -111,6 +104,34 @@ pub(super) fn verify_draft(
     Ok(instruction)
 }
 
+/// Headers the draft request sets itself; a configured copy is dropped.
+fn is_reserved_draft_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "x-iroha-account"
+            | "x-iroha-signature"
+            | "x-iroha-timestamp-ms"
+            | "x-iroha-nonce"
+            | "x-iroha-witness"
+            | "x-iroha-public-key"
+            | "content-type"
+            | "accept"
+    )
+}
+
+/// The signing key a single-key account names (`specs/account_id_commitment.md` section 6.3),
+/// as the Rust client sends it; a multisig account sends none. Torii treats the header as
+/// optional until the cutover.
+fn draft_public_key_header(client: &Client) -> Result<Option<String>> {
+    if client.account().class() == iroha_data_model::account::AccountClass::SingleKey {
+        Ok(Some(canonical_request_public_key_header_value(
+            client.key_pair().public_key(),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn check_frame(wire_id: &str, payload: &[u8], response: &[u8]) -> Result<()> {
     let draft: ParliamentInstructionDraftV1 = norito::json::from_slice(response)?;
     ensure!(
@@ -123,6 +144,30 @@ fn check_frame(wire_id: &str, payload: &[u8], response: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_names_the_single_key_signer_and_drops_configured_copies() -> Result<()> {
+        let client = Client::builder(crate::fallback_config()).build()?;
+        assert_eq!(
+            draft_public_key_header(&client)?,
+            Some(canonical_request_public_key_header_value(
+                client.key_pair().public_key()
+            )?)
+        );
+        for name in [
+            "X-Iroha-Public-Key",
+            "x-iroha-public-key",
+            "X-Iroha-Witness",
+            "X-Iroha-Signature",
+        ] {
+            assert!(
+                is_reserved_draft_header(name),
+                "{name} must not be forwarded"
+            );
+        }
+        assert!(!is_reserved_draft_header("X-Request-Id"));
+        Ok(())
+    }
 
     #[test]
     fn draft_must_reproduce_the_local_registration_byte_for_byte() -> Result<()> {
