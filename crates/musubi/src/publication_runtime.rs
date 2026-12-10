@@ -2673,6 +2673,10 @@ private_key = "{}"
     ) -> SignedTransaction {
         let signer = KeyPair::try_from_seed(vec![signer_seed; 32], Algorithm::Ed25519)
             .expect("provider checkpoint signer");
+        // The publication authority is the account of the 0x51 fixture key
+        // (`write_client_config`); a different `signer_seed` signs outside it.
+        let publisher = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519)
+            .expect("publication authority key");
         let mut builder = TransactionBuilder::new(
             request.network_id(),
             request.publisher.clone(),
@@ -2682,7 +2686,9 @@ private_key = "{}"
         builder.set_creation_time(Duration::from_millis(1_000));
         let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
             .expect("sign provider checkpoint transaction payload");
-        builder.build_with_signature(signature)
+        builder
+            .try_build_with_signature(signature, publisher.public_key())
+            .expect("the publication authority is the account of its fixture key")
     }
     #[test]
     fn provider_attestation_checkpoint_decode_limits_admit_maximum_approval_set() {

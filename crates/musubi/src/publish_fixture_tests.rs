@@ -723,9 +723,11 @@ fn compact_release_envelope_reconstructs_exact_wire_and_detects_proof_substituti
         signed
     );
     let other = signed_release_transaction(&request, 2);
+    let (_, publisher) = account(20);
     let forged = TransactionBuilder::from_payload(signed.payload().clone())
         .expect("valid original payload")
-        .build_with_signature(other.signature().payload().clone());
+        .try_build_with_signature(other.signature().payload().clone(), publisher.public_key())
+        .expect("the fixture publisher key controls the release authority");
     assert_eq!(forged.hash(), signed.hash());
     let forged_wire = release_signed_transaction_wire_v1(&forged).expect("forged release V1 wire");
     assert_ne!(forged_wire, wire);
@@ -750,18 +752,15 @@ fn compact_release_envelope_distinguishes_valid_authorization_bundles() {
         .expect("first multisig fixture key");
     let signer_b = KeyPair::try_from_seed(vec![0xB2; 32], Algorithm::Ed25519)
         .expect("second multisig fixture key");
-    request.publisher = AccountId::new_multisig(
-        MultisigPolicy::new(
-            1,
-            vec![
-                MultisigMember::new(signer_a.public_key().clone(), 1)
-                    .expect("first multisig member"),
-                MultisigMember::new(signer_b.public_key().clone(), 1)
-                    .expect("second multisig member"),
-            ],
-        )
-        .expect("one-of-two multisig policy"),
-    );
+    let policy = MultisigPolicy::new(
+        1,
+        vec![
+            MultisigMember::new(signer_a.public_key().clone(), 1).expect("first multisig member"),
+            MultisigMember::new(signer_b.public_key().clone(), 1).expect("second multisig member"),
+        ],
+    )
+    .expect("one-of-two multisig policy");
+    request.publisher = AccountId::new_multisig(policy.clone());
     let mut builder = TransactionBuilder::new(
         request.network_id(),
         request.publisher.clone(),
@@ -770,8 +769,10 @@ fn compact_release_envelope_distinguishes_valid_authorization_bundles() {
     .with_instructions([request.publish_instruction()]);
     builder.set_creation_time(std::time::Duration::from_millis(2_500));
     builder.set_nonce(NonZeroU32::new(1).expect("fixture nonce"));
-    let transaction_a = builder.clone().sign_multisig([signer_a.private_key()]);
-    let transaction_b = builder.sign_multisig([signer_b.private_key()]);
+    let transaction_a = builder
+        .clone()
+        .sign_multisig_with_policy(&policy, [signer_a.private_key()]);
+    let transaction_b = builder.sign_multisig_with_policy(&policy, [signer_b.private_key()]);
     assert_eq!(transaction_a.payload(), transaction_b.payload());
     assert_eq!(transaction_a.hash(), transaction_b.hash());
     transaction_a.verify_signature().expect("first valid proof");
