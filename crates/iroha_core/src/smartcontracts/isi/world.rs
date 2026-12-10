@@ -18523,6 +18523,20 @@ pub mod isi {
             Ok(())
         }
     }
+    /// The committed text of a rejected executor migration: `Migration failed`,
+    /// then `: ` and the message of each error in the VM error's source chain.
+    /// It carries no source location and no backtrace, so it depends neither on
+    /// where the node was built nor on its environment.
+    fn migration_failure_text(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = String::from("Migration failed");
+        let mut next = Some(error);
+        while let Some(cause) = next {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            next = cause.source();
+        }
+        text
+    }
     impl Execute for Upgrade {
         #[metrics(+"upgrade_executor")]
         fn execute(
@@ -18556,10 +18570,7 @@ pub mod isi {
                     }
                     crate::executor::ExecutorMigrationError::Rejected(error) => {
                         InstructionExecutionError::InvalidParameter(
-                            InvalidParameterError::SmartContract(format!(
-                                "{:?}",
-                                eyre::eyre!(error).wrap_err("Migration failed"),
-                            )),
+                            InvalidParameterError::SmartContract(migration_failure_text(&error)),
                         )
                     }
                 })?;

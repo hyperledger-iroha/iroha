@@ -205,3 +205,95 @@ fn a_live_amx_participation_blocks_executor_migration() {
         );
     });
 }
+
+const UPGRADE_REJECTION_CHILD: &str = "IROHA_UPGRADE_REJECTION_CHILD";
+
+/// Execute an authorized upgrade whose bytecode does not load and return the
+/// committed rejection text and the hash of the transaction result that the
+/// block's result root covers.
+fn rejected_upgrade_result() -> (String, HashOf<iroha_data_model::transaction::TransactionResult>)
+{
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    world.account_permissions.insert(
+        ALICE_ID.clone(),
+        BTreeSet::from([executor_permission::executor::CanUpgradeExecutor.into()]),
+    );
+    let state = State::new_with_chain(
+        world,
+        Kura::blank_kura_for_testing(),
+        query::store::LiveQueryStore::start_test(),
+        ChainId::from("executor-upgrade-rejection"),
+    );
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 3, 0));
+    let mut tx = block.transaction();
+    let malformed =
+        data_model_executor::Executor::new(IvmBytecode::from_compiled(vec![0xde, 0xad, 0xbe, 0xef]));
+    let error = iroha_data_model::isi::Upgrade::new(malformed)
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap_err();
+    let InstructionExecutionError::InvalidParameter(
+        iroha_data_model::isi::error::InvalidParameterError::SmartContract(ref text),
+    ) = error
+    else {
+        panic!("a malformed replacement must be a smart-contract parameter rejection: {error:?}");
+    };
+    let text = text.clone();
+    let result = iroha_data_model::transaction::TransactionResult::new(Err(
+        iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+            ValidationFail::InstructionFailed(error),
+        ),
+    ));
+    (text, result.hash())
+}
+
+/// The committed rejection of a failed executor migration must not depend on the
+/// node's environment or on where its source was built. `std::backtrace` reads
+/// `RUST_BACKTRACE` once per process, so each setting runs in its own child.
+#[test]
+fn executor_upgrade_rejection_is_independent_of_environment_and_source_location() {
+    if std::env::var_os(UPGRADE_REJECTION_CHILD).is_some() {
+        let (text, hash) = rejected_upgrade_result();
+        println!("UPGRADE-REJECTION {hash} {}", hex::encode(text.as_bytes()));
+        return;
+    }
+    let run = |backtrace: Option<&str>| -> (String, String) {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "executor::tests::custody_upgrade::executor_upgrade_rejection_is_independent_of_environment_and_source_location",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(UPGRADE_REJECTION_CHILD, "1")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .env_remove("RUST_BACKTRACE");
+        if let Some(value) = backtrace {
+            command.env("RUST_BACKTRACE", value);
+        }
+        let output = command.output().expect("child runs");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("utf-8");
+        // The harness prints the test name on the same line before the report.
+        let line = stdout
+            .lines()
+            .find_map(|line| line.split_once("UPGRADE-REJECTION ").map(|(_, report)| report))
+            .unwrap_or_else(|| panic!("child reported no rejection: {stdout}"));
+        let (hash, text) = line.split_once(' ').expect("hash and text");
+        (
+            hash.to_owned(),
+            String::from_utf8(hex::decode(text).expect("hex")).expect("utf-8"),
+        )
+    };
+    let (quiet_hash, quiet) = run(None);
+    let (traced_hash, traced) = run(Some("1"));
+    assert_eq!(
+        (quiet_hash.as_str(), quiet.as_str()),
+        (traced_hash.as_str(), traced.as_str()),
+        "RUST_BACKTRACE changed the committed rejection"
+    );
+    for part in ["Location", "world.rs", "backtrace", "Caused by"] {
+        assert!(!quiet.contains(part), "{part:?} in the committed rejection: {quiet:?}");
+    }
+    assert!(quiet.starts_with("Migration failed: "), "{quiet:?}");
+}
