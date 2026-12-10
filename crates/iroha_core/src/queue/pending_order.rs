@@ -114,7 +114,7 @@ impl PendingOrderIndex {
     /// FIFO end are sampled next; only when nothing follows the cursor does sampling start
     /// again at the front.
     pub(super) fn next_window(&mut self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
-        let (window, next) = self.window_at_cursor(max);
+        let (window, next) = self.window_from(self.scan_from, max);
         self.scan_from = next.or_else(|| {
             window
                 .last()
@@ -127,16 +127,24 @@ impl PendingOrderIndex {
     /// the sampling cursor. The load-attestation predicate reads exactly the inputs the next
     /// build reads (§2.1 of `specs/sumeragi.md`).
     pub(super) fn peek_window(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
-        let (window, next) = self.window_at_cursor(max);
+        // §13.4 HC820 reads the front of the order instead (the window before F6).
+        let cursor = if cfg!(all(test, sumeragi_core_mutation = "HC820")) {
+            None
+        } else {
+            self.scan_from
+        };
+        let (window, next) = self.window_from(cursor, max);
         (window, next.is_some())
     }
 
-    /// At most `max` resident inputs from the cursor (from the front when nothing follows it),
+    /// At most `max` resident inputs from `cursor` (from the front when nothing follows it),
     /// and the first input after them.
-    fn window_at_cursor(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, Option<u64>) {
-        let start = self
-            .scan_from
-            .filter(|first| self.fifo.range(*first..).next().is_some());
+    fn window_from(
+        &self,
+        cursor: Option<u64>,
+        max: usize,
+    ) -> (Vec<(u64, EntrypointHash)>, Option<u64>) {
+        let start = cursor.filter(|first| self.fifo.range(*first..).next().is_some());
         let range = match start {
             Some(first) => self.fifo.range(first..),
             None => self.fifo.range(..),

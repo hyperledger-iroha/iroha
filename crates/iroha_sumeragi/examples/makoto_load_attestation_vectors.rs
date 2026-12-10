@@ -674,8 +674,11 @@ fn main() {
             2 => rng.next(),
             _ => rng.next() >> rng.below(64),
         };
-        let view = u64::MAX - rng.below(1 << rng.below(64));
-        let since = view.saturating_sub(rng.below(1 << rng.below(64)));
+        // The shift is drawn before the value it bounds.
+        let shift = rng.below(64);
+        let view = u64::MAX - rng.below(1 << shift);
+        let shift = rng.below(64);
+        let since = view.saturating_sub(rng.below(1 << shift));
         let x = if rng.below(2) == 0 {
             rng.next()
         } else {

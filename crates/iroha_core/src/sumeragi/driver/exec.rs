@@ -1184,8 +1184,10 @@ impl ExecSched {
         if self.halted.is_some() {
             return;
         }
+        // §13.4 HC821 lets an arrival during a read in flight ask for no other read (before F10).
         if self.work_timing.is_some()
-            && (matches!(self.running, Some(Running::WorkQuery))
+            && ((matches!(self.running, Some(Running::WorkQuery))
+                && !cfg!(all(test, sumeragi_core_mutation = "HC821")))
                 || (self.work_reported != Some(true) && self.work_check_at.is_none()))
         {
             self.work_query = true;
