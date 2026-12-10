@@ -27000,7 +27000,8 @@ mod account_recovery_route_tests {
         )
     }
     fn ed25519_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Ed25519 recovery fixture keypair")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("Ed25519 recovery fixture keypair")
     }
     fn single_account(keypair: &KeyPair) -> AccountId {
         AccountId::new(keypair.public_key().clone())

@@ -168,7 +168,7 @@ mod tests {
     }
     fn checked_prune_authority_fixture() -> AccountId {
         AccountId::of(
-            KeyPair::try_random()
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
                 .expect("generate checked proof-prune fixture authority keypair")
                 .public_key()
                 .clone(),

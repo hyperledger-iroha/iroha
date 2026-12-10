@@ -1507,9 +1507,11 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            key_material: StreamingKeyMaterial::new(checked_random_keypair(
-                "minimal root streaming key fixture",
-            ))
+            // Streaming identities sign `KeyUpdate` frames and must be Ed25519.
+            key_material: StreamingKeyMaterial::new(
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .expect("minimal root streaming key fixture"),
+            )
             .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
             feature_bits: defaults::streaming::FEATURE_BITS,
