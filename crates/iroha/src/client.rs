@@ -347,6 +347,9 @@ const HEADER_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_NONCE: &str = "x-iroha-nonce";
 const HEADER_WITNESS: &str = "x-iroha-witness";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const HEADER_PUBLIC_KEY: &str = "x-iroha-public-key";
 const HEADER_SORA_CLIENT: &str = "x-sorafs-client";
 const HEADER_SORA_NONCE: &str = "x-sorafs-nonce";
 const HEADER_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
@@ -14977,6 +14980,7 @@ impl Client {
                 HEADER_TIMESTAMP_MS,
                 HEADER_NONCE,
                 HEADER_WITNESS,
+                HEADER_PUBLIC_KEY,
             ]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -15162,15 +15166,27 @@ impl Client {
         let account = canonical_request_account_header_value(&self.account)?;
         let signature_b64 = canonical_request_signature_header_value(&signature)?;
         let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
-        // TODO(account-id cutover): Torii no longer derives the key from the
-        // account, so these headers then also carry `X-Iroha-Public-Key`
-        // (`specs/account_id_commitment.md` section 6.3), and
-        // `headers_without_canonical_account_auth` reserves it.
+        // A single-key account names its signing key, which Torii verifies
+        // the signature with instead of deriving a key from the account
+        // (`specs/account_id_commitment.md` section 6.3). Torii treats the
+        // header as optional until the cutover. A multisig account
+        // authenticates with `X-Iroha-Witness` and sends no key.
+        let public_key =
+            if self.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+                Some(canonical_request_public_key_header_value(
+                    self.key_pair.public_key(),
+                )?)
+            } else {
+                None
+            };
         let mut headers = self.headers_without_canonical_account_auth();
         headers.insert(HEADER_ACCOUNT.to_owned(), account);
         headers.insert(HEADER_SIGNATURE.to_owned(), signature_b64);
         headers.insert(HEADER_TIMESTAMP_MS.to_owned(), timestamp);
         headers.insert(HEADER_NONCE.to_owned(), nonce);
+        if let Some(public_key) = public_key {
+            headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
+        }
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
@@ -24287,10 +24303,10 @@ mod tests {
         FeeQuoteResponse, FeeQuoteWireRequest, FeeSponsorProgram, FeeSponsorProgramId,
         GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES, GovernanceProposalInstructionDraftV1,
         HEADER_ACCOUNT, HEADER_NONCE, HEADER_OPERATOR_NONCE, HEADER_OPERATOR_PUBLIC_KEY,
-        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_SIGNATURE,
-        HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json, JsonDeserialize, JsonSerialize,
-        JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1, Level, Log, Metadata,
-        MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
+        HEADER_OPERATOR_SIGNATURE, HEADER_OPERATOR_TIMESTAMP_MS, HEADER_PUBLIC_KEY,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, InstructionBox, Json,
+        JsonDeserialize, JsonSerialize, JsonValue, KeyPair, LaneCatalog, LaneLifecycleStatusV1,
+        Level, Log, Metadata, MultisigProposalsQueryRequest, NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
         NORITO_V1_WEBSOCKET_SUBPROTOCOL, NetworkId, NonZeroU64,
         PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES, PinStatusKindV1,
         PipelineTransactionStatusResponse, PreparedOperationBindingV1,
@@ -24328,10 +24344,10 @@ mod tests {
         WireFormatPreference, account_onboarding_test_fixture, apply_fee_quote_intent,
         attach_client_fixture_outputs, blocks_api, canonical_network_request_hash,
         canonical_network_request_message, canonical_network_request_signature_message,
-        canonical_norito_websocket_headers, canonical_request_signature_header_value,
-        canonical_request_witness_header_value, canonical_request_witness_message,
-        canonicalize_uaid_literal, capabilities_body_with, checked_random_keypair,
-        client_fixture_network_output, compatible_capabilities_body,
+        canonical_norito_websocket_headers, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value, canonical_request_witness_header_value,
+        canonical_request_witness_message, canonicalize_uaid_literal, capabilities_body_with,
+        checked_random_keypair, client_fixture_network_output, compatible_capabilities_body,
         decode_account_alias_index_resolution, decode_account_alias_resolution,
         decode_account_aliases_by_account, decode_and_verify_account_onboarding_plan_for_request,
         decode_canonical_prepared_transaction, decode_from_bytes, decode_parameters_for_test,
@@ -25791,6 +25807,26 @@ mod tests {
                     .count(),
                 1,
                 "canonical authentication header {header} must be sent exactly once",
+            );
+        }
+        let public_key_headers: Vec<&str> = snapshot
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if client.account.class() == iroha_data_model::account::AccountClass::SingleKey {
+            let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+                .expect("client signing key has a canonical header value");
+            assert_eq!(
+                public_key_headers,
+                [expected.as_str()],
+                "a single-key request names its signing key exactly once",
+            );
+        } else {
+            assert!(
+                public_key_headers.is_empty(),
+                "a multisig request sends no signing key",
             );
         }
         assert_eq!(

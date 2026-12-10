@@ -11,7 +11,7 @@ use iroha::{
     client::{
         AccountClient, AccountTransactionDraft, Client, FeeQuoteRequest,
         canonical_network_request_signature_message, canonical_request_account_header_value,
-        canonical_request_signature_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
     },
     config::{Config, LoadPath},
     crypto::{Algorithm, KeyPair, PublicKey, Signature},
@@ -73,6 +73,10 @@ async fn capture_world(config: &Config, height: u64, path: &Path, carrier: bool)
         .header(
             "x-iroha-signature",
             canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(config.key_pair.public_key())?,
         )
         .header("x-iroha-timestamp-ms", now.to_string())
         .header("x-iroha-nonce", nonce)

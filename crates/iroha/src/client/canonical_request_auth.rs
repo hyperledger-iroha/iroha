@@ -330,6 +330,27 @@ fn encode_bounded_canonical_base64_value(
     String::from_utf8(encoded).map_err(|_| eyre!("canonical base64 for {context} is not UTF-8"))
 }
 
+/// Encode a single-key signer for the canonical V1 `X-Iroha-Public-Key`
+/// header: strict padded base64 of the algorithm's canonical public-key bytes
+/// without the algorithm tag (`specs/account_id_commitment.md` section 6.3).
+///
+/// The value is at most 11,012 characters, the base64 length of
+/// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`].
+///
+/// # Errors
+/// Returns an error for a key that cannot expose its payload, a payload above
+/// that bound, or when the exact base64 destination cannot be allocated.
+pub fn canonical_request_public_key_header_value(public_key: &PublicKey) -> Result<String> {
+    let (_, payload) = public_key
+        .try_to_bytes()
+        .wrap_err("canonical request public key is malformed")?;
+    encode_bounded_canonical_base64_value(
+        payload,
+        iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
+        "canonical request public key",
+    )
+}
+
 /// Encode a checked detached signature for a canonical V1 request header.
 ///
 /// # Errors
