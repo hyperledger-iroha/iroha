@@ -457,7 +457,10 @@ MODELS = {
         "message": ("pub fn load_count(", "pub(crate) fn header_defect("),
     },
     "Sumeragi.LoadAttestation": {
-        "message": ("pub fn load_count(", "pub fn load_preimage("),
+        "message": (
+            "pub fn load_count(", "pub fn load_preimage(", "pub fn load_in_window(",
+            "pub fn load_outside_window(",
+        ),
         "pacemaker": ("pub fn extend_run(", "pub fn run_since("),
         "preimage": ("pub fn load_preimage(",),
         "machine/mod": ("fn sample_load(", "fn extend_run("),

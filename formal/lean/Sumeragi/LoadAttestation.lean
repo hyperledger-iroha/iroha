@@ -8,8 +8,10 @@ every view `s ≤ y ≤ w`, signed as `load_preimage(h, w, s)` and aggregated in
 signature. For a failed view slot `x` with leader `m = L(h, x)`, an entry *sets the bit* of `m`
 when its run `[s, w]` contains a view `y ≡ x (mod a_h)` (`run_covers`, `runCovers_iff` below);
 such a view is led by `m`. A fresh header justified by `TC(v−1)` names `m` exactly when at least
-`threshold` of the TC's `q` entries set that bit. Faulty signers attest any run; honest signers
-attest exactly the run they sampled. The aggregator of the TC chooses which `q` of the
+`threshold` of the TC's `q` entries set that bit. Faulty signers attest any run inside the load
+window; honest signers attest the run they sampled, clamped to its last `LOAD_WINDOW = 64` views
+(`pacemaker::run_since`, `runSince` below). Verification refuses a start outside
+`[w − 63, w]` before any signature check (`message::load_in_window`, `loadInWindow`). The aggregator of the TC chooses which `q` of the
 timeouts it holds to carry, but cannot strip or alter an attestation: it is part of the
 signer's one signature.
 
@@ -27,7 +29,13 @@ slot. Its bounds therefore hold for the run encoding unchanged.
   at `n = 4, f = 1` two executions produce the same certificate entries. So requirement (b) as
   stated for `f + 1` holders cannot hold together with (a).
 * `runCovers_iff`: the arithmetic of `message::run_covers` (over `Nat`; the Rust `checked_add`
-  overflow case is `> view` as well) is exactly "the run contains a view congruent to `x`". -/
+  overflow case is `> view` as well) is exactly "the run contains a view congruent to `x`".
+* The load window: `runSince_inWindow`, an honest attestation is never refused by the window
+  check, so the window costs an honest signer nothing; `runSince_truthful`, the clamped run
+  covers only slots the sampled run covers, so the per-slot scenario above (with `holders` the
+  honest members whose attested run covers the slot) holds unchanged; `runSince_keeps_slots`,
+  for a rotation period `a ≤ 64` the clamp drops no slot the sampled run covers, so it changes a
+  naming verdict only when more than 64 members rotate (never in the first release, `n ≤ 31`). -/
 namespace Sumeragi.LoadAttestation
 
 /-- One failed view's attestations as committed data sees them, and the hidden facts. -/
@@ -254,5 +262,89 @@ theorem runCovers_iff (since view x a : Nat) (positive : 0 < a) :
 theorem runCovers_false_of_late (since view x a : Nat) (late : view < since) :
     runCovers since view x a = false := by
   simp [runCovers, late]
+
+/-! ## The load window -/
+
+/-- `message::load_in_window(since, view)` over `Nat`, with `window = LOAD_WINDOW`:
+`view − (window − 1) ≤ since ≤ view`. -/
+def loadInWindow (window since view : Nat) : Bool :=
+  decide (since ≤ view ∧ view - since < window)
+
+/-- `message::load_outside_window(since, view)`: no attestation is never outside. Both
+`verify_timeout_signature` and `verify_tc_inner` refuse an entry for which this holds
+(`CertError::HqAboveView`) before any signature check. -/
+def loadOutsideWindow (window : Nat) (since : Option Nat) (view : Nat) : Bool :=
+  match since with
+  | some s => !loadInWindow window s view
+  | none => false
+
+/-- `pacemaker::run_since(run, height, w)` over `Nat`: the run `(h, since, last)` reaches `w` at
+`height`, and its start is clamped to the last `window` views (`w.saturating_sub(window − 1)`
+is truncated subtraction). -/
+def runSince (window : Nat) (run : Option (Nat × Nat × Nat)) (height w : Nat) : Option Nat :=
+  match run with
+  | some (h, since, last) =>
+    if h = height ∧ last = w then some (max since (w - (window - 1))) else none
+  | none => none
+
+theorem runSince_some {window height w s : Nat} {run : Option (Nat × Nat × Nat)}
+    (some_ : runSince window run height w = some s) :
+    ∃ since, run = some (height, since, w) ∧ s = max since (w - (window - 1)) := by
+  cases run with
+  | none => simp [runSince] at some_
+  | some r =>
+    obtain ⟨h, since, last⟩ := r
+    simp only [runSince] at some_
+    split at some_
+    · rename_i c
+      obtain ⟨rfl, rfl⟩ := c
+      exact ⟨since, rfl, (Option.some.inj some_).symm⟩
+    · cases some_
+
+/-- **An honest attestation passes the window check.** A run never starts after its last view
+(`extend_run` starts it at the view it samples and only extends it), so the clamped start lies
+in `[w − (window − 1), w]`. -/
+theorem runSince_inWindow {window height w s : Nat} {run : Option (Nat × Nat × Nat)}
+    (positive : 0 < window)
+    (ordered : ∀ h since last, run = some (h, since, last) → since ≤ last)
+    (some_ : runSince window run height w = some s) :
+    loadInWindow window s w = true ∧ loadOutsideWindow window (some s) w = false := by
+  obtain ⟨since, hrun, rfl⟩ := runSince_some some_
+  have le := ordered _ _ _ hrun
+  have inside : loadInWindow window (max since (w - (window - 1))) w = true := by
+    unfold loadInWindow
+    simp only [decide_eq_true_eq]
+    constructor <;> omega
+  exact ⟨inside, by simp [loadOutsideWindow, inside]⟩
+
+/-- **The clamp never claims load the signer did not sample**: a run starting later covers only
+slots that the run from `since` covers. -/
+theorem runSince_truthful (since start view x a : Nat) (later : since ≤ start)
+    (covers : runCovers start view x a = true) : runCovers since view x a = true := by
+  rcases Nat.eq_zero_or_pos a with zero | positive
+  · simp [runCovers, zero] at covers
+  · obtain ⟨y, low, high, congruent⟩ := (runCovers_iff start view x a positive).mp covers
+    exact (runCovers_iff since view x a positive).mpr ⟨y, by omega, high, congruent⟩
+
+/-- **For a rotation period of at most `window` views, the clamp keeps every slot**: the run
+from `since` covers `x` exactly when the clamped run does. -/
+theorem runSince_keeps_slots (window since view x a : Nat) (positive : 0 < a)
+    (short : a ≤ window) :
+    runCovers (max since (view - (window - 1))) view x a = runCovers since view x a := by
+  apply Bool.eq_iff_iff.mpr
+  constructor
+  · exact runSince_truthful since _ view x a (Nat.le_max_left _ _)
+  · intro covers
+    by_cases kept : view - (window - 1) ≤ since
+    · rwa [Nat.max_eq_left kept]
+    · -- The clamp moved the start to `view − (window − 1)`; the window holds `window ≥ a`
+      -- consecutive views, so the first view of residue `x mod a` in it is at most `view`.
+      rw [Nat.max_eq_right (by omega)]
+      obtain ⟨y, low, high, _⟩ := (runCovers_iff since view x a positive).mp covers
+      have hu : (x % a + (a - (view - (window - 1)) % a)) % a < a := Nat.mod_lt _ positive
+      unfold runCovers
+      have notc : ¬(view < view - (window - 1) ∨ a = 0) := by omega
+      simp only [notc, if_false, decide_eq_true_eq]
+      omega
 
 end Sumeragi.LoadAttestation

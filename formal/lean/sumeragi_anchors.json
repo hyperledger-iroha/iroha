@@ -1151,14 +1151,16 @@
     "crates/iroha_sumeragi/src/pacemaker.rs::fn view_timeout(t_base:": "56caf73069dc02c1619ad8975994b22f7a9d6ef3e93b085d6c6ef6d9991e313c"
   },
   "Sumeragi.LoadAttestation": {
-    "crates/iroha_sumeragi/src/crypto.rs::fn verify_tc_inner(": "2a656326da4c5fadbd03386bd8048c96d1d6f16d6d1fcf79c2d9caa497c3172c",
+    "crates/iroha_sumeragi/src/crypto.rs::fn verify_tc_inner(": "d516ab9672e649009520cdb55a055690772aa64273aca0c62d01221a10edbe02",
     "crates/iroha_sumeragi/src/machine/mod.rs::fn extend_run(": "d67e12c1d12297ae42a65590a02147a8512cdfccfafdc5e53ac7432019c489e2",
     "crates/iroha_sumeragi/src/machine/mod.rs::fn sample_load(": "cbdf59467062ed2fd24b34fc80f194abf9cbe564081c3f84459751f508e91f2e",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn attest_load(": "7b2f93e87b0aad8909a27928146e989af92798f544696a7e1ecd5b4c734ad6a0",
     "crates/iroha_sumeragi/src/message.rs::pub fn load_count(": "8cba8fbfa74f529e4d52ee44d491a57c03f603cb1a33e72bd4db1f3c248e2a6b",
+    "crates/iroha_sumeragi/src/message.rs::pub fn load_in_window(": "bcad876653a3677f4318d7f56a282ec8aab24e0c6bc9d6a963631a10334084bf",
+    "crates/iroha_sumeragi/src/message.rs::pub fn load_outside_window(": "58604e1a2f03d737a6dbe7a9d7884959db2087be299a3e93ce3d5ae80ee7ec50",
     "crates/iroha_sumeragi/src/message.rs::pub fn load_preimage(": "ffb8950411bc57f9c71d4ee01a916cb45a6df3a7cb6e97fb721709b324aa180d",
     "crates/iroha_sumeragi/src/pacemaker.rs::pub fn extend_run(": "f9293e8d943d843b9e536e511855e4200670f632a3befb33a8b36eedb82d4cd7",
-    "crates/iroha_sumeragi/src/pacemaker.rs::pub fn run_since(": "e08a6b3368cd9e12f2dca18ae5ae707559390172c7984f06d3ea1a2219a2a3a7",
+    "crates/iroha_sumeragi/src/pacemaker.rs::pub fn run_since(": "184ca3a98f4314547b1e3b0da165d42a8063d482681d29c85657ad9631238d40",
     "crates/iroha_sumeragi/src/preimage.rs::pub fn load_preimage(": "1dfa7d6173eb68455e4976a2204b89bea52b09bcf2b05a81f5ba74e851b9da27"
   },
   "Sumeragi.NativeNoticeOrigin": {
