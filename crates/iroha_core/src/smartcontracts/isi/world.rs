@@ -14282,16 +14282,29 @@ pub mod isi {
             persist_finalized_standalone_election_v1(id, st, self.tally(), state_transaction)
         }
     }
+    /// Whether the manifest signer may act for `authority`: a single-key authority is compared as
+    /// `AccountId::new(signer) == authority`, and a multisig authority's members come from its
+    /// controller (`StateTransaction::authority_controller`); a protocol authority or a multisig
+    /// one without a controller has no signer (`specs/account_id_commitment.md` section 7.1).
     fn ensure_manifest_signer_authority(
+        state_transaction: &StateTransaction<'_, '_>,
         authority: &AccountId,
         provenance: &ManifestProvenance,
     ) -> Result<(), InstructionExecutionError> {
-        let signer_allowed = match authority.controller() {
-            AccountController::Single(signatory) => signatory == &provenance.signer,
-            AccountController::Multisig(policy) => policy
-                .members()
-                .iter()
-                .any(|member| member.public_key() == &provenance.signer),
+        let signer_allowed = match authority.class() {
+            iroha_data_model::account::AccountClass::SingleKey => {
+                authority.bind_signer_key(&provenance.signer).is_ok()
+            }
+            iroha_data_model::account::AccountClass::Multisig
+            | iroha_data_model::account::AccountClass::Protocol => state_transaction
+                .authority_controller(authority)
+                .and_then(AccountController::multisig_policy)
+                .is_some_and(|policy| {
+                    policy
+                        .members()
+                        .iter()
+                        .any(|member| member.public_key() == &provenance.signer)
+                }),
         };
         if !signer_allowed {
             return Err(InstructionExecutionError::InvalidParameter(
@@ -14337,7 +14350,7 @@ pub mod isi {
             }
             let budget = state_transaction.execution_budget();
             let provenance = ensure_c10_manifest_signature(&manifest, state_transaction)?;
-            ensure_manifest_signer_authority(authority, provenance)?;
+            ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
             let bytes = state_transaction
                 .world
                 .contract_code
@@ -14446,7 +14459,7 @@ pub mod isi {
                 &state_transaction.world,
                 &state_transaction.execution_budget(),
             )?;
-            ensure_manifest_signer_authority(authority, provenance)?;
+            ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
             let _code_bytes = verify_registered_contract_artifact_for_manifest(
                 &state_transaction.world,
                 &state_transaction.execution_budget(),

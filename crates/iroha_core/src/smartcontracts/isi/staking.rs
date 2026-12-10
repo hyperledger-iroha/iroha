@@ -3317,9 +3317,7 @@ fn ensure_peer_binding_authority(
     authority: &AccountId,
     peer: &PeerId,
 ) -> Result<(), Error> {
-    if authority
-        .try_signatory()
-        .is_some_and(|key| key == peer.public_key())
+    if authority.bind_signer_key(peer.public_key()).is_ok()
         || super::world::isi::has_exact_permission(
             &state_transaction.world,
             authority,

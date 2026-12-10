@@ -831,6 +831,26 @@ fn verify_defi_oracle_signature(
         .verify(public_key, &attestation.oracle_payload)
         .map_err(|err| signature_err(format!("invalid DeFi oracle signature: {err}")))
 }
+/// The DeFi attestation signer key once it binds the single-key `provider` as
+/// `AccountId::new(signer) == provider`; no key is read from the provider ID
+/// (`specs/account_id_commitment.md` section 6.2).
+fn defi_oracle_provider_signer(
+    provider: &AccountId,
+    signer_public_key: &[u8],
+) -> Result<PublicKey, Error> {
+    if provider.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(signature_err(
+            "DeFi oracle providers must use single-signature controllers",
+        ));
+    }
+    let public_key = parse_defi_oracle_signer_public_key(signer_public_key)?;
+    if provider.bind_signer_key(&public_key).is_err() {
+        return Err(signature_err(
+            "DeFi oracle signer must match provider account controller",
+        ));
+    }
+    Ok(public_key)
+}
 fn parse_defi_oracle_signer_public_key(signer_public_key: &[u8]) -> Result<PublicKey, Error> {
     PublicKey::from_bytes(Algorithm::Ed25519, signer_public_key)
         .map_err(|err| signature_err(format!("invalid DeFi signer public key: {err}")))
@@ -1055,6 +1075,40 @@ mod tests {
         assert!(
             message.contains("signature payload must not be empty or all zero"),
             "unexpected error message: {message}"
+        );
+    }
+    #[test]
+    fn defi_oracle_signer_binds_a_single_key_provider() {
+        let keypair = checked_ed25519_keypair();
+        let other = KeyPair::try_from_seed(vec![0x5a; 32], iroha_crypto::Algorithm::Ed25519)
+            .expect("fixture key");
+        let provider = AccountId::new(keypair.public_key().clone());
+        let bytes = |pair: &KeyPair| pair.public_key().to_bytes().1.to_vec();
+        assert_eq!(
+            defi_oracle_provider_signer(&provider, &bytes(&keypair)).expect("bound signer"),
+            *keypair.public_key()
+        );
+        let message = |result: Result<PublicKey, Error>| match result {
+            Err(Error::InvalidParameter(InvalidParameterError::SmartContract(message))) => message,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_eq!(
+            message(defi_oracle_provider_signer(&provider, &bytes(&other))),
+            "DeFi oracle signer must match provider account controller"
+        );
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(
+            message(defi_oracle_provider_signer(&multisig, &bytes(&keypair))),
+            "DeFi oracle providers must use single-signature controllers"
         );
     }
     #[test]
@@ -1361,15 +1415,7 @@ impl Execute for SubmitDefiOracleAttestation {
                 "DeFi oracle attestation currently requires Ed25519 scheme 1",
             ));
         }
-        let provider_signatory = provider.controller().single_signatory().ok_or_else(|| {
-            signature_err("DeFi oracle providers must use single-signature controllers")
-        })?;
-        let public_key = parse_defi_oracle_signer_public_key(&attestation.signer_public_key)?;
-        if &public_key != provider_signatory {
-            return Err(signature_err(
-                "DeFi oracle signer must match provider account controller",
-            ));
-        }
+        let public_key = defi_oracle_provider_signer(provider, &attestation.signer_public_key)?;
         verify_defi_oracle_signature(&public_key, &attestation)?;
         let payload = validate_defi_payload_shape(&attestation)?;
         validate_defi_sources(&state_transaction.world, &attestation, &payload, provider)?;

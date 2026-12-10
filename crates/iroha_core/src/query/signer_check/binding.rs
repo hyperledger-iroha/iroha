@@ -250,10 +250,7 @@ pub fn bind_signed_check_v1<P, E: From<Error>>(
         let hash = HashOf::try_new(signed.payload())?;
         iroha_crypto::verify_signature_borrowed(
             &signed.signature().0,
-            signed
-                .authority()
-                .try_signatory()
-                .ok_or(Error::Transaction)?,
+            &super::native_signer_key(signed)?,
             hash.as_ref(),
         )
         .map_err(|_| Error::Transaction)?;

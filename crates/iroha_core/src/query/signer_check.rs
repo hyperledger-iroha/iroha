@@ -397,14 +397,23 @@ pub fn validate_account_transaction_envelope_v1(payload: &TransactionPayload) ->
 
 /// The first-release native profile has one Ed25519 account and no algorithm fallback.
 pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> {
-    if authority
-        .try_signatory()
-        .and_then(|key| key.try_algorithm().ok())
-        != Some(Algorithm::Ed25519)
-    {
+    if authority.single_key_algorithm() != Ok(Algorithm::Ed25519) {
         return Err(Error::Transaction);
     }
     Ok(())
+}
+
+/// The signer key of a native signed transaction: its single-key authority witness, which must
+/// bind the authority (`specs/account_id_commitment.md` section 5.2). No key is read from the
+/// authority ID.
+pub(crate) fn native_signer_key(
+    signed: &SignedTransaction,
+) -> Result<iroha_crypto::PublicKey, Error> {
+    let witness = signed.authority_witness();
+    if !witness.binds(signed.authority()) {
+        return Err(Error::Transaction);
+    }
+    witness.single_public_key().map_err(|_| Error::Transaction)
 }
 
 /// Retain the exact native External frame without cloning the borrowed signed graph.
@@ -468,10 +477,7 @@ fn native_signed_entry_frame_within_v1(
     let hash = HashOf::try_new(signed.payload()).map_err(native_codec_attempt_error)?;
     iroha_crypto::verify_signature_borrowed(
         &signed.signature().0,
-        signed
-            .authority()
-            .try_signatory()
-            .ok_or(Error::Transaction)?,
+        &native_signer_key(signed)?,
         hash.as_ref(),
     )
     .map_err(|_| Error::Transaction)?;

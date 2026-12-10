@@ -48,11 +48,7 @@ pub fn capture_pin_outbox_operation_origin(
         || signed.network_id() != Some(state.network_id())
         || signed.payload().attachments.is_some()
         || signed.multisig_signatures().is_some()
-        || signed
-            .authority()
-            .try_signatory()
-            .and_then(|key| key.try_algorithm().ok())
-            != Some(Algorithm::Ed25519)
+        || signed.authority().single_key_algorithm() != Ok(Algorithm::Ed25519)
     {
         return Ok(None);
     }
@@ -86,12 +82,18 @@ pub fn capture_pin_outbox_operation_origin(
         HashOf::try_new(signed.payload()).map_err(|error| origin_codec_error(state, error))?;
     // Reuse exactly the borrowed Ed25519 admission relation and original typed payload prehash.
     // The primitive retains only fixed semantic parser/signature errors, never resource failures.
-    let Some(signatory) = signed.authority().try_signatory() else {
+    // The signer key is the authority's bound single-key witness (`specs/account_id_commitment.md`
+    // section 5.2), decoded once here where the key embedded in the authority was borrowed.
+    let witness = signed.authority_witness();
+    if !witness.binds(signed.authority()) {
+        return Ok(None);
+    }
+    let Ok(signatory) = witness.single_public_key() else {
         return Ok(None);
     };
     if iroha_crypto::verify_signature_borrowed(
         &signed.signature().0,
-        signatory,
+        &signatory,
         payload_hash.as_ref(),
     )
     .is_err()

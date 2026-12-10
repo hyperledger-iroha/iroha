@@ -176,8 +176,8 @@ fn validate_context_and_signer_v1(
         || context.network_id.as_bytes() != &context.genesis_hash
         || context
             .authority
-            .try_signatory()
-            .is_none_or(|expected| expected != &PublicKey::from(private_key.clone()))
+            .bind_signer_key(&PublicKey::from(private_key.clone()))
+            .is_err()
     {
         return Err(evidence_error());
     }
