@@ -8,9 +8,9 @@ library only.
 
 TODO(account-id cutover): nothing uses this module yet and the package does not
 export it. ``_account_id`` still admits the embedded-controller layout through
-the native owner; the coordinated cutover (native bridge ABI 34) moves account
-IDs to ``AccountIdBytes`` and adopts the section 2.3 text rules (resource bound,
-numeric sentinel readings) in the single codec.
+the native owner, with its greedy numeric sentinel and no resource bound; the
+coordinated cutover (native bridge ABI 34) moves account IDs to
+``AccountIdBytes`` and its section 2.4 text rules in the single codec.
 """
 from __future__ import annotations
 
@@ -18,12 +18,14 @@ import hashlib
 from dataclasses import dataclass
 from enum import IntEnum
 from functools import total_ordering
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple, cast
 
 ACCOUNT_ID_LENGTH = 50
 DIGEST_LENGTH = 48
 MULTISIG_POLICY_VERSION = 1
 PERSONALIZATION = b"iroha:acct:id:v1"
+# The most symbols an I105 payload (the text after its sentinel) may have (section 2.4).
+MAX_I105_PAYLOAD_SYMBOLS = 16_384
 
 _NORM_VERSION = 2
 _MAX_U16 = 0xFFFF
@@ -302,47 +304,45 @@ class AccountIdBytes:
         return cls(bytes.fromhex(digits))
 
     @classmethod
-    def from_i105(
-        cls, literal: str, expected_discriminant: Optional[int] = None
-    ) -> "AccountIdBytes":
-        """Parse an I105 literal, then the bytes (section 2.3).
+    def from_i105(cls, literal: str) -> Tuple[int, "AccountIdBytes"]:
+        """Parse an I105 literal under the chain sentinel it carries (section 2.4).
 
-        The literal must be the canonical spelling of the ID. Sentinels are read
-        as ``_account_id.parse_i105_sentinel_and_payload`` reads them (``sora``,
-        ``test``, ``dev``, ``n<decimal>`` read greedily). With
-        ``expected_discriminant``, a literal of another chain is refused with
-        ``ERR_UNEXPECTED_NETWORK_PREFIX``.
+        Returns the chain discriminant and the ID. A numeric sentinel
+        (``n<decimal>``) is read with each canonical sentinel of one to five
+        digits. Every reading whose payload is no longer than an ID literal's (66
+        symbols) is converted to bytes; of the longer readings only the first
+        that passes the alphabet and length checks is. Two readings that both
+        give an ID are refused with ``ERR_UNSUPPORTED_ADDRESS_FORMAT``.
+
+        Errors: the text errors of section 2.4 (resource bound, alphabet,
+        length, checksum, sentinel) or the parser's errors for the decoded
+        bytes. For a numeric sentinel, the first parser error of a converted
+        reading, else the first reading's text error.
         """
 
         if not isinstance(literal, str):
             raise TypeError("I105 literal must be a string")
-        if expected_discriminant is not None:
-            _require_discriminant(expected_discriminant)
-        split = _split_sentinel(literal)
-        if split is None:
-            raise AccountIdCommitmentError("ERR_MISSING_I105_SENTINEL", "I105 literal has no sentinel")
-        discriminant, payload = split
-        if expected_discriminant is not None and expected_discriminant != discriminant:
+        return _decode_i105(literal, None)
+
+    @classmethod
+    def from_i105_for_discriminant(cls, literal: str, expected: int) -> "AccountIdBytes":
+        """Parse an I105 literal that must carry the sentinel of ``expected``.
+
+        As :meth:`from_i105`, except that for a numeric sentinel the reading
+        under ``expected``, when the literal carries it, is the one long reading
+        converted, and its text error is reported first. A valid literal of
+        another chain is refused with ``ERR_UNEXPECTED_NETWORK_PREFIX``; the
+        prefix is compared only after the literal decodes.
+        """
+
+        if not isinstance(literal, str):
+            raise TypeError("I105 literal must be a string")
+        _require_discriminant(expected)
+        found, account_id = _decode_i105(literal, expected)
+        if found != expected:
             raise AccountIdCommitmentError(
                 "ERR_UNEXPECTED_NETWORK_PREFIX",
-                f"expected chain discriminant {expected_discriminant}, found {discriminant}",
-            )
-        digits = []
-        for symbol in payload:
-            digit = _SYMBOL_INDEX.get(symbol)
-            if digit is None:
-                raise AccountIdCommitmentError("ERR_INVALID_I105_CHAR", f"invalid I105 symbol {symbol!r}")
-            digits.append(digit)
-        if len(digits) <= _CHECKSUM_LENGTH:
-            raise AccountIdCommitmentError("ERR_I105_TOO_SHORT", "I105 literal is too short")
-        data = _bytes_of_base105(digits[:-_CHECKSUM_LENGTH])
-        if _checksum(data) != digits[-_CHECKSUM_LENGTH:]:
-            raise AccountIdCommitmentError("ERR_CHECKSUM_MISMATCH", "I105 checksum mismatch")
-        account_id = cls(data)
-        if account_id.to_i105(discriminant) != literal:
-            raise AccountIdCommitmentError(
-                "ERR_UNSUPPORTED_ADDRESS_FORMAT",
-                "I105 literal is not the canonical spelling of its account ID",
+                f"expected chain discriminant {expected}, found {found}",
             )
         return account_id
 
@@ -485,30 +485,179 @@ _SYMBOLS: Tuple[str, ...] = tuple(
 _BASE = len(_SYMBOLS)
 _SYMBOL_INDEX = {symbol: index for index, symbol in enumerate(_SYMBOLS)}
 _NAMED_SENTINELS: Tuple[Tuple[str, int], ...] = (("sora", 0x02F1), ("test", 0x0171), ("dev", 0x0000))
+_NUMERIC_SENTINEL_PREFIX = "n"
+_MAX_NUMERIC_SENTINEL_DIGITS = 5
+# The longest payload of an ID literal: 60 digits of a protocol ID and the checksum.
+_LONGEST_ID_PAYLOAD_SYMBOLS = 60 + _CHECKSUM_LENGTH
 
 
 def _sentinel_of(discriminant: int) -> str:
     for name, value in _NAMED_SENTINELS:
         if value == discriminant:
             return name
-    return f"n{discriminant}"
+    return f"{_NUMERIC_SENTINEL_PREFIX}{discriminant}"
 
 
-def _split_sentinel(literal: str) -> Optional[Tuple[int, str]]:
+def _check_payload(payload: str) -> int:
+    """The section 2.4 checks that need no base conversion, in order: the resource
+    bound, the alphabet and the minimum length. Returns the symbol count."""
+
+    symbols = len(payload)
+    if symbols > MAX_I105_PAYLOAD_SYMBOLS:
+        raise AccountIdCommitmentError(
+            "ERR_DECODE_RESOURCE_LIMIT",
+            f"I105 payload has {symbols} symbols, more than {MAX_I105_PAYLOAD_SYMBOLS}",
+        )
+    for symbol in payload:
+        if symbol not in _SYMBOL_INDEX:
+            raise AccountIdCommitmentError("ERR_INVALID_I105_CHAR", f"invalid I105 symbol {symbol!r}")
+    if symbols <= _CHECKSUM_LENGTH:
+        raise AccountIdCommitmentError("ERR_I105_TOO_SHORT", "I105 literal is too short")
+    return symbols
+
+
+def _decode_payload(payload: str) -> bytes:
+    """Bytes of an I105 payload (digits, then checksum) whose checksum matches.
+
+    The parser has not run on them yet."""
+
+    _check_payload(payload)
+    digits = [_SYMBOL_INDEX[symbol] for symbol in payload]
+    data = _bytes_of_base105(digits[:-_CHECKSUM_LENGTH])
+    if _checksum(data) != digits[-_CHECKSUM_LENGTH:]:
+        raise AccountIdCommitmentError("ERR_CHECKSUM_MISMATCH", "I105 checksum mismatch")
+    return data
+
+
+def _decode_i105(literal: str, expected: Optional[int]) -> Tuple[int, AccountIdBytes]:
+    """Section 2.4 decoding. For a numeric sentinel, ``expected`` selects the reading
+    that is converted and reported first."""
+
     for name, discriminant in _NAMED_SENTINELS:
         if literal.startswith(name):
-            return discriminant, literal[len(name) :]
-    if not literal.startswith("n"):
+            return discriminant, AccountIdBytes(_decode_payload(literal[len(name) :]))
+    if not literal.startswith(_NUMERIC_SENTINEL_PREFIX):
+        raise AccountIdCommitmentError("ERR_MISSING_I105_SENTINEL", "I105 literal has no sentinel")
+    return _decode_numeric_i105(literal[len(_NUMERIC_SENTINEL_PREFIX) :], expected)
+
+
+# What one reading of a numeric-sentinel literal gives: ("id", AccountIdBytes), or why
+# none: ("refused", error) when the parser refuses the decoded bytes, ("undecodable",
+# error) when the payload does not decode, ("unread", None) for a payload longer than
+# any ID literal's that was not converted.
+_Reading = Tuple[str, object]
+
+
+def _numeric_sentinel(rest: str, digits: int) -> Optional[Tuple[int, str]]:
+    """A canonical numeric sentinel of ``digits`` decimal digits at the start of
+    ``rest`` (the text after ``n``), and the payload after it."""
+
+    text = rest[:digits]
+    if len(text) != digits or any(digit not in "0123456789" for digit in text):
         return None
-    index = 1
-    while index < len(literal) and "0" <= literal[index] <= "9":
-        index += 1
-    if index == 1:
+    discriminant = int(text)
+    # A leading zero, or a named chain spelled as a number, is not canonical.
+    if discriminant > _MAX_U16 or _sentinel_of(discriminant) != _NUMERIC_SENTINEL_PREFIX + text:
         return None
-    discriminant = int(literal[1:index])
-    if discriminant > _MAX_U16:
-        return None
-    return discriminant, literal[index:]
+    return discriminant, rest[digits:]
+
+
+def _decode_numeric_i105(rest: str, expected: Optional[int]) -> Tuple[int, AccountIdBytes]:
+    """Read ``rest`` under each canonical sentinel of one to five digits (shortest
+    first, so longest payload first) and resolve the readings.
+
+    The resource bound is checked on every reading before any conversion. Each
+    payload no longer than an ID literal's is converted. Of the longer ones only one
+    is: the reading under ``expected`` when there is one, otherwise the first that
+    passes the alphabet and length checks.
+    """
+
+    candidates = [
+        _numeric_sentinel(rest, digits) for digits in range(1, _MAX_NUMERIC_SENTINEL_DIGITS + 1)
+    ]
+    checks: List[object] = []
+    for candidate in candidates:
+        if candidate is None:
+            checks.append(None)
+            continue
+        try:
+            checks.append(_check_payload(candidate[1]))
+        except AccountIdCommitmentError as error:
+            checks.append(error)
+    for check in checks:
+        if isinstance(check, AccountIdCommitmentError) and check.code == "ERR_DECODE_RESOURCE_LIMIT":
+            raise check
+
+    def long(index: int) -> bool:
+        check = checks[index]
+        return isinstance(check, int) and check > _LONGEST_ID_PAYLOAD_SYMBOLS
+
+    indices = range(_MAX_NUMERIC_SENTINEL_DIGITS)
+    preferred = next(
+        (index for index, candidate in enumerate(candidates) if candidate and candidate[0] == expected),
+        None,
+    )
+    if preferred is not None and long(preferred):
+        converted_long: Optional[int] = preferred
+    else:
+        converted_long = next((index for index in indices if long(index)), None)
+
+    readings: List[Optional[Tuple[int, _Reading]]] = []
+    for index, candidate in enumerate(candidates):
+        if candidate is None:
+            readings.append(None)
+            continue
+        discriminant, payload = candidate
+        check = checks[index]
+        reading: _Reading
+        if isinstance(check, AccountIdCommitmentError):
+            reading = ("undecodable", check)
+        elif long(index) and index != converted_long:
+            reading = ("unread", None)
+        else:
+            try:
+                data = _decode_payload(payload)
+            except AccountIdCommitmentError as error:
+                reading = ("undecodable", error)
+            else:
+                try:
+                    reading = ("id", AccountIdBytes(data))
+                except AccountIdCommitmentError as error:
+                    reading = ("refused", error)
+        readings.append((discriminant, reading))
+    return _resolve_numeric_readings(readings, expected)
+
+
+def _resolve_numeric_readings(
+    readings: Sequence[Optional[Tuple[int, _Reading]]], expected: Optional[int]
+) -> Tuple[int, AccountIdBytes]:
+    """The result of a numeric-sentinel literal's readings, shortest sentinel first:
+    its one ID; two IDs are ambiguous; otherwise the text error of the reading under
+    ``expected``, the first parser error, the first text error."""
+
+    present = [reading for reading in readings if reading is not None]
+    decoded: Optional[Tuple[int, AccountIdBytes]] = None
+    for discriminant, (kind, value) in present:
+        if kind == "id":
+            if decoded is not None:
+                raise AccountIdCommitmentError(
+                    "ERR_UNSUPPORTED_ADDRESS_FORMAT", "I105 literal reads as an ID under two sentinels"
+                )
+            decoded = (discriminant, cast(AccountIdBytes, value))
+    if decoded is not None:
+        return decoded
+    preferred = next((reading for discriminant, reading in present if discriminant == expected), None)
+    if preferred is not None and preferred[0] == "undecodable":
+        raise _reading_error(preferred)
+    for kind in ("refused", "undecodable"):
+        for _, reading in present:
+            if reading[0] == kind:
+                raise _reading_error(reading)
+    raise AccountIdCommitmentError("ERR_MISSING_I105_SENTINEL", "I105 literal has no sentinel")
+
+
+def _reading_error(reading: _Reading) -> AccountIdCommitmentError:
+    return cast(AccountIdCommitmentError, reading[1])
 
 
 def _base105_digits(data: bytes) -> List[int]:
