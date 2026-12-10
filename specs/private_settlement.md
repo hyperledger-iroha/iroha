@@ -227,7 +227,9 @@ derives the exact fixed-shape delta from the proved statement and an
 authenticated successor root. A second native boundary binds each completed leg
 to its governed audit policy, exact four-validator authority, and retention
 height, then derives every payload/delta content address and one identical
-all-leg provisional manifest. Callers cannot supply those post-proof digests as
+all-leg provisional manifest. The availability-share route requires reserved zero
+certificate digests on every leg. Upload, Prepare, Commit and Prepare registration
+require certificate digests on every leg. Callers cannot supply those post-proof digests as
 trusted values. The Python native worker retains the envelope in a native vault
 addressed by an opaque one-shot handle; Python supplies only the public
 successor root and receives the statement, proof, derived delta, and encrypted

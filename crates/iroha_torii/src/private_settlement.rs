@@ -3713,6 +3713,33 @@ mod tests {
     }
 
     #[test]
+    fn availability_shares_require_provisional_digests_and_later_phases_require_certificates() {
+        use PrivateSettlementManifestStageV1::{Certified, Provisional};
+
+        let mut manifest = abort_carrier_manifest_fixture();
+        assert!(
+            manifest_shape_admissible_v1(&manifest, Certified),
+            "certified manifest"
+        );
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+
+        let reserved = Hash::prehashed([0; Hash::LENGTH]);
+        manifest.legs[0].availability_certificate_digest = reserved;
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+        assert!(!manifest_shape_admissible_v1(&manifest, Certified));
+
+        manifest.legs[1].availability_certificate_digest = reserved;
+        assert!(
+            manifest_shape_admissible_v1(&manifest, Provisional),
+            "provisional manifest"
+        );
+        assert!(!manifest_shape_admissible_v1(&manifest, Certified));
+
+        manifest.legs[0].payload_digest = reserved;
+        assert!(!manifest_shape_admissible_v1(&manifest, Provisional));
+    }
+
+    #[test]
     fn public_receipt_absence_is_pending_and_terminal_state_takes_precedence() {
         let manifest = abort_carrier_manifest_fixture();
         let bundle_id = manifest.bundle_id;
