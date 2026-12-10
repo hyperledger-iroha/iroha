@@ -15,6 +15,13 @@
 // Recapture rule: do not regenerate this snapshot at a later revision. Recapture it with
 // the saved printer at a new series base only if the zero-drift layout control shows a
 // World layout change at that base.
+//
+// The snapshot is the full `to_json` form of the base World, so it holds every member the
+// base had, installed or not. A release addition after the base (the priced private swap
+// tables) is uninstalled under the base selection and absent from the snapshot: the test
+// reads each such member as its empty default and re-encodes the World without it, as a
+// release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
+// §5.5).
 
 const BASE_WORLD: &str =
     include_str!("../../tests/fixtures/private_settlement_rotated_pool_world.json");
@@ -38,6 +45,40 @@ const BASE_SECOND_GOVERNANCE_RECORD: &str = "4e52543000008829e8a5acfad0a4c6796e3
 const BASE_WORLD_ENTRIES: u64 = 808;
 const BASE_WORLD_ROOT: &str = "4d54beb08ed06e4d68d1684da754ac254581902417bb79ec4b767679a71bd369";
 
+/// Read every member the snapshot's selection does not install and the snapshot leaves out
+/// as its empty default, and return those members: the World members added after the base.
+fn omit_members_added_after_the_base(map: &mut SnapshotJsonMap<'_>) -> Vec<&'static str> {
+    let selection: Cell<iroha_data_model::runtime::definition::RootSelectionV1> = map
+        .get("runtime_selection")
+        .expect("the base World holds its selection")
+        .decode_canonical("runtime_selection")
+        .expect("the base selection decodes");
+    let uninstalled = crate::runtime::uninstalled_world_members(selection.view().get())
+        .expect("the base selection resolves");
+    let mut added = Vec::new();
+    for member in uninstalled.members {
+        if !map.contains_key(member) {
+            let default =
+                world_member_default(member).expect("an added member has an empty default");
+            map.omitted.push((member, default));
+            added.push(member);
+        }
+    }
+    added
+}
+
+/// `world` as `to_json` writes it, less the top-level members in `added`.
+fn written_without(world: &World, added: &[&str]) -> String {
+    let encoded = json::to_json(world).expect("re-serialize the restored World");
+    let members = json_object_members(&encoded).expect("the World is one JSON object");
+    let written: Vec<String> = members
+        .iter()
+        .filter(|(key, _)| !added.contains(key))
+        .map(|(key, raw)| format!("\"{key}\":{raw}"))
+        .collect();
+    format!("{{{}}}", written.join(","))
+}
+
 fn hex32(hash: Hash) -> String {
     hex::encode(<[u8; 32]>::from(hash))
 }
@@ -49,11 +90,25 @@ fn frame_hex<T: norito::NoritoSerialize>(value: &T) -> String {
 #[test]
 fn rotated_pool_world_from_base_replays() {
     let ivm = IVM::new(0);
+    let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
+    let mut added = omit_members_added_after_the_base(&mut map);
+    added.sort_unstable();
+    // Name every addition after the base, so a new one is reviewed here.
+    assert_eq!(
+        added,
+        [
+            "priced_settlement_bundles",
+            "private_swap_head_locks",
+            "private_swap_pools",
+            "private_swap_transitions",
+        ],
+        "the World members added after the base"
+    );
     let restored = parse_world(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
-        SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World"),
+        map,
         &IvmSeed {
             ivm: &ivm,
             _marker: PhantomData,
@@ -62,7 +117,7 @@ fn rotated_pool_world_from_base_replays() {
     .map_err(crate::state::deserialize::snapshot_format_error_for_test)
     .expect("the base World restores");
     assert_eq!(
-        json::to_json(&restored).expect("re-serialize the restored World"),
+        written_without(&restored, &added),
         BASE_WORLD,
         "the base World re-encodes byte for byte"
     );
