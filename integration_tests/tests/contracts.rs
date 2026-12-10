@@ -350,9 +350,10 @@ async fn submit_contract_probe_detached(
         iroha_test_samples::ALICE_KEYPAIR.private_key(),
         &signing_message,
     )?;
-    let signed = builder
-        .clone()
-        .build_with_signature(transaction_signature.clone());
+    let signed = builder.clone().try_build_with_signature(
+        transaction_signature.clone(),
+        iroha_test_samples::ALICE_KEYPAIR.public_key(),
+    )?;
     signed.verify_signature()?;
     assert_eq!(signed.payload(), builder.payload());
     assert_eq!(
