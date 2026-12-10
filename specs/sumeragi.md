@@ -372,6 +372,30 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    every entry of `TC(0)` attests view 0. Safety is unaffected, because the attestation enters no
    voting, locking or commit rule. Liveness is unaffected, because `a_h ≥ q`. At most `f_h`
    members are demoted at a time.
+   *Default timing against (G2) (proposal for review, not implemented; re-review finding N8).* At
+   the defaults for `n = 4` (`T_base = 2000`, `build_timeout = 200`, `Δ = 250` ms),
+   `build_timeout + 6Δ = 1700` ms, so (G2) holds only when `E + A < 300` ms. A full 16 MiB body
+   alone needs `16 777 216 · 8 / 10⁸ ≈ 1342` ms at 100 Mbit/s and `≈ 134` ms at 1 Gbit/s, and the
+   chain admits blocks up to `e_max + a_max = 5000` ms of execution and availability. At `n ≈ 20`
+   (`T_base = 3000`) the margin is 1300 ms. So with every member honest, a full block at view 0
+   that misses `T(0)` names its honest leader: under load this is the expected case, not an edge
+   case. Two remedies, with their arithmetic:
+   - *Values.* `T_base ≥ build_timeout + e_max + a_max + 6Δ = 200 + 4000 + 1000 + 1500 = 6700` ms
+     makes (G2) hold for every admissible block, and `Core::new` can check it as it checks the
+     present part. The cost is the timeout of every failed view: a silent leader's view lasts
+     6.7 s at level 0 instead of 2 s (3 s at `n ≈ 20`), and every later level scales with it.
+   - *Rule (recommended).* An honest member attests load for view `v` only if no valid proposal of
+     `v` reached it by `anchor + build_timeout + 2Δ`; a leader that proposed on time is not
+     attested, however long its block takes to travel or execute. (G2) becomes
+     `build_timeout + 3Δ < T(level)` (the proposal leaves within `build_timeout` of the anchor,
+     arrives within `Δ`, plus `Δ` of view-entry skew and `Δ` of margin): `950 < 2000` ms at the
+     defaults, with `E` and `A` out of the condition, so the unchecked part of (G2) disappears.
+     §9.2 still raises `T(level)` after a slow execution or a slow committing view. The cost is
+     that a faulty leader that proposes on time and then withholds its body is not named; (b′)
+     already lets a faulty leader escape naming at every turn through a withheld re-proposed
+     lock, so the bound does not weaken. The rule changes only what an honest member signs: no
+     wire byte and no validity rule changes, because a header's names are checked against the
+     TC's signed entries, not against the signer's view of the proposal.
    The cost is more than a demoted honest leader's slots. When `f` honest members are demoted
    and `f` members are faulty, `a_h = n − f = q`:
    - every set A (the first `q` positions of the order) contains every faulty member;
