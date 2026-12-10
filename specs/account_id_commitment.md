@@ -1810,6 +1810,20 @@ runs it and also recomputes every vector with Appendix A. The independent review
 recomputed the first revision's vectors with its own program and found them
 correct.
 
+The QR code of each literal is pinned as well (section 8).
+`fixtures/account/id_commitment_qr_vectors.json` holds the symbol that the
+in-tree encoder renders at level M for every literal below, under both
+sentinels. `account_id_qr_vectors_match_the_fixture` in
+`crates/iroha_torii_shared/src/qr.rs` writes and checks it, and requires each
+symbol's version to equal the one stated here; regenerate it with
+`IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` when the vectors change.
+`scripts/account_qr_roundtrip.py`, a standard-library reader that shares no code
+with the encoder, decodes each symbol back to the exact UTF-8 bytes of its
+literal (`pytests/scripts/account_qr_roundtrip_test.py`). The same program
+checks a running node: `--torii URL --account LITERAL` fetches
+`GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
+version and the level with the response.
+
 Before producing these the generator reproduced the 31 retired-layout
 encodings of `fixtures/account/address_vectors.json` and
 `fixtures/account/multisig_wire_v1.json` (21 I105 literals and 10 controller

@@ -705,6 +705,10 @@ fn bit(value: u32, index: usize) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use norito::json::{Map, Value};
+
     use super::*;
     #[test]
     fn encodes_basic_payload() {
@@ -727,5 +731,143 @@ mod tests {
         let payload = vec![0u8; 4_000];
         let err = QrCode::with_error_correction_level(&payload, EcLevel::H).expect_err("too big");
         assert!(matches!(err, QrError::DataTooLong { .. }));
+    }
+
+    fn account_fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/account")
+            .join(name)
+    }
+
+    fn object(pairs: Vec<(&str, Value)>) -> Value {
+        let mut map = Map::new();
+        for (key, value) in pairs {
+            map.insert(key.to_owned(), value);
+        }
+        Value::Object(map)
+    }
+
+    /// The symbol's rows from the top, each packed most significant bit first and padded with
+    /// zero bits to whole bytes.
+    fn module_rows(code: &QrCode) -> Vec<Value> {
+        (0..code.width())
+            .map(|y| {
+                let mut row = vec![0u8; code.width().div_ceil(8)];
+                for x in 0..code.width() {
+                    if code.is_dark(x, y) {
+                        row[x / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+                Value::from(hex::encode(row))
+            })
+            .collect()
+    }
+
+    /// The symbols of every account ID vector (`specs/account_id_commitment.md` section 10),
+    /// as the explorer renders them (section 8): the I105 literal as UTF-8 at level M.
+    fn account_id_qr_vectors() -> Value {
+        let source = std::fs::read_to_string(account_fixture("id_commitment_vectors.json"))
+            .expect("the account ID vectors are checked in");
+        let vectors: Value = norito::json::from_str(&source).expect("account ID vectors parse");
+        let cases = vectors
+            .as_object()
+            .and_then(|root| root.get("positive"))
+            .and_then(Value::as_array)
+            .expect("positive vectors");
+        let mut symbols = Vec::new();
+        let mut svg_sample = None;
+        for case in cases {
+            let case = case.as_object().expect("vector object");
+            let case_id = case
+                .get("case_id")
+                .and_then(Value::as_str)
+                .expect("case_id");
+            let name = case.get("name").and_then(Value::as_str).expect("name");
+            let expected_version = case
+                .get("qr_version_m")
+                .and_then(Value::as_u64)
+                .expect("qr_version_m");
+            let literals = case.get("i105").and_then(Value::as_object).expect("i105");
+            for (sentinel, literal) in literals {
+                let literal = literal.as_str().expect("I105 literal");
+                let code = QrCode::with_error_correction_level(literal.as_bytes(), EcLevel::M)
+                    .expect("an I105 literal fits a QR symbol");
+                assert_eq!(
+                    u64::from(code.version()),
+                    expected_version,
+                    "{case_id} ({sentinel}): the vectors state another QR version"
+                );
+                if svg_sample.is_none() && name == "single-ml-dsa-65" {
+                    svg_sample = Some(object(vec![
+                        ("case_id", Value::from(case_id)),
+                        ("sentinel", Value::from(sentinel.as_str())),
+                        ("svg", Value::from(code.to_svg(192, "#000000", "#FFFFFF"))),
+                    ]));
+                }
+                symbols.push(object(vec![
+                    ("case_id", Value::from(case_id)),
+                    ("sentinel", Value::from(sentinel.as_str())),
+                    ("literal", Value::from(literal)),
+                    ("utf8_bytes", Value::from(literal.len() as u64)),
+                    ("version", Value::from(u64::from(code.version()))),
+                    ("width", Value::from(code.width() as u64)),
+                    ("modules", Value::Array(module_rows(&code))),
+                ]));
+            }
+        }
+        object(vec![
+            ("format_version", Value::from(1u64)),
+            (
+                "source",
+                Value::from("fixtures/account/id_commitment_vectors.json"),
+            ),
+            ("error_correction", Value::from("M")),
+            (
+                "quiet_zone_modules",
+                Value::from(u64::from(QUIET_ZONE_MODULES)),
+            ),
+            ("symbols", Value::Array(symbols)),
+            (
+                "svg_sample",
+                svg_sample.expect("the vectors hold a single ML-DSA-65 account"),
+            ),
+        ])
+    }
+
+    /// Pins the symbol of every account ID vector. `scripts/account_qr_roundtrip.py`, a reader
+    /// that shares no code with this encoder, decodes the same fixture back to the literals
+    /// (`pytests/scripts/account_qr_roundtrip_test.py`). Set
+    /// `IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` to rewrite the fixture.
+    #[test]
+    fn account_id_qr_vectors_match_the_fixture() {
+        let mut rendered =
+            norito::json::to_string_pretty(&account_id_qr_vectors()).expect("render vectors");
+        rendered.push('\n');
+        let path = account_fixture("id_commitment_qr_vectors.json");
+        if std::env::var_os("IROHA_REGENERATE_ACCOUNT_QR_VECTORS").is_some() {
+            std::fs::write(&path, &rendered).expect("write vectors");
+            return;
+        }
+        let checked_in = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "missing {}: {err}; regenerate with IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1",
+                path.display()
+            )
+        });
+        assert!(
+            checked_in == rendered,
+            "{} is stale; regenerate with IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1",
+            path.display()
+        );
+    }
+
+    /// Every account class needs about version 8 at level M, and the longest literal the I105
+    /// alphabet allows (six sentinel symbols, three UTF-8 bytes a symbol) stays at version 10.
+    #[test]
+    fn account_id_literals_stay_within_version_ten() {
+        for (utf8_bytes, version) in [(69, 5), (126, 8), (128, 8), (199, 10), (202, 10)] {
+            let code = QrCode::new(&vec![b'1'; utf8_bytes]).expect("qr");
+            assert_eq!(code.version(), version, "{utf8_bytes} bytes");
+        }
     }
 }
