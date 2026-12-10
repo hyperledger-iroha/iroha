@@ -311,7 +311,8 @@ fn observer_binding_refusal_retries_original_pool_signed_payload_and_deadline_on
     pending.signed_transaction().verify_signature().unwrap();
     let exact = TransactionBuilder::from_payload(expected)
         .unwrap()
-        .build_with_signature(original_signature.unwrap());
+        .try_build_with_signature(original_signature.unwrap(), key(3).public_key())
+        .unwrap();
     assert_eq!(pending.signed_transaction(), &exact);
     assert!(pool.reserved_bytes() > baseline);
     drop(pending);

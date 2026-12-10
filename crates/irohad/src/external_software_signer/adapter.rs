@@ -106,7 +106,11 @@ impl ExternalSoftwareSignerNativeAdapterV1 {
         }
         let signature = Signature::try_from_bytes(&receipt.signature)
             .map_err(|_| ExternalSoftwareSignerAdapterErrorV1::SubstitutedTransaction)?;
-        let transaction = builder.build_with_signature(signature);
+        // The binding's key is the payload authority's key (checked above and at
+        // construction), so the build cannot refuse it.
+        let transaction = builder
+            .try_build_with_signature(signature, &self.binding.public_key)
+            .map_err(|_| ExternalSoftwareSignerAdapterErrorV1::SubstitutedTransaction)?;
         if transaction.payload() != payload
             || transaction.authority() != self.native_binding.authority()
             || transaction.verify_signature().is_err()

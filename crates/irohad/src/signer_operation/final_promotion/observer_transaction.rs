@@ -18,7 +18,7 @@ use iroha_core::query::{
         PreparedFinalPromotionCheckV1,
     },
 };
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::{Algorithm, PublicKey, Signature};
 use iroha_data_model::{
     account::{AccountClass, AccountId},
     isi::InstructionBox,
@@ -206,13 +206,13 @@ impl FinalPromotionObserverTransactionsV1 {
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Payload)?;
         let message = builder.payload_hash_bytes();
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        let signature = self.sign(builder.payload(), &message, provider)?;
+        let (signature, observer_key) = self.sign(builder.payload(), &message, provider)?;
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        complete_binding_waiting(
-            prepared.bind_signed_transaction(builder.build_with_signature(signature)),
-            wait,
-        )
-        .map_err(|terminal| binding_error(&terminal))
+        let signed = builder
+            .try_build_with_signature(signature, &observer_key)
+            .map_err(|_| Error::Payload)?;
+        complete_binding_waiting(prepared.bind_signed_transaction(signed), wait)
+            .map_err(|terminal| binding_error(&terminal))
     }
 
     /// Sign precisely one original account Check under the same distinct observer and fee policy.
@@ -248,9 +248,12 @@ impl FinalPromotionObserverTransactionsV1 {
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Payload)?;
         let message = builder.payload_hash_bytes();
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        let signature = self.sign(builder.payload(), &message, provider)?;
+        let (signature, observer_key) = self.sign(builder.payload(), &message, provider)?;
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        complete_binding(prepared.bind_signed_transaction(builder.build_with_signature(signature)))
+        let signed = builder
+            .try_build_with_signature(signature, &observer_key)
+            .map_err(|_| Error::Payload)?;
+        complete_binding(prepared.bind_signed_transaction(signed))
             .map_err(|terminal| binding_error(&terminal))
     }
 
@@ -277,24 +280,26 @@ impl FinalPromotionObserverTransactionsV1 {
             .map_err(|_| Error::Payload)
     }
 
+    /// Obtain the observer's signature over `message` and return it with the
+    /// observer key it verified under; the caller builds the transaction under
+    /// that key. `validate_payload` already pinned the payload authority to the
+    /// observer, whose key this is.
     fn sign(
         &self,
         payload: &TransactionPayload,
         message: &[u8],
         provider: impl FnOnce(&FinalPromotionObserverKeyRequestV1<'_>) -> Result<Signature, Error>,
-    ) -> Result<Signature, Error> {
+    ) -> Result<(Signature, PublicKey), Error> {
         let signature = provider(&FinalPromotionObserverKeyRequestV1 { payload, message })
             .map_err(|_| Error::Provider)?;
         // TODO(account-id cutover): the observer ID no longer carries its key. The
         // observer's public key must then come from configuration (or the provider's
         // reply) and be bound with `bind_signer_key` before this verification.
+        let observer_key = self.observer.try_signatory().ok_or(Error::Binding)?;
         signature
-            .verify(
-                self.observer.try_signatory().ok_or(Error::Binding)?,
-                message,
-            )
+            .verify(observer_key, message)
             .map_err(|_| Error::Provider)?;
-        Ok(signature)
+        Ok((signature, observer_key.clone()))
     }
 }
 

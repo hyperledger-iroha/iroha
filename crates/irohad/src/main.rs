@@ -5720,21 +5720,14 @@ mod genesis_key_tests {
             &genesis_public_key_from_genesis_block(&single).expect("bound single-key witness"),
             keypair.public_key()
         );
-        // A multisig witness over the same key binds its authority but has no single key. A
-        // multisig authority cannot sign with one key, so the transaction carries an unchecked
-        // signature; the key derivation never verifies it.
+        // A multisig witness over the same key binds its authority but has no single key. The
+        // transaction is signed by its one member under the policy that controls the authority;
+        // the key derivation never verifies that signature.
         let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
         let multisig = genesis(
-            unsigned(AccountId::new_multisig(
-                MultisigPolicy::new(1, vec![member]).expect("policy"),
-            ))
-            .build_with_signature(
-                iroha_crypto::Signature::try_new(
-                    keypair.private_key(),
-                    b"multisig genesis fixture",
-                )
-                .expect("fixture signature"),
-            ),
+            unsigned(AccountId::new_multisig(policy.clone()))
+                .sign_multisig_with_policy(&policy, [keypair.private_key()]),
         );
         let first = multisig
             .external_transactions()
