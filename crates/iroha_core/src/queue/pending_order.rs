@@ -114,23 +114,7 @@ impl PendingOrderIndex {
     /// FIFO end are sampled next; only when nothing follows the cursor does sampling start
     /// again at the front.
     pub(super) fn next_window(&mut self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
-        let start = self
-            .scan_from
-            .take()
-            .filter(|first| self.fifo.range(*first..).next().is_some());
-        let range = match start {
-            Some(first) => self.fifo.range(first..),
-            None => self.fifo.range(..),
-        };
-        let mut window = Vec::with_capacity(max.min(self.fifo.len()));
-        let mut next = None;
-        for (&incarnation, entry) in range {
-            if window.len() == max {
-                next = Some(incarnation);
-                break;
-            }
-            window.push((incarnation, entry.hash));
-        }
+        let (window, next) = self.window_at_cursor(max);
         self.scan_from = next.or_else(|| {
             window
                 .last()
@@ -139,17 +123,32 @@ impl PendingOrderIndex {
         (window, next.is_some())
     }
 
-    /// The first `max` resident inputs in admission order, and whether more follow, without
-    /// moving the sampling cursor (the load-attestation predicate, §2.1 of `specs/sumeragi.md`).
-    pub(super) fn front_window(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
+    /// The window [`Self::next_window`] would take now, and whether more follow, without moving
+    /// the sampling cursor. The load-attestation predicate reads exactly the inputs the next
+    /// build reads (§2.1 of `specs/sumeragi.md`).
+    pub(super) fn peek_window(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
+        let (window, next) = self.window_at_cursor(max);
+        (window, next.is_some())
+    }
+
+    /// At most `max` resident inputs from the cursor (from the front when nothing follows it),
+    /// and the first input after them.
+    fn window_at_cursor(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, Option<u64>) {
+        let start = self
+            .scan_from
+            .filter(|first| self.fifo.range(*first..).next().is_some());
+        let range = match start {
+            Some(first) => self.fifo.range(first..),
+            None => self.fifo.range(..),
+        };
         let mut window = Vec::with_capacity(max.min(self.fifo.len()));
-        for (&incarnation, entry) in &self.fifo {
+        for (&incarnation, entry) in range {
             if window.len() == max {
-                return (window, true);
+                return (window, Some(incarnation));
             }
             window.push((incarnation, entry.hash));
         }
-        (window, false)
+        (window, None)
     }
 
     /// Resident inputs whose expiry deadline is not after `now`, earliest deadline first.
@@ -336,6 +335,44 @@ mod tests {
         let (all, more) = index.next_window(usize::MAX);
         assert_eq!((hashes(&all), more), (vec![4, 5], false));
         assert_eq!(index.next_window(usize::MAX).0.len(), 4);
+    }
+
+    /// The load-attestation predicate reads the window the next build reads (reviewer finding
+    /// F6): after a build moved the cursor past the front, it no longer reads the front.
+    #[test]
+    fn the_attestation_window_is_the_next_build_window() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1..=5 {
+            assert!(index.insert(u64::from(seed), entry(seed, None)));
+        }
+        assert_eq!(
+            index.peek_window(2),
+            index.peek_window(2),
+            "peeking moves nothing"
+        );
+        assert_eq!(hashes(&index.peek_window(2).0), vec![1, 2]);
+        let _ = index.next_window(2);
+        let (peeked, more) = index.peek_window(2);
+        assert_eq!(
+            (hashes(&peeked), more),
+            (vec![3, 4], true),
+            "the build moved the cursor past the front"
+        );
+        assert_eq!(index.next_window(2), (peeked, more));
+        assert_eq!(index.peek_window(2), index.next_window(2));
+        assert_eq!(
+            hashes(&index.peek_window(2).0),
+            vec![1, 2],
+            "with nothing after the cursor, both wrap to the front"
+        );
+        let _ = index.next_window(2);
+        assert!(index.remove(1).is_some());
+        assert_eq!(
+            hashes(&index.peek_window(2).0),
+            vec![2, 3],
+            "a removal restarts both at the oldest resident input"
+        );
+        assert_eq!(index.peek_window(2), index.next_window(2));
     }
 
     #[test]

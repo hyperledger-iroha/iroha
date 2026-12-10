@@ -862,11 +862,12 @@ pub(super) fn select_with_input_limit(
 
 /// The load-attestation predicate (`specs/sumeragi.md` §2.1, §12.1): how long ago the oldest
 /// queued transaction that a build of the next height would select was admitted, or `None`
-/// if a build would select none. The candidates are the first [`MAX_QUEUE_SCAN`] inputs in
-/// admission order (the builder's own sampling cursor does not move); each is subject to
-/// exactly the builder's selection ([`select`] with no lane merges), at `wall_time`, and an
-/// input that expires within `horizon` does not count. A selection error counts as no work:
-/// the node then attests only what its own build would propose.
+/// if a build would select none. The candidates are the window the next build reads, at most
+/// [`MAX_QUEUE_SCAN`] inputs in admission order from the builder's sampling cursor, read
+/// without moving it; each is subject to exactly the builder's selection ([`select`] with no
+/// lane merges), at `wall_time`, and an input that expires within `horizon` does not count. A
+/// selection error counts as no work: the node then attests only what its own build would
+/// propose.
 pub fn attestable_work(
     view: &crate::state::StateView<'_>,
     queue: &std::sync::Arc<Queue>,

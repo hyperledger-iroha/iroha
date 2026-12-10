@@ -3702,10 +3702,10 @@ impl Queue {
     ) -> Option<Vec<QueuedTransaction>> {
         self.pending_inputs(state_view, max_scan, None)
     }
-    /// The first `max_scan` resident inputs in admission order, filtered as
-    /// [`Self::bounded_pending_inputs`] filters its window, for the load-attestation predicate
-    /// (§2.1 of `specs/sumeragi.md`): the sampling cursor does not move, no wake is sent, and an
-    /// input that expires within `horizon` counts as expired.
+    /// The window [`Self::bounded_pending_inputs`] would sample next, filtered as it filters
+    /// its window, for the load-attestation predicate (§2.1 of `specs/sumeragi.md`): the
+    /// predicate reads what the next build reads, the sampling cursor does not move, no wake is
+    /// sent, and an input that expires within `horizon` counts as expired.
     pub(crate) fn attestable_pending_inputs(
         self: &Arc<Self>,
         state_view: &StateView<'_>,
@@ -3736,7 +3736,7 @@ impl Queue {
         }
         let (window, more) = match attest_horizon {
             None => self.pending_order.lock().next_window(max_scan.get()),
-            Some(_) => self.pending_order.lock().front_window(max_scan.get()),
+            Some(_) => self.pending_order.lock().peek_window(max_scan.get()),
         };
         // The attestation predicate reads the clock once and treats inputs expiring within
         // its horizon as expired; the builder keeps its per-input reading.
