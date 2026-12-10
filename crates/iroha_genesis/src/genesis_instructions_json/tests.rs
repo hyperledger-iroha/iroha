@@ -38,7 +38,7 @@ use iroha_executor_data_model::permission::{
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_primitives::json::Json;
-use iroha_test_samples::ALICE_ID;
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 use norito::json::Map;
 use std::{collections::BTreeSet, num::NonZeroU64, path::PathBuf};
 #[test]
@@ -647,7 +647,7 @@ fn deserialize_grant_without_payload_defaults_to_null() {
 #[test]
 fn deserialize_structured_instructions_supports_npos_bootstrap() {
     let validator_id = ALICE_ID.clone();
-    let validator_peer_id = PeerId::from(validator_id.expect_single_signatory().clone());
+    let validator_peer_id = PeerId::from(ALICE_KEYPAIR.public_key().clone());
     let monetary_plan = genesis_registration_plan();
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
@@ -700,7 +700,7 @@ fn deserialize_npos_bootstrap_rejects_negative_initial_stake() {
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
         validator_id.clone(),
-        PeerId::from(validator_id.expect_single_signatory().clone()),
+        PeerId::from(ALICE_KEYPAIR.public_key().clone()),
         validator_id,
         Quantity::from(10_u64),
         Metadata::default(),
@@ -734,7 +734,7 @@ fn deserialize_npos_bootstrap_requires_an_explicit_monetary_plan() {
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
         ALICE_ID.clone(),
-        PeerId::from(ALICE_ID.expect_single_signatory().clone()),
+        PeerId::from(ALICE_KEYPAIR.public_key().clone()),
         ALICE_ID.clone(),
         Quantity::from(10_u64),
         Metadata::default(),

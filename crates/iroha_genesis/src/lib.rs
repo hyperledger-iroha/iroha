@@ -221,14 +221,24 @@ pub fn validate_prepared_genesis_bundle(
         .external_transactions()
         .next()
         .ok_or_else(|| eyre!("signed genesis contains no external transactions"))?;
-    let embedded_signer = first
-        .authority()
-        .try_signatory()
-        .ok_or_else(|| eyre!("genesis authority must be one canonical single-key account"))?;
-    if embedded_signer != public_key {
-        return Err(eyre!(
-            "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
-        ));
+    // The verifier key must be the single key of the genesis authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); a mismatch names the key the transaction carries for it.
+    let not_single_key = || eyre!("genesis authority must be one canonical single-key account");
+    match first.authority().bind_signer_key(public_key) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(not_single_key());
+        }
+        Err(_) => {
+            let embedded_signer = first
+                .authority_witness()
+                .single_public_key()
+                .map_err(|_| not_single_key())?;
+            return Err(eyre!(
+                "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
+            ));
+        }
     }
     {
         let mut signatures = block.signatures();
