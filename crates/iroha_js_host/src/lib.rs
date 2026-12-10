@@ -7210,14 +7210,23 @@ pub fn finalize_signed_transaction(
     }
     let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
         .map_err(norito_to_napi)?;
-    let tx = builder.build_with_signature(signature);
-    if tx.authority() != &expected_authority {
+    if builder.payload().authority != expected_authority {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "asserted authority does not match payloadBytes",
         ));
     }
     let public_key = witness.single_public_key().map_err(norito_to_napi)?;
+    // The key controls the authority (checked above), so the transaction
+    // carries it as its witness (`specs/account_id_commitment.md` section 5.2).
+    let tx = builder
+        .try_build_with_signature(signature, &public_key)
+        .map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "publicKey does not control the transaction authority",
+            )
+        })?;
     tx.signature()
         .payload()
         .verify(&public_key, &payload_hash)
