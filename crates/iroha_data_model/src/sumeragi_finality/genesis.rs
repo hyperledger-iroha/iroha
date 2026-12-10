@@ -122,10 +122,13 @@ fn authenticate_with_policy<P: PolicySource>(
         .external_transactions()
         .next()
         .ok_or("signed genesis is empty")?;
-    let signer = first
-        .authority()
-        .try_signatory()
-        .ok_or("genesis requires one exact signing authority")?;
+    // Genesis transactions carry their witness like any other
+    // (`specs/account_id_commitment.md` section 6.10): the signer is the first
+    // transaction's bound single key, and a multisig witness has none.
+    let signer = &first
+        .authority_witness()
+        .single_public_key()
+        .map_err(|_| "genesis requires one exact signing authority")?;
     let mut signatures = genesis.signatures();
     let signature = signatures
         .next()
@@ -139,7 +142,7 @@ fn authenticate_with_policy<P: PolicySource>(
         .map_err(|error| error.to_string())?;
     let mut npos_seen = false;
     for (transaction_index, transaction) in genesis.external_transactions().enumerate() {
-        if transaction.authority().try_signatory() != Some(signer)
+        if transaction.authority().bind_signer_key(signer).is_err()
             || transaction.domain() != &TransactionDomain::Genesis
         {
             return Err("genesis transaction changes its signing authority or domain".into());
@@ -489,7 +492,10 @@ pub fn authenticate_signed_genesis_v1(
         );
     }
     for transaction in block.external_transactions() {
-        if transaction.authority().try_signatory() != Some(&pins.genesis_public_key)
+        if transaction
+            .authority()
+            .bind_signer_key(&pins.genesis_public_key)
+            .is_err()
             || transaction.domain() != &TransactionDomain::Genesis
         {
             return Err(super::malformed(

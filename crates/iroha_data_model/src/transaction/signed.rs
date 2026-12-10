@@ -1854,9 +1854,9 @@ impl SignedTransaction {
     /// admission can enforce bundle size limits.
     #[inline]
     pub fn signature_count(&self) -> usize {
-        match self.payload.authority.controller() {
-            AccountController::Single(_) => 1,
-            AccountController::Multisig(_) => self
+        match self.payload.authority.class() {
+            AccountClass::SingleKey | AccountClass::Protocol => 1,
+            AccountClass::Multisig => self
                 .multisig_signatures
                 .as_ref()
                 .map_or(0, |bundle| bundle.signatures.len()),
@@ -2072,6 +2072,10 @@ impl SignedTransaction {
             .validate_fee_payment_intent()
             .map_err(|err| TransactionSignatureError::InvalidFeePaymentIntent(err.to_string()))?;
         let TransactionSignature(signature) = &self.signature;
+        // TODO(account-id cutover): verify against the bound witness in the
+        // order of `specs/account_id_commitment.md` section 5.3 (class,
+        // witness variant, bundle presence, structure, binding, algorithm,
+        // signature); an ID no longer yields its key or policy.
         match self.payload.authority.controller() {
             AccountController::Single(signatory) => {
                 if self.multisig_signatures.is_some() {
@@ -3089,13 +3093,15 @@ impl TransactionBuilder {
         use iroha_crypto::PublicKey;
         self.validate_payload_state()?;
         let payload = self.payload;
-        let expected = payload
-            .authority
-            .try_signatory()
-            .ok_or(TransactionSignatureError::UnsupportedMultisigAuthority)?;
         let derived = PublicKey::from(private_key.clone());
-        if expected != &derived {
-            return Err(TransactionSignatureError::AuthorityKeyMismatch);
+        match payload.authority.bind_signer_key(&derived) {
+            Ok(_) => {}
+            Err(SignerKeyError::NotSingleKey(_)) => {
+                return Err(TransactionSignatureError::UnsupportedMultisigAuthority);
+            }
+            Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+                return Err(TransactionSignatureError::AuthorityKeyMismatch);
+            }
         }
         let signature =
             TransactionSignature(sign(&payload).map_err(TransactionSignatureError::from)?);
