@@ -3439,7 +3439,9 @@ mod measured_bytes_impls {
     impl MeasuredBytes for AccountId {
         fn measured_bytes(&self) -> usize {
             let mut total = size_of::<AccountId>();
-            total = total.saturating_add(self.controller.measured_bytes_extra());
+            // TODO(account-id cutover): the fixed-size ID has no heap extra; this becomes
+            // `size_of::<AccountId>()` alone.
+            total = total.saturating_add(self.controller().measured_bytes_extra());
             total
         }
     }
