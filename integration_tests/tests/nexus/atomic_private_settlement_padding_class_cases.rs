@@ -138,6 +138,9 @@ const ROTATION_REJECTED: &str = "rejected";
 /// `smartcontracts/isi/private_settlement.rs`, `invalid_pool_activation`).
 const ROTATION_REJECTION_MESSAGE: &str =
     "private-settlement pool activation is invalid or inactive";
+/// Stage 6's refusal of a successor policy that changes an auditor's stable identity (APS-T09).
+const SUCCESSOR_AUDITOR_IDENTITY_REFUSAL: &str =
+    "settlement 1's A1 policy does not keep revision 1's stable auditor identities (APS-T09)";
 const ROTATION_FAILED_ATTEMPT_CAUSE: &str = "REASONED: the node erases every rotation refusal to one message; a failed attempt is read as a height refusal only because it was rejected at a block height other than its target and the identical body except its height applied at its own target";
 /// Status of every stale-credential refusal. Torii answers an access-policy denial as
 /// unavailable (`iroha_torii` `private_settlement.rs`, `private_settlement_unavailable`), the
@@ -3412,9 +3415,10 @@ fn check_historical_read(
     );
 }
 
-/// Stage 6 (rotation): A1 moved to its next revision and class, the other legs are revision 1,
-/// the rotation landed in its window, and the historical read returned settlement 0's original
-/// sidecar. Pool identity across the two spends is `pool_chain`'s.
+/// Stage 6 (rotation): A1 moved to its next revision and class with the same stable auditor
+/// identities (APS-T09), the other legs are revision 1, the rotation landed in its window, and
+/// the historical read returned settlement 0's original sidecar. Pool identity across the two
+/// spends is `pool_chain`'s.
 fn check_revision_binding(
     outcome: &mut CheckOutcome,
     index: &QualificationReceiptV1,
@@ -3451,6 +3455,21 @@ fn check_revision_binding(
             && original_policy.body.revision.checked_add(1) == Some(rotated_policy.body.revision)
             && rotated_policy.body.key_epoch > original_policy.body.key_epoch,
         "settlement 1's A1 leg is not the next revision of settlement 0's policy",
+    );
+    // APS-T09: a successor-policy read requires the same stable auditor identity in the
+    // historical policy and its wrapped-DEK set, so the successor keeps every auditor id.
+    scope.require(
+        rotated_policy
+            .body
+            .auditors
+            .iter()
+            .map(|auditor| &auditor.auditor_id)
+            .eq(original_policy
+                .body
+                .auditors
+                .iter()
+                .map(|auditor| &auditor.auditor_id)),
+        SUCCESSOR_AUDITOR_IDENTITY_REFUSAL,
     );
     scope.require(
         hash_hex(&original_policy.policy_digest) == rotation.original_policy_digest
@@ -4862,6 +4881,88 @@ fn committed_height(sponsor: &Client) -> Result<u64> {
         .committed_height)
 }
 
+/// A committee endpoint that had not committed the required height when the wait ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndpointHeightTimeout {
+    endpoint: usize,
+    url: String,
+    /// The last committed height read from the endpoint; `None` if no read succeeded.
+    observed: Option<u64>,
+    required: u64,
+}
+
+impl std::fmt::Display for EndpointHeightTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            endpoint,
+            url,
+            observed,
+            required,
+        } = self;
+        let observed = observed
+            .as_ref()
+            .map_or_else(|| "unreadable".to_owned(), ToString::to_string);
+        write!(
+            formatter,
+            "committee endpoint {endpoint} ({url}) is at height {observed}, below the required \
+             {required} within {FINALITY_TIMEOUT:?}"
+        )
+    }
+}
+
+impl std::error::Error for EndpointHeightTimeout {}
+
+/// The first endpoint, in order, whose last read height is missing or below `required`.
+fn first_endpoint_below(heights: &[Option<u64>], required: u64) -> Option<(usize, Option<u64>)> {
+    heights
+        .iter()
+        .enumerate()
+        .find(|(_, height)| height.is_none_or(|height| height < required))
+        .map(|(endpoint, height)| (endpoint, *height))
+}
+
+/// Wait until every endpoint has committed `required`, reading each endpoint's own committed
+/// height through its peer's client, within the finality timeout; on timeout, fail with an
+/// [`EndpointHeightTimeout`] naming the first endpoint still below.
+fn wait_for_endpoint_heights(network: &Network, endpoints: &[Url], required: u64) -> Result<()> {
+    let readers = endpoints
+        .iter()
+        .map(|url| {
+            network
+                .all_peers()
+                .find(|peer| Url::parse(&peer.torii_url()).is_ok_and(|torii| &torii == url))
+                .map(NetworkPeer::client)
+                .ok_or_else(|| eyre!("no network peer serves committee endpoint {url}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let started = Instant::now();
+    loop {
+        let heights = readers
+            .iter()
+            .map(|reader| {
+                reader
+                    .client()
+                    .get_privacy_capabilities()
+                    .ok()
+                    .map(|manifest| manifest.committed_height)
+            })
+            .collect::<Vec<_>>();
+        let Some((endpoint, observed)) = first_endpoint_below(&heights, required) else {
+            return Ok(());
+        };
+        if started.elapsed() >= FINALITY_TIMEOUT {
+            return Err(EndpointHeightTimeout {
+                endpoint,
+                url: endpoints[endpoint].to_string(),
+                observed,
+                required,
+            }
+            .into());
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 /// One sponsor transaction carrying `instruction` under the bounded Nexus fee.
 fn sponsor_transaction(
     sponsor: &Client,
@@ -5160,7 +5261,7 @@ fn settle_and_retain(
             &sidecar,
             &auditor.governance,
             view.authoritative_height,
-            &AccountId::new(auditor.auditor_signing.public_key().clone()),
+            &governed_auditor_id(&auditor.policy, auditor.auditor_signing.public_key())?,
             auditor.auditor_encryption.secret(),
             &auditor.auditor_signing,
             &approve_all_audit_material,
@@ -5268,13 +5369,33 @@ struct RotatedAuditor {
     encryption: HybridKeyPair,
 }
 
-/// Revision 2 of `original`'s policy: the same policy id, the next key epoch, class KiB64 and
-/// fresh auditor keys, active from `activation_height` until `retirement_height`.
+/// The stable identity of the auditor whose signing key is `signing_key` in `policy`.
+///
+/// Approvals and wrapped DEKs name an auditor by this governed id. A key rotation keeps it
+/// (APS-T09: a successor-policy read requires the same stable auditor identity in the
+/// historical policy and its wrapped-DEK set), so it is never derived from a signing key.
+fn governed_auditor_id(
+    policy: &PrivateSettlementAuditPolicyV1,
+    signing_key: &PublicKey,
+) -> Result<AccountId> {
+    policy
+        .body
+        .auditors
+        .iter()
+        .find(|auditor| &auditor.signing_key == signing_key)
+        .map(|auditor| auditor.auditor_id.clone())
+        .ok_or_else(|| eyre!("the signing key is not an auditor of the governed policy"))
+}
+
+/// Revision 2 of `original`'s policy: the same policy id and the same stable auditor identity,
+/// the next key epoch, class KiB64 and fresh signing and encryption keys for that auditor,
+/// active from `activation_height` until `retirement_height`.
 fn rotated_auditor(
     original: &GovernedLeg,
     activation_height: u64,
     retirement_height: u64,
 ) -> Result<RotatedAuditor> {
+    let auditor_id = governed_auditor_id(&original.policy, original.auditor_signing.public_key())?;
     let signing = signing_key(ROTATED_AUDITOR_SEED);
     let mut rng = iroha_crypto::rng_from_seed_slice(&bytes(ROTATED_ENCRYPTION_SEED));
     let encryption = HybridKeyPair::generate(&mut rng)?;
@@ -5296,7 +5417,7 @@ fn rotated_auditor(
         min_approvals: body.min_approvals,
         capsule_padding: PrivateSettlementCapsulePaddingV1::KiB64,
         auditors: vec![PrivateSettlementAuditorV1 {
-            auditor_id: AccountId::new(signing.public_key().clone()),
+            auditor_id,
             signing_key: signing.public_key().clone(),
             encryption_key: PrivateSettlementHybridPublicKeyV1::from_hybrid(encryption.public()),
         }],
@@ -5401,14 +5522,20 @@ fn rotate_a1(
 /// Read settlement 0's A1 sidecar after the rotation: at every endpoint and by quorum under
 /// revision 2's access policy and signer, each paired with the same call under revision 1's;
 /// then open the capsule with revision 1's decryption key and try revision 2's.
+///
+/// Each Torii authorizes against its own committed height, so the read starts only once every
+/// endpoint it uses has committed `rotation_height`, the rotation's inclusion height. Only
+/// heights are polled; a capsule fetch is never retried, so a refusal is always reported.
 fn historical_read(
     case: &LiveCase<'_>,
     first: &QualificationSettlementEvidenceV1,
     original: &GovernedLeg,
     rotated: &GovernedLeg,
+    rotation_height: u64,
 ) -> Result<QualificationHistoricalEvidenceV1> {
     let position = usize::from(ROTATED_ORDINAL);
     let committee = &case.committees[position];
+    wait_for_endpoint_heights(case.network, &committee.endpoints, rotation_height)?;
     let payload_digest = first.manifest.legs[position].payload_digest;
     let current_signer = BorrowedKeyPairIdentityRequestSignerV1::new(&rotated.auditor_signing);
     let stale_signer = BorrowedKeyPairIdentityRequestSignerV1::new(&original.auditor_signing);
@@ -5465,7 +5592,8 @@ fn historical_read(
         )
         .is_err();
     // The plaintext is dropped (and zeroized) at once; only the outcomes are kept.
-    let original_auditor = AccountId::new(original.auditor_signing.public_key().clone());
+    let original_auditor =
+        governed_auditor_id(&original.policy, original.auditor_signing.public_key())?;
     let capsule_opened = open_private_settlement_audit_capsule_v1(
         &view.audit_capsule,
         &view.audit_policy,
@@ -6144,7 +6272,13 @@ fn run_rotation_case() -> Result<String> {
         let (rotated, attempts) =
             rotate_a1(&case, &mut chain, &original, &auditor, retirement_height)?;
         let (rotated_cut, _) = read_cut(&case, &mut chain, key)?;
-        let historical = historical_read(&case, &first, &original, &rotated)?;
+        // `rotate_a1` returns only after an attempt applied at its own target height.
+        let rotation_height = attempts
+            .last()
+            .filter(|attempt| attempt.outcome == ROTATION_APPLIED)
+            .map(|attempt| attempt.executed_height)
+            .ok_or_else(|| eyre!("the rotation has no applied attempt"))?;
+        let historical = historical_read(&case, &first, &original, &rotated, rotation_height)?;
 
         // Fresh B pools for legs 0 and 2, then settlement 1's cut.
         let fresh_height = committed_height(&setup.sponsor)?;
@@ -6391,6 +6525,7 @@ fn fixture_policy(
     class: PrivateSettlementCapsulePaddingV1,
     activation_height: u64,
     auditor: &KeyPair,
+    auditor_id: AccountId,
 ) -> Result<PrivateSettlementAuditPolicyV1> {
     let mut rng = iroha_crypto::rng_from_seed_slice(
         format!("aps-qualification-fixture-hybrid-{ordinal}-{revision}").as_bytes(),
@@ -6408,7 +6543,7 @@ fn fixture_policy(
         min_approvals: 1,
         capsule_padding: class,
         auditors: vec![PrivateSettlementAuditorV1 {
-            auditor_id: AccountId::new(auditor.public_key().clone()),
+            auditor_id,
             signing_key: auditor.public_key().clone(),
             encryption_key: PrivateSettlementHybridPublicKeyV1::from_hybrid(hybrid.public()),
         }],
@@ -6517,7 +6652,7 @@ fn fixture_sidecar(
         nonce: [0xE2; 24],
         ciphertext: vec![0xE3; padding.ciphertext_bytes()],
         wrapped_deks: vec![PrivateSettlementWrappedDekV1 {
-            auditor_id: AccountId::new(spec.auditor.public_key().clone()),
+            auditor_id: governed_auditor_id(policy, spec.auditor.public_key())?,
             ephemeral_x25519: [0xE4; 32],
             ml_kem_ciphertext: vec![0xE5; PRIVATE_SETTLEMENT_ML_KEM_768_CIPHERTEXT_BYTES_V1],
             nonce: [0xE6; 24],
@@ -6892,7 +7027,7 @@ fn fixture_settlement(
                 bundle_id: manifest.bundle_id,
                 leg_ordinal: u8::try_from(position)?,
                 route: committee.authority.route,
-                auditor_id: AccountId::new(spec.auditor.public_key().clone()),
+                auditor_id: governed_auditor_id(&spec.policy, spec.auditor.public_key())?,
                 audit_policy_digest: spec.policy.policy_digest,
                 audit_key_epoch: spec.policy.body.key_epoch,
                 statement_digest: view.statement.digest()?,
@@ -7067,6 +7202,7 @@ fn fixture_spec(
         class,
         FIXTURE_FIRST.authority_context,
         &auditor,
+        AccountId::new(auditor.public_key().clone()),
     )?;
     Ok(FixtureLegSpec {
         pool_id: PrivacyPoolIdV1::new(fixture_bytes(b"pool", &[pool_tag, ordinal])),
@@ -7131,7 +7267,15 @@ struct RotationFixture {
 }
 
 impl RotationFixture {
+    /// The fixture world of `tag`, whose revision 2 keeps revision 1's auditor identity.
     fn new(tag: u8) -> Result<Self> {
+        Self::build(tag, true)
+    }
+
+    /// The fixture world of `tag`. Revision 2 keeps revision 1's stable auditor identity when
+    /// `keep_identity` holds, and otherwise names its auditor by the rotated signing key, as the
+    /// harness did before the APS-T09 fix.
+    fn build(tag: u8, keep_identity: bool) -> Result<Self> {
         let network = fixture_network(tag)?;
         let kib16 = PrivateSettlementCapsulePaddingV1::KiB16;
         let mut first_specs = fixture_specs(&network, tag, [kib16; LEG_COUNT])?;
@@ -7163,6 +7307,14 @@ impl RotationFixture {
                 .map_err(|error| eyre!("fixture activation: {error:?}"))?;
         first_specs[position].asset_binding_commitment = activation.asset_binding_commitment;
         let rotated_auditor = fixture_auditor(ROTATED_ORDINAL, 1);
+        let rotated_auditor_id = if keep_identity {
+            governed_auditor_id(
+                &first_specs[position].policy,
+                first_specs[position].auditor.public_key(),
+            )?
+        } else {
+            AccountId::new(rotated_auditor.public_key().clone())
+        };
         let rotated_policy = fixture_policy(
             route,
             ROTATED_ORDINAL,
@@ -7170,6 +7322,7 @@ impl RotationFixture {
             PrivateSettlementCapsulePaddingV1::KiB64,
             FIXTURE_ROTATION_HEIGHT,
             &rotated_auditor,
+            rotated_auditor_id,
         )?;
         let rotated_governance = fixture_governance(
             route,
@@ -8705,6 +8858,24 @@ fn rotated_revision_keeps_the_pool_and_advances_policy_epoch_and_class() {
         auditor.signing.public_key(),
         original.auditor_signing.public_key()
     );
+    // APS-T09: a successor read needs the same stable auditor identity, so revision 2 keeps
+    // revision 1's auditor ids and rotates both of each auditor's keys.
+    let (new_auditors, old_auditors) = (&new.auditors, &old.auditors);
+    assert_eq!(
+        new_auditors
+            .iter()
+            .map(|auditor| &auditor.auditor_id)
+            .collect::<Vec<_>>(),
+        old_auditors
+            .iter()
+            .map(|auditor| &auditor.auditor_id)
+            .collect::<Vec<_>>(),
+        "revision 2 must keep revision 1's stable auditor identities"
+    );
+    for (new_auditor, old_auditor) in new_auditors.iter().zip(old_auditors) {
+        assert_ne!(new_auditor.signing_key, old_auditor.signing_key);
+        assert_ne!(new_auditor.encryption_key, old_auditor.encryption_key);
+    }
     let rotated = rotated_governed_leg(original, &auditor, 345, expiry + 1).expect("rotated");
     let (new, old) = (&rotated.governance.body, &original.governance.body);
     assert_eq!(
@@ -8746,6 +8917,88 @@ fn rotated_revision_keeps_the_pool_and_advances_policy_epoch_and_class() {
     );
     // The pool lifecycle cannot begin before its policy does.
     assert!(rotated_governed_leg(original, &auditor, 339, expiry + 1).is_err());
+}
+
+#[test]
+fn governed_auditor_id_is_the_policy_entry_of_the_signing_key() {
+    let expiry = 1_301;
+    let governed = governed_legs(&synthetic_routes(), 301, expiry).expect("governance");
+    let original = &governed[usize::from(ROTATED_ORDINAL)];
+    let auditor = rotated_auditor(original, 340, expiry + 1).expect("auditor");
+    let original_id = governed_auditor_id(&original.policy, original.auditor_signing.public_key())
+        .expect("revision 1 auditor");
+    assert_eq!(original_id, original.policy.body.auditors[0].auditor_id);
+    let rotated_id = governed_auditor_id(&auditor.policy, auditor.signing.public_key())
+        .expect("revision 2 auditor");
+    assert_eq!(rotated_id, original_id);
+    assert_ne!(
+        rotated_id,
+        AccountId::new(auditor.signing.public_key().clone())
+    );
+    // The retired key is no auditor of revision 2, and the new key none of revision 1.
+    assert!(governed_auditor_id(&auditor.policy, original.auditor_signing.public_key()).is_err());
+    assert!(governed_auditor_id(&original.policy, auditor.signing.public_key()).is_err());
+}
+
+#[test]
+fn first_endpoint_below_names_the_first_unread_or_lagging_endpoint() {
+    assert_eq!(first_endpoint_below(&[Some(7), Some(9), Some(7)], 7), None);
+    assert_eq!(first_endpoint_below(&[], 7), None);
+    assert_eq!(
+        first_endpoint_below(&[Some(7), Some(6), None], 7),
+        Some((1, Some(6)))
+    );
+    assert_eq!(
+        first_endpoint_below(&[Some(8), None, Some(6)], 7),
+        Some((1, None))
+    );
+}
+
+#[test]
+fn endpoint_height_timeout_names_the_endpoint_and_both_heights() {
+    let lagging = EndpointHeightTimeout {
+        endpoint: 2,
+        url: "http://127.0.0.1:8082/".to_owned(),
+        observed: Some(41),
+        required: 42,
+    };
+    assert_eq!(
+        lagging.to_string(),
+        format!(
+            "committee endpoint 2 (http://127.0.0.1:8082/) is at height 41, below the required 42 \
+             within {FINALITY_TIMEOUT:?}"
+        )
+    );
+    let unread = EndpointHeightTimeout {
+        observed: None,
+        ..lagging
+    };
+    assert!(
+        unread
+            .to_string()
+            .contains("is at height unreadable, below")
+    );
+    let error = eyre::Report::from(unread.clone());
+    assert_eq!(error.downcast_ref::<EndpointHeightTimeout>(), Some(&unread));
+}
+
+#[test]
+fn successor_policy_with_another_auditor_identity_fails_revision_binding() {
+    // The writer runs `check_qualification_receipt` over every stage after run identity on the
+    // receipt it has just written, so this receipt is refused there, and stage 6's APS-T09
+    // refusal is its one failure.
+    let fixture = RotationFixture::build(0x28, false).expect("rotation fixture");
+    let Err(error) = fixture.write() else {
+        panic!("a successor policy with another auditor identity must be refused");
+    };
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "qualification receipt failed its own record checks: {} s=None \
+             l=Some({ROTATED_ORDINAL}): {SUCCESSOR_AUDITOR_IDENTITY_REFUSAL}",
+            CheckCode::RevisionBinding.as_str()
+        )
+    );
 }
 
 #[test]
