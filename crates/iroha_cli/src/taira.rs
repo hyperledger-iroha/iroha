@@ -3224,7 +3224,7 @@ fn exact_inrou_local_placement(
     if replica_peer.to_string() != replica.peer_id {
         return Err("local placement peer ID is not canonical".to_owned());
     }
-    if validator_account.try_signatory().is_none() {
+    if validator_account.class() != iroha::data_model::account::AccountClass::SingleKey {
         return Err("local placement validator account must be single-signatory".to_owned());
     }
     let placement_target = iroha::data_model::soracloud::SoraInrouPlacementTargetV1 {

@@ -318,6 +318,9 @@ pub(super) fn prepare(args: &PreparePublicInputs, output: &mut impl Write) -> Re
             if account.to_string() != request.account_id {
                 return Err(eyre!("draft canary account is not canonical"));
             }
+            // TODO(account-id cutover): the canary public key is read from the
+            // account ID; the topology canary request must then carry it, bound
+            // with `bind_signer_key`.
             let key = account
                 .try_signatory()
                 .ok_or_else(|| eyre!("draft canary requires one native signatory"))?;

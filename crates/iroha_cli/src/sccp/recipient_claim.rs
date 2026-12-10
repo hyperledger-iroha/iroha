@@ -152,7 +152,7 @@ fn build(
 pub(super) fn require_recipient(authority: &AccountId, payload: &[u8], fee: u128) -> Result<()> {
     let payload = SccpTransferPayloadV1::decode(payload)?;
     eyre::ensure!(
-        authority.try_signatory().is_some(),
+        authority.class() == iroha_data_model::account::AccountClass::SingleKey,
         "a multisig recipient cannot self-claim"
     );
     eyre::ensure!(
