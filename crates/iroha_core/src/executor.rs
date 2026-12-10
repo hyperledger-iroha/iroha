@@ -11232,3 +11232,40 @@ mod runtime_fault_origin_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod migration_display_tests {
+    use super::{ExecutorMigrationError, VMError, VmTrap};
+
+    // These texts can be committed (specs/stable_rejection_text.md) and are frozen.
+    #[test]
+    fn executor_migration_display_texts_are_frozen() {
+        let cases = [
+            (
+                ExecutorMigrationError::Rejected(VMError::Trap(VmTrap::OutOfGas)),
+                "executor migration rejected: out of gas",
+            ),
+            (
+                ExecutorMigrationError::LiveCustody,
+                "executor migration would strand live obligations",
+            ),
+            (
+                ExecutorMigrationError::LocalRefusalRetained,
+                "local executor migration did not complete; original refusal retained in State",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    // A new variant fails to compile here until its text is pinned above.
+    #[expect(dead_code, reason = "the match is checked for exhaustiveness only")]
+    fn pinned(error: &ExecutorMigrationError) {
+        match error {
+            ExecutorMigrationError::Rejected(_)
+            | ExecutorMigrationError::LiveCustody
+            | ExecutorMigrationError::LocalRefusalRetained => {}
+        }
+    }
+}

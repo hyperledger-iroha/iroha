@@ -61,6 +61,20 @@ report also carries a stack backtrace with that node's addresses and paths.
 the VM error's source chain, starting with the VM error itself, by `: ` and that
 error's `Display` text. No location or backtrace is written.
 
+These texts are part of the committed result and are frozen: the `Display`
+text of every `VmTrap` variant, which `VMError::Trap` writes unchanged and the
+source chain repeats for the trap inside `Metered`. `Upgrade` commits its own
+literals for `ExecutorMigrationError::LiveCustody` (`executor migration would
+strand live obligations`) and `LocalRefusalRetained` (`local executor migration
+did not complete`) rather than the error's `Display` text; the `Display` texts
+of `ExecutorMigrationError` are frozen as well, so that no caller can commit a
+changed text. Changing any of them is a baseline change for a fresh genesis.
+The tests `committed_display_tests` in `ivm_abi::error` and
+`migration_display_tests` in `iroha_core::executor` pin each text, and their
+exhaustive matches stop a new variant from compiling until its text is pinned.
+Whether a `VmDeferral` text can reach a committed migration result has not been
+traced, and those texts are not pinned.
+
 ## Consensus visibility
 
 Both rules change committed results relative to the pinned reference

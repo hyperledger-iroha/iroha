@@ -1368,3 +1368,238 @@ mod native_verification_deferral_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod committed_display_tests {
+    use super::{HostOutputResource, Perm, VMError, VmTrap};
+    use crate::numeric::{NumericFaultV1, PointerAbiFaultV1};
+    use iroha_data_model::errors::AmxStage;
+    use iroha_model_base::topology::DataSpaceId;
+
+    // A rejected executor migration commits these texts (specs/stable_rejection_text.md).
+    #[test]
+    fn every_trap_display_text_is_frozen() {
+        let hash = |b: u8| [b; 32];
+        let cases: Vec<(VmTrap, &str)> = vec![
+            (
+                VmTrap::Metered {
+                    gas: 7,
+                    trap: Box::new(VmTrap::OutOfGas),
+                },
+                "metered syscall error after 7 gas: out of gas",
+            ),
+            (VmTrap::OutOfGas, "out of gas"),
+            (VmTrap::OutOfMemory, "out of memory"),
+            (
+                VmTrap::MemoryAccessViolation {
+                    addr: 0x1f,
+                    perm: Perm::READ | Perm::WRITE,
+                },
+                "memory access violation at 0x0000001f (needed permission: Perm(3))",
+            ),
+            (
+                VmTrap::MisalignedAccess { addr: 0xabc },
+                "misaligned memory access at 0x00000abc",
+            ),
+            (VmTrap::MemoryOutOfBounds, "memory access out of bounds"),
+            (VmTrap::DecodeError, "instruction decode error"),
+            (VmTrap::InvalidOpcode(0x7), "invalid or unknown opcode 0x07"),
+            (VmTrap::UnknownSyscall(300), "unknown syscall number 300"),
+            (
+                VmTrap::NotImplemented { syscall: 0xa },
+                "syscall 0x0a not implemented by host",
+            ),
+            (
+                VmTrap::GasCostOverflow,
+                "gas cost exceeded the canonical u64 domain",
+            ),
+            (
+                VmTrap::SyscallOutOfGas {
+                    syscall: 0x1b,
+                    phase: 2,
+                },
+                "syscall 0x1b ran out of gas before metering phase 2",
+            ),
+            (
+                VmTrap::NumericFault(NumericFaultV1::from_tag(3).expect("tag 3")),
+                "numeric operation failed with ABI fault 3",
+            ),
+            (
+                VmTrap::RegisterIntegerOverflow,
+                "numeric operation failed with ABI fault 14",
+            ),
+            (
+                VmTrap::PointerAbiFault(PointerAbiFaultV1::from_tag(5).expect("tag 5")),
+                "numeric pointer validation failed with ABI fault 5",
+            ),
+            (
+                VmTrap::AssertionFailed,
+                "assertion failed (constraint violation)",
+            ),
+            (
+                VmTrap::ContractAbort {
+                    contract: "c".into(),
+                    name: "n".into(),
+                    error_type: "Fault".into(),
+                    schema_hash: hash(1),
+                    code: 9,
+                    message: Some("why".into()),
+                },
+                "seiyaku aborted with Fault code 9: why",
+            ),
+            (
+                VmTrap::ContractAbort {
+                    contract: "c".into(),
+                    name: "n".into(),
+                    error_type: "Fault".into(),
+                    schema_hash: hash(1),
+                    code: 9,
+                    message: None,
+                },
+                "seiyaku aborted with Fault code 9",
+            ),
+            (VmTrap::ExceededMaxCycles, "execution exceeded max cycles"),
+            (VmTrap::InvalidMetadata, "invalid program metadata"),
+            (
+                VmTrap::UnsupportedProgramVersion { major: 2, minor: 1 },
+                "unsupported IVM program version 2.1",
+            ),
+            (
+                VmTrap::UnsupportedProgramFeatureBits { bits: 0x80 },
+                "unsupported IVM program feature bits 0x80",
+            ),
+            (
+                VmTrap::UnsupportedProgramAbiVersion { version: 4 },
+                "unsupported IVM program ABI version 4",
+            ),
+            (
+                VmTrap::MissingMaxCycles,
+                "ZK-mode IVM program header declares no trace bound",
+            ),
+            (
+                VmTrap::MaxCyclesWithoutZk { max_cycles: 64 },
+                "IVM program header declares trace bound 64 without ZK mode",
+            ),
+            (
+                VmTrap::ProgramVectorLengthTooLarge {
+                    vector_length: 9,
+                    max_allowed: 8,
+                },
+                "IVM program vector length 9 exceeds maximum 8",
+            ),
+            (
+                VmTrap::ArtifactAbiHashMismatch {
+                    expected: hash(0xab),
+                    actual: hash(0x01),
+                },
+                "contract artifact ABI hash mismatch (expected=abababababababababababababababababababababababababababababababab, actual=0101010101010101010101010101010101010101010101010101010101010101)",
+            ),
+            (
+                VmTrap::GenericSyscallNotAllowed { syscall: 0x30 },
+                "syscall 0x30 is not allowed in a generic IVM program",
+            ),
+            (
+                VmTrap::InvalidVectorLength { vector_length: 3 },
+                "invalid vector length 3",
+            ),
+            (
+                VmTrap::MissingHalt,
+                "program terminated without HALT, EXIT, or ABORT",
+            ),
+            (
+                VmTrap::VectorExtensionDisabled,
+                "vector extension not enabled",
+            ),
+            (VmTrap::ZkExtensionDisabled, "zk extension not enabled"),
+            (VmTrap::NullifierAlreadyUsed, "nullifier already used"),
+            (VmTrap::PermissionDenied, "permission denied"),
+            (VmTrap::ReentrantCall, "contract address is already active"),
+            (VmTrap::CallDepthExceeded, "contract call depth exceeded"),
+            (
+                VmTrap::ControlFlowViolation,
+                "protected control-flow violation",
+            ),
+            (VmTrap::PrivacyViolation, "privacy tag violation"),
+            (VmTrap::RegisterOutOfBounds, "register index out of bounds"),
+            (VmTrap::NoritoInvalid, "invalid Norito TLV envelope"),
+            (
+                VmTrap::AbiTypeNotAllowed {
+                    abi: 1,
+                    type_id: 0x2a,
+                },
+                "pointer-ABI type 0x002a not allowed for abi_version=1",
+            ),
+            (
+                VmTrap::HostOutputBudgetExceeded {
+                    resource: HostOutputResource::Bytes,
+                    attempted: 10,
+                    limit: 8,
+                },
+                "host output budget exceeded (resource=Bytes, attempted=10, limit=8)",
+            ),
+            (
+                VmTrap::AmxBudgetExceeded {
+                    dataspace: DataSpaceId::new(5),
+                    stage: AmxStage::Execute,
+                    elapsed_ms: 31,
+                    budget_ms: 30,
+                },
+                "amx budget exceeded (dataspace=5, stage=Execute, elapsed_ms=31, budget_ms=30)",
+            ),
+        ];
+        for (trap, expected) in cases {
+            assert_eq!(trap.to_string(), expected);
+            // VMError writes its trap's text unchanged.
+            assert_eq!(VMError::Trap(trap).to_string(), expected);
+        }
+    }
+
+    // A new trap fails to compile here until its text is pinned in the test above.
+    #[expect(dead_code, reason = "the match is checked for exhaustiveness only")]
+    fn pinned(trap: &VmTrap) {
+        match trap {
+            VmTrap::Metered { .. }
+            | VmTrap::OutOfGas
+            | VmTrap::OutOfMemory
+            | VmTrap::MemoryAccessViolation { .. }
+            | VmTrap::MisalignedAccess { .. }
+            | VmTrap::MemoryOutOfBounds
+            | VmTrap::DecodeError
+            | VmTrap::InvalidOpcode(_)
+            | VmTrap::UnknownSyscall(_)
+            | VmTrap::NotImplemented { .. }
+            | VmTrap::GasCostOverflow
+            | VmTrap::SyscallOutOfGas { .. }
+            | VmTrap::NumericFault(_)
+            | VmTrap::RegisterIntegerOverflow
+            | VmTrap::PointerAbiFault(_)
+            | VmTrap::AssertionFailed
+            | VmTrap::ContractAbort { .. }
+            | VmTrap::ExceededMaxCycles
+            | VmTrap::InvalidMetadata
+            | VmTrap::UnsupportedProgramVersion { .. }
+            | VmTrap::UnsupportedProgramFeatureBits { .. }
+            | VmTrap::UnsupportedProgramAbiVersion { .. }
+            | VmTrap::MissingMaxCycles
+            | VmTrap::MaxCyclesWithoutZk { .. }
+            | VmTrap::ProgramVectorLengthTooLarge { .. }
+            | VmTrap::ArtifactAbiHashMismatch { .. }
+            | VmTrap::GenericSyscallNotAllowed { .. }
+            | VmTrap::InvalidVectorLength { .. }
+            | VmTrap::MissingHalt
+            | VmTrap::VectorExtensionDisabled
+            | VmTrap::ZkExtensionDisabled
+            | VmTrap::NullifierAlreadyUsed
+            | VmTrap::PermissionDenied
+            | VmTrap::ReentrantCall
+            | VmTrap::CallDepthExceeded
+            | VmTrap::ControlFlowViolation
+            | VmTrap::PrivacyViolation
+            | VmTrap::RegisterOutOfBounds
+            | VmTrap::NoritoInvalid
+            | VmTrap::AbiTypeNotAllowed { .. }
+            | VmTrap::HostOutputBudgetExceeded { .. }
+            | VmTrap::AmxBudgetExceeded { .. } => {}
+        }
+    }
+}
