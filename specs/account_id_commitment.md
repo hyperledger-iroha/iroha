@@ -424,16 +424,22 @@ same function.
   the transaction witness is charged by the same helper on `AuthorityWitness`
   in place of `AccountController::for_each_admission_clone_layout`
   (`account/controller.rs`).
-- `TransactionBuilder::try_sign_multisig` and `build_with_signature`
-  (`transaction/signed.rs`), and the client builder, take the witness: the
-  policy for multisig, the public key for an external single-key signature.
+- The `TransactionBuilder` signing APIs (`transaction/signed.rs`) that survive
+  take the witness: `try_sign_multisig_with_policy` (and its panicking form
+  `sign_multisig_with_policy`) takes the policy, and `try_build_with_signature`
+  takes the public key for an external single-key signature. Signing with a
+  private key (`sign`) derives the witness from the key. The client builder
+  follows. `build_with_signature(signature)`, `try_sign_multisig(signers)` and
+  `sign_multisig(signers)` read the controller out of the ID. A series commit
+  moves their callers to the surviving APIs, and they are deleted at the flip
+  (section 9.4).
 - New errors join the enum of their nearest siblings (paths below
   `crates/`):
 
   | Error | Enum | File | Raised |
   | --- | --- | --- | --- |
   | `ProtocolAuthority`, `AuthorityWitnessMismatch`, `MalformedAuthorityWitness` | `TransactionSignatureError` | `iroha_data_model/src/transaction/signed.rs` | steps W1, W2 and W4, W3 and A (section 5.3); the sealed-commitment order and `try_sign` (section 5.6) |
-  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | `TransactionBuilder::try_sign_multisig` (section 5.2) |
+  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | `TransactionBuilder::try_sign_multisig_with_policy` (section 5.2) |
   | `AuthorityWitnessMismatch` | `SignatureRejectionCode` | `iroha_core/src/tx.rs` | rejection code of W2 and W4 |
   | `AuthorityKeyMismatch` | `SignedQueryValidationError` | `iroha_data_model/src/query/mod.rs` | witness variant and binding of a signed query (section 5.5) |
   | `MultisigRegistrationRequired`, `AccountControllerConflict` | `AccountAdmissionError`, reported at execution start as `ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(_))` | `iroha_data_model/src/isi/mod.rs` | execution start (section 7.1, order); `MultisigRegistrationRequired` also at implicit receive (section 7.3) |
@@ -441,6 +447,22 @@ same function.
   | `ProtocolIssuer`, `IssuerControllerUnrevealed` | `AxtIssuerResolutionError` | `iroha_core/src/nexus/space_directory.rs` | AXT issuer binding (section 7.1) |
   | `AccountController(AccountId)` | `FindError` | `iroha_data_model/src/query/error.rs` | a section 7.1 reader finds no record |
   | Object binding errors | the enum section 6.2 names for each object | the object's file | section 6.2 |
+
+  `MalformedAuthorityWitness(String)` carries diagnostic text, as
+  `CryptoError(String)` does. `TransactionSignatureError` derives no codec
+  (`Debug, Clone, PartialEq, Eq, Error`), so the text is never stored, hashed
+  or emitted as an event. Core maps the variant to a fixed code in
+  `signature_rejection_code` (`iroha_core/src/tx.rs`):
+  `SignatureRejectionCode::MalformedSignature`, `PRTRY:TX_SIGNATURE_MALFORMED`
+  (section 5.3). The text survives only in `SignatureVerificationFail.detail`,
+  which has no codec either. Torii returns it to the submitter in the HTTP
+  error envelope beside the `x-iroha-reject-code` header
+  (`lib_pipeline_handlers.rs` `accept_transaction_metadata`), and logs it. MCP's
+  `signature_error_code` (`iroha_torii/src/mcp/transaction_artifacts.rs`) maps
+  every variant to a closed `SignatureFailureCode` and echoes no diagnostics.
+  It gains `protocol_authority`, `authority_witness_mismatch`,
+  `malformed_authority_witness` and `authority_policy_mismatch`, one per new
+  variant, as it names the existing ones.
 
 ## 5. Controller witness
 
@@ -567,8 +589,8 @@ W2b included, as its own verification.
 
 `TransactionBuilder` attaches the witness when signing: for a single key it
 checks `AccountId::new(signing_public_key) == payload.authority` (existing
-`AuthorityKeyMismatch`); for multisig, `try_sign_multisig` takes the policy with
-the bundle and checks `AccountId::new_multisig(policy) == payload.authority`
+`AuthorityKeyMismatch`); for multisig, `try_sign_multisig_with_policy` takes the
+policy with the bundle and checks `AccountId::new_multisig(policy) == payload.authority`
 (new `AuthorityPolicyMismatch`).
 
 ### 5.3 Admission order and errors
@@ -597,6 +619,18 @@ Notes:
   check run after signature verification, at the end of
   `validate_with_now_and_signature_check`. They move first so that no hashing,
   key decoding or verification is spent on an oversized transaction.
+- **Fee payment intent.** The envelope checks that precede the table today keep
+  their place before L: `validate_common` (network domain, clock drift, and the
+  fee payment intent in `validate_common_envelope`), then the TTL and expiry
+  checks. None of them hashes or decodes a key.
+  `SignedTransaction::verify_signature` also checks the fee payment intent
+  (`TransactionPayload::validate_fee_payment_intent`) first, before W1.
+- **Before the flip.** W1 refuses nothing: until the flip `AccountId::class`
+  derives the class from the embedded controller, so a protocol account reports
+  `SingleKey`. Step A cannot meet a malformed bound key: W4 compares the witness
+  with the embedded controller (`AuthorityWitnessRef::binds`), which was
+  decoded with the ID, so a key that binds decodes. Both refusals become
+  reachable at the flip.
 - **Batch prechecks.** No batch path applies L to A before batching today:
   block validation (`block.rs` `precheck_bls_transaction_signatures` and
   `verify_ed25519_groups`), gossip ingress (`gossiper.rs`
@@ -758,8 +792,17 @@ account reference it carries becomes 50 bytes.
 ### 5.8 Fee basis
 
 The Nexus per-byte fee bills `canonical_frame_len(payload)` plus the canonical
-Norito length of `authority_witness`. The three measurement sites in
-`crates/iroha_core/src/executor.rs` (the fee-admission precheck that computes
+Norito length of `authority_witness`. That length is the bare encoding of the
+`AuthorityWitness` value (`norito::codec::encode_adaptive`), as
+`WITNESS_PAYLOAD_PINS` (`tests/account_id_commitment_vectors.rs`) pins it: 50
+bytes for an Ed25519 single key. It has no Norito header and excludes the
+envelope's length prefix for the field. `fee_metered_bytes` adds the term at
+the flip (section 9.4), when the payload stops containing the controller.
+Before the flip `payload.authority` embeds the controller, so billing the
+carried witness as well would bill the key twice. Step L's envelope bound
+(section 5.3) does count the controller twice from series step 1 until the
+flip: once in the payload and once in the witness field. The three measurement
+sites in `crates/iroha_core/src/executor.rs` (the fee-admission precheck that computes
 `tx_bytes_len`, the settlement path and the execution path that opens
 `begin_execution_fee_meter`) bill one function,
 `fee_metered_bytes(&SignedTransaction)`, so admission, the meter and settlement
@@ -1079,16 +1122,19 @@ later only together with that contract.
   the mock verifier `mochi/mochi-integration/src/mock_stream_auth.rs`.
 - SDKs: Kotlin `CanonicalRequestSigner.kt`, `OperatorRequestSigner.kt`,
   `TransportSecurity.kt`, `transport/TransportRequest.kt`,
-  `AnonymousBallotApiV1.kt`, `ToriiCanonicalRequestAuth.kt`; Swift
+  `AnonymousBallotApiV1.kt`, `ToriiCanonicalRequestAuth.kt`,
+  `HttpClientTransport.kt`, `DaToriiClient.kt`, `ConfidentialAssetToriiClient.kt`,
+  `MusubiToriiClientV1.kt`, `AtomicPrivateSettlementToriiClientV1.kt`,
+  `stream/ToriiEventStreamClient.kt`; Swift
   `CanonicalRequest.swift`, `ToriiCanonicalRequest.swift`, `ToriiClient.swift`,
   `TransportSecurity.swift`, `MusubiToriiClientV1.swift`,
   `AtomicPrivateSettlementToriiClientV1.swift`; JavaScript `canonicalRequest.js`
-  and `canonical-request.d.ts`, `operatorRequest.js`,
+  and `canonical-request.d.ts`, `canonicalPublicKeyHeader.js`, `operatorRequest.js`,
   `operatorRequest.browser.js`, `applicationPostAuth.js`,
   `atomicPrivateSettlement.js`, `toriiClient.js`, `toriiBrowserClient.js`;
-  Python `iroha_torii_client/canonical_transport.py`, `client.py`,
-  `parliament_api.py`, `iroha_python/client.py`, `connect_transport.py`,
-  `torii_client_iso20022.py`; C# `Http/CanonicalRequestHeaders.cs`,
+  Python `iroha_torii_client/canonical_transport.py`, `canonical_request_v1.py`,
+  `client.py`, `parliament_api.py`, `iroha_python/client.py`, `tx.py`,
+  `connect_transport.py`, `torii_client_iso20022.py`; C# `Http/CanonicalRequestHeaders.cs`,
   `CanonicalRequest.cs`, `CanonicalRequest.ExactPath.cs`, `Torii/ToriiClient*.cs`;
   the `java/iroha_android` duplicates follow `specs/jvm_consolidation_inventory.md`.
 
@@ -1320,6 +1366,52 @@ Python `_multisig_account_id_archive`. Account ordering helpers (Swift
 use ID byte order. BLAKE2b with personalization and 48-byte output is needed in
 Kotlin (`Blake2b.kt`), Swift (`Blake2b.swift`, currently private) and C#
 (`Norito/Blake2b.cs`, currently unkeyed 32-byte only).
+
+**SDK canonical-request auth.** The request's auth object carries the signer's
+public key, and the signer stays a pure signing callback. No SDK reads the key
+from the account literal. In Python (`ToriiCanonicalRequestAuth.public_key`,
+`iroha_torii_client/client.py`) and Kotlin (`ToriiCanonicalRequestAuth.publicKey`)
+the key is optional until series step 6 and required for single-key requests
+after it. Every SDK classes `X-Iroha-Public-Key` as it classes
+`X-Iroha-Account`: the same reserved, credentialed and precomputed-header lists,
+and refusal on multisig witness requests. The Rust client and the JavaScript
+Node `ToriiClient` send the header. Python and Kotlin send it when the auth
+object holds the key. Remaining SDK items:
+
+1. JavaScript atomic private settlement (`atomicPrivateSettlement.js`
+   `SPONSOR_HEADER_NAMES`): the caller's sponsor header provider returns
+   exactly four headers, and a fifth is refused. It admits
+   `x-iroha-public-key` as a fifth header: strict padded base64 of 1 to 8,258
+   bytes, optional until series step 6 and required after it. The module also
+   runs in browsers, so its browser use waits for item 3.
+2. JavaScript signing callbacks: `buildCanonicalJsonRequest({ sign })`
+   (`canonicalRequest.js`) and `ToriiBrowserClient`'s
+   `canonicalRequestAuth: { accountId, sign }` gain an optional `publicKey`
+   (canonical key bytes) beside `sign`. It becomes required for single-key
+   requests at series step 6. The `privateKey` paths derive the key and change
+   no API.
+3. JavaScript browser transports send the header once Taira's CORS allow-lists
+   name it and are deployed (section 9.2). They are `toriiBrowserClient.js`,
+   `applicationPostAuth.js`, `atomicPrivateSettlement.js`, and direct browser
+   callers of `buildCanonicalRequestHeaders`, whose `includePublicKeyHeader`
+   defaults to false. Then `buildCanonicalJsonRequest` sends it, and the
+   `includePublicKeyHeader` switch is removed, so the header is unconditional
+   for single-key requests.
+4. Swift: `ToriiCanonicalRequest.buildHeaders` and every list that names
+   `X-Iroha-Account` gain the header, with the ABI 34 bridge build (series step
+   6). `CanonicalRequest.signingHeaders` sends the canonical key bytes. For SM2
+   `SigningKey.publicKey()` returns only the 65-byte point, so the private
+   `AccountAddress.canonicalPublicKeyPayload` (identifier length, identifier,
+   point) is exposed internally for it.
+5. C#: `CanonicalRequestHeaders` gains the key and `ToDictionary` the header
+   (`Http/CanonicalRequest.cs`, `CanonicalRequest.ExactPath.cs`,
+   `CanonicalRequestHeaders.cs`, `Torii/ToriiClient*.cs`). `BuildHeaders` holds
+   the Ed25519 seed and derives the key, so no API changes.
+6. Python and Kotlin: the key becomes required for single-key requests at
+   series step 6. Python's own call sites (SoraFS reputation, hedging billing,
+   onboarding current state) pass the auth object's key, and the fee quote
+   (`iroha_python/tx.py`) passes the key pair's. Kotlin builds no auth object
+   itself; applications pass the key.
 
 Pre-existing defect fixed on the way: C# `CurveId`
 (`csharp/src/Hyperledger.Iroha.Sdk/Address/CurveId.cs`) lacks identifiers
@@ -1664,8 +1756,8 @@ symbols).
   - `iroha multisig inspect` (`iroha_cli/src/main_shared.rs`) fetches the
     controller through Torii and checks `policy.account_id() == id` before
     printing members and threshold; it no longer prints a CTAP2 digest.
-  - `TransactionBuilder::try_sign_multisig` and the client builder take the
-    policy (section 4); the SDK multisig types follow (section 6.7).
+  - `TransactionBuilder::try_sign_multisig_with_policy` and the client builder
+    take the policy (section 4); the SDK multisig types follow (section 6.7).
 
 ## 8. Display and QR
 
@@ -1739,6 +1831,21 @@ reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
 and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
 Taira's fresh genesis invalidates.
+
+The defaults themselves are built from keys, so they take the build's layout:
+`pipeline::gas_tech_account()` (from `governance::bond_escrow_account()`),
+`nexus::fees::fee_sink_account()` (the same account), which
+`governance::sorafs_pin_fee::treasury_account()` and `Gas::default` read, and
+`nexus::fees::sponsor_vault_custody_account_id()`. The three literals remain as
+retired-layout values with named readers.
+`account_defaults_built_from_keys_are_the_retired_literals`
+(`defaults_tests.rs`) pins each one against its built default. Only tests read
+`FEE_SINK_ACCOUNT_ID` and `SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`.
+`GAS_TECH_ACCOUNT_ID` is still read in `iroha_core` (`kiso.rs`, `state.rs`,
+`state/deserialize_world.rs`, `pipeline/overlay.rs`,
+`pipeline_gas_policy/gas_admission.rs`) and `iroha_torii` (`test_utils.rs`).
+Those readers move to `gas_tech_account()`. The literals and the pin go with
+the regeneration.
 
 Networks:
 
@@ -2321,7 +2428,12 @@ only):
 
 ### 9.4 Landing order
 
-Every commit compiles and passes its tests. The cutover lands in four phases.
+Every commit compiles, and its logic tests pass. The pinned-byte fixtures and
+goldens of section 9.1 cannot pass throughout: the transaction frame changes at
+series step 1, when the witness field is added, and again at the flip, and they
+regenerate once, in phase 4. They are expected to fail from the first series
+commit until regeneration, and no series commit is deployable. The cutover lands
+in four phases.
 
 1. **Preparation.** Additive changes, each deployable to Taira's current chain:
    - consumers move off the APIs that section 4 deletes;
@@ -2345,8 +2457,8 @@ Every commit compiles and passes its tests. The cutover lands in four phases.
    `AccountId::is_bound_to`) compare a witness with the embedded controller
    until the flip and with the commitment after it, so every check in the
    series is enforced before the flip. In order:
-   1. the transaction witness and the admission order (sections 5.2 to 5.4
-      and 5.8);
+   1. the transaction witness and the admission order (sections 5.2 to 5.4;
+      the fee basis gains its witness term at the flip, section 5.8);
    2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
    3. the object witnesses of section 6.2;
    4. the controller record, with registration, rekey and the multisig single
@@ -2355,13 +2467,26 @@ Every commit compiles and passes its tests. The cutover lands in four phases.
    6. the Torii header requirement, with Connect (section 6.4), bridge ABI 34
       and the SDKs (sections 6.3 and 6.7).
 
+   Series step 1 is one commit. It spans the data model (the carried witness
+   and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
+   admission path of section 5.3, and the consumers that the changed types
+   break at compile time. It cannot be split. Once the transaction carries a
+   witness, an admission path that uses the witness without the binding check
+   verifies the signature under a key the sender chose, so the sender could
+   name any authority. The single-Ed25519 fast paths
+   (`has_single_ed25519_signature`, `parsed_single_ed25519_key`), for example,
+   verify without calling `verify_signature`.
+
    The first series commit adds the section 9.1 declaration to
    `first_release_history_cutover.md` and `first_release_history_cutover.json`.
    No series commit is deployable to Taira's current chain.
 3. **Flip.** One change swaps the `AccountId` representation for the 50-byte
    commitment (section 2), switches the accessors that derive a controller
    from the ID to the carried witness or the controller record, and deletes the
-   embedded layout.
+   embedded layout. In the same change `fee_metered_bytes` adds the witness term
+   (section 5.8), and `build_with_signature(signature)`,
+   `try_sign_multisig(signers)` and `sign_multisig(signers)` are deleted
+   (section 4).
 4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
    section 9.1 regenerate, the deleted APIs and the retired-layout code are
    removed (section 9.3.6), and Taira takes its fresh genesis (section 9.2).
@@ -2623,6 +2748,27 @@ Decided during implementation (2026-12-10), for owner review:
   signer key; the signer is the policy's member at index 0, as the builder
   admits only 1-of-1 policies, and a wider builder takes a member index, not a
   key (section 6.7).
+- The fee basis's witness term is the bare canonical Norito length of the
+  `AuthorityWitness` value (50 bytes for an Ed25519 single key), without the
+  envelope's field prefix. `fee_metered_bytes` adds it at the flip, and step
+  L's envelope bound counts the controller twice from series step 1 until the
+  flip (section 5.8).
+- The fee payment intent check keeps its place before L and W1 (section 5.3).
+- The surviving signing APIs are `try_sign_multisig_with_policy` (with
+  `sign_multisig_with_policy`) and `try_build_with_signature`.
+  `build_with_signature`, `try_sign_multisig` and `sign_multisig` are deleted
+  at the flip after a series commit moves their callers (section 4).
+- `MalformedAuthorityWitness` carries diagnostic text, which no stored, hashed
+  or event output contains. MCP gains one closed code per new
+  `TransactionSignatureError` variant (section 4).
+- Logic tests pass at every commit. The pinned-byte fixtures and goldens fail
+  from the first series commit until regeneration. Series step 1 is one commit
+  across the data model, Core's W1 to W4 on every path and the compile-time
+  consumers (section 9.4).
+- The SDK canonical-request auth object carries the public key and the signer
+  stays a signing callback. The key is optional until series step 6 and
+  required for single-key requests after it, and every SDK classes
+  `X-Iroha-Public-Key` as it classes `X-Iroha-Account` (section 6.7).
 
 Still open:
 
@@ -2951,6 +3097,33 @@ Still open:
     and require every deployment to size its proxies and Torii head budget for
     the largest witness it admits, with or without a smaller limit at the
     public edge.
+29. Nothing signals the wire change to SDKs. `DATA_MODEL_VERSION`
+    (`iroha_data_model/src/lib.rs`) stays 4. Torii advertises it in
+    `GET /v1/node/capabilities` (`runtime.rs` `NodeCapabilitiesResponse`) and
+    in the governance capabilities (`gov.rs`). The clients compare it with
+    their own constant:
+    - Rust `evaluate_node_compatibility` (`iroha/src/client.rs`);
+    - Kotlin `ToriiTransactionCompatibility.EXPECTED_DATA_MODEL_VERSION`;
+    - JavaScript `toriiCompatibility.js`;
+    - Python `iroha_python/client.py` `DATA_MODEL_VERSION` and
+      `parliament_api.py`;
+    - Swift `ToriiNodeCapabilities.expectedDataModelVersion`.
+
+    The same response's `signed_transaction_schema_hash_hex` is
+    `norito::schema::identity::frame_hash::<SignedTransaction>()`, a hash of
+    the declared frame name (`norito.md`, "Schema Hash Details"). Neither the
+    added witness field nor the changed layout of the types that contain
+    `AccountId` changes it. The Rust client, Kotlin, Swift and JavaScript
+    `smartContractDeployment.js` compare it. `norito.md` also says a frame name
+    must not be reused for a different layout. No peer handshake reads either
+    value. The handshake binds the `NetworkId` and the host profiles
+    (`first_release_history_cutover.md`). Taira's fresh genesis changes its
+    `NetworkId`; Minamoto keeps its `NetworkId` through the adoption.
+    Recommendation (coordinator, for owner
+    review): bump `DATA_MODEL_VERSION` once, at the flip, together with every
+    SDK constant, so that an SDK and a node from opposite sides of the flip
+    refuse each other. Decision needed: the bump, and whether the declared
+    frame names of the changed types change as well.
 
 ## Appendix A. Reference algorithm
 
