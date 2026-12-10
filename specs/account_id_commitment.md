@@ -996,7 +996,8 @@ payload to the witness.
   `baseline.rs`, `profile.rs`, `ivm_abi/tests/fixtures/axt_golden.rs`,
   `ivm/src/prebuilt_fixtures.rs`, `ivm/tests/baseline_v1_fixtures.rs`,
   `ivm/tests/baseline_v1_differential.rs`, `ivm/tests/fixtures/baseline_v1/`
-  (README and `oracle/oracle.jsonl`), `iroha_data_model/tests/fixtures/abi_v1_hash.rs`,
+  (README, `manifest.json`, `descriptors/frozen_values.json` and
+  `oracle/oracle.jsonl`), `iroha_data_model/tests/fixtures/abi_v1_hash.rs`,
   `iroha_core/src/release_identity.rs`,
   `iroha_core/src/snapshot/byte_accounting_tests.rs`,
   `scripts/ivm_baseline_v1/capture.py`, `ivm/docs/syscalls.md` (ABI Evolution
