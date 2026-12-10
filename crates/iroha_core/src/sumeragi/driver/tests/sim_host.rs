@@ -343,7 +343,7 @@ impl Host for DriverHost {
                     return;
                 };
                 assert_eq!(seq, op, "one write in flight");
-                let result = if ok { Ok(()) } else { Err(write) };
+                let result = if ok { Ok(()) } else { Err(write.into()) };
                 Completion::Persisted { seq, result }
             }
             Done::Written { ok, .. } => Completion::Exec(ExecDone::Appended {

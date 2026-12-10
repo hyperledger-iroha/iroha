@@ -3,9 +3,13 @@
 //! backoff and never skipped (the instance is silent meanwhile), and the durable watermark
 //! releases the O2 barrier. Records replace each other atomically, so a record still queued is
 //! superseded by a newer one of the same key (the queue holds at most one per key, whatever a
-//! failing disk does); a body still queued at an applied height is dropped with the pruning
-//! that would delete it. Also the §7.4 record-provenance steps at start: the store-id check and
-//! the installation event of every `(instance, key)`.
+//! failing disk does); a body at an applied height is dropped with the pruning that would
+//! delete it, whether it is queued or fails in flight. A body the store refuses for capacity
+//! ([`BodyCapacityRefusal`]; a filesystem `ENOSPC` is an I/O fault and is retried) is not
+//! retried and holds nothing behind it: the kernel reports it, and no
+//! proposal of it or Prepare vote for it leaves this node (§7.4 body durability). Also the §7.4
+//! record-provenance steps at start: the store-id check and the installation event of every
+//! `(instance, key)`.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -19,7 +23,7 @@ use iroha_sumeragi::{
     types::{Hash32, Millis, PublicKey},
 };
 
-use super::traits::{BodyStore, LogEntry, RecordStore};
+use super::traits::{BodyCapacityRefusal, BodyStore, LogEntry, RecordStore};
 
 /// One durable write.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +34,48 @@ pub enum Write {
     Body(Box<AvailableBody>),
     /// Drop the stored bodies at or below a height after its apply.
     Prune(u64),
+}
+
+/// A write that did not become durable, back from the persistence thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    /// The write.
+    pub write: Write,
+    /// The store refused it for capacity ([`BodyCapacityRefusal`]), not for an I/O fault such
+    /// as a filesystem `ENOSPC`. Only a body is refused this way ([`BodyStore::put`] at its cap).
+    pub full: bool,
+}
+
+impl From<Write> for Failed {
+    /// A write that failed for an I/O fault (retried).
+    fn from(write: Write) -> Self {
+        Self { write, full: false }
+    }
+}
+
+/// What the queue did with a write that failed ([`PersistQueue::failed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Back at the head, retried after the backoff.
+    Retried,
+    /// A record that a newer queued record of its key supersedes was dropped
+    /// ([`Barrier::superseded`] moves its waiters to `newer`).
+    ///
+    /// [`Barrier::superseded`]: super::barrier::Barrier::superseded
+    Superseded {
+        /// The dropped record.
+        old: u64,
+        /// The record that supersedes it.
+        newer: u64,
+    },
+    /// A body at or below a height already queued for pruning was dropped: its height is
+    /// applied, and the committed body lives in the block store.
+    Pruned,
+    /// A body the store refused for capacity was dropped without a retry; the writes behind it
+    /// go on.
+    Refused(Box<AvailableBody>),
+    /// Not the write in flight: nothing changed.
+    Unknown,
 }
 
 /// Retry delays after consecutive failures: `initial`, doubling, at most `max`.
@@ -72,6 +118,8 @@ pub struct PersistQueue {
     retry_at: Option<Millis>,
     durable: u64,
     backoff: Backoff,
+    /// The highest height of a `Prune` queued so far (queued or performed).
+    pruned: u64,
 }
 
 impl PersistQueue {
@@ -85,13 +133,16 @@ impl PersistQueue {
             retry_at: None,
             durable: 0,
             backoff,
+            pruned: 0,
         }
     }
 
     /// Queue a write; returns its sequence number. A `Prune(h)` first drops the queued bodies
-    /// at heights `≤ h` (it would delete them).
+    /// at heights `≤ h` (it would delete them); a body of such a height that is in flight is
+    /// dropped if it fails ([`Self::failed`]).
     pub fn push(&mut self, write: Write) -> u64 {
         if let Write::Prune(height) = &write {
+            self.pruned = self.pruned.max(*height);
             self.queue
                 .retain(|(_, w)| !matches!(w, Write::Body(b) if b.header().height <= *height));
         }
@@ -135,25 +186,49 @@ impl PersistQueue {
         self.durable
     }
 
-    /// Write `seq` failed: it goes back to the head and is retried after the backoff — unless
-    /// it is a record that a newer queued record of the same key supersedes, which is dropped;
-    /// then `(seq, newer)` is returned ([`Barrier::superseded`]).
-    ///
-    /// [`Barrier::superseded`]: super::barrier::Barrier::superseded
-    pub fn failed(&mut self, seq: u64, write: Write, now: Millis) -> Option<(u64, u64)> {
+    /// Write `seq` failed. A body at or below a height queued for pruning is dropped (a `Prune`
+    /// queued while it was in flight would otherwise wait behind it forever); a body the store
+    /// refused for capacity is dropped without a retry, and the writes behind it go on. Nothing
+    /// waits for a body itself: the barrier holds effects behind safety records only. A record
+    /// that a newer queued record of the same key supersedes is dropped
+    /// ([`Failure::Superseded`]). Anything else goes back to the head and is retried after the
+    /// backoff, never skipped.
+    pub fn failed(&mut self, seq: u64, failed: Failed, now: Millis) -> Failure {
         if self.in_flight != Some(seq) {
-            return None;
+            return Failure::Unknown;
         }
         self.in_flight = None;
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at = Some(now.saturating_add(self.backoff.delay(self.failures)));
+        let Failed { write, full } = failed;
+        if let Write::Body(body) = write {
+            if body.header().height <= self.pruned
+                && !cfg!(all(test, sumeragi_core_mutation = "HC817"))
+            {
+                self.failures = 0;
+                self.retry_at = None;
+                return Failure::Pruned;
+            }
+            if full && !cfg!(all(test, sumeragi_core_mutation = "HC818")) {
+                self.failures = 0;
+                self.retry_at = None;
+                return Failure::Refused(body);
+            }
+            self.backoff_after_failure(now);
+            self.queue.push_front((seq, Write::Body(body)));
+            return Failure::Retried;
+        }
+        self.backoff_after_failure(now);
         if let Write::Record(record) = &write
             && let Some(newer) = self.queued_record(record)
         {
-            return Some((seq, newer));
+            return Failure::Superseded { old: seq, newer };
         }
         self.queue.push_front((seq, write));
-        None
+        Failure::Retried
+    }
+
+    fn backoff_after_failure(&mut self, now: Millis) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now.saturating_add(self.backoff.delay(self.failures)));
     }
 
     /// The sequence number of the queued record of `record`'s `(instance, key)`, if any.
@@ -209,8 +284,9 @@ impl PersistQueue {
     }
 }
 
-/// Perform one write on the stores (the persistence thread); the write comes back on failure.
-/// A store that panics fails the write (it is retried like an I/O error, §12.5).
+/// Perform one write on the stores (the persistence thread); the write comes back on failure,
+/// marked when the store refused a body for capacity ([`BodyCapacityRefusal`]). A store that
+/// panics fails the write (it is retried like an I/O error, §12.5).
 ///
 /// # Errors
 /// The write, when it did not become durable.
@@ -219,7 +295,7 @@ pub fn perform<R, B>(
     bodies: &B,
     crypto: &dyn Crypto,
     write: Write,
-) -> Result<(), Write>
+) -> Result<(), Failed>
 where
     R: RecordStore + ?Sized,
     B: BodyStore + ?Sized,
@@ -241,8 +317,13 @@ where
             Ok(())
         }
         Err(error) => {
-            iroha_logger::warn!(%error, "sumeragi persistence failed; retrying");
-            Err(write)
+            let full = matches!(write, Write::Body(_)) && BodyCapacityRefusal::is(&error);
+            if full {
+                iroha_logger::warn!(%error, "sumeragi body store refused a body for capacity");
+            } else {
+                iroha_logger::warn!(%error, "sumeragi persistence failed; retrying");
+            }
+            Err(Failed { write, full })
         }
     }
 }
@@ -492,12 +573,12 @@ mod tests {
         queue.push(record(1));
         queue.push(Write::Prune(1));
         let (seq, write) = queue.next(100).unwrap();
-        queue.failed(seq, write, 100);
+        assert_eq!(queue.failed(seq, write.into(), 100), Failure::Retried);
         assert_eq!(queue.wakeup(), 110);
         assert!(queue.next(109).is_none(), "backing off");
         let (again, write) = queue.next(110).unwrap();
         assert_eq!(again, 1, "the failed write is retried first");
-        queue.failed(again, write, 110);
+        queue.failed(again, write.into(), 110);
         assert_eq!(queue.wakeup(), 130, "the delay doubles");
         let (again, _) = queue.next(130).unwrap();
         assert_eq!(queue.done(again), 1);
@@ -566,7 +647,10 @@ mod tests {
         queue.push_record(r.clone());
         let (seq, write) = queue.next(0).unwrap();
         assert_eq!(queue.push_record(r.clone()), (2, None));
-        assert_eq!(queue.failed(seq, write, 0), Some((1, 2)));
+        assert_eq!(
+            queue.failed(seq, write.into(), 0),
+            Failure::Superseded { old: 1, newer: 2 }
+        );
         assert_eq!(queue.queued_records(), 1);
         assert!(
             queue.next(5).is_none(),
@@ -574,7 +658,11 @@ mod tests {
         );
         let (seq, write) = queue.next(10).unwrap();
         assert_eq!(seq, 2);
-        assert_eq!(queue.failed(seq, write, 10), None, "nothing newer: retried");
+        assert_eq!(
+            queue.failed(seq, write.into(), 10),
+            Failure::Retried,
+            "nothing newer: retried"
+        );
         assert_eq!(queue.queued_records(), 1);
         assert_eq!(queue.next(30).map(|(s, _)| s), Some(2));
     }
@@ -589,7 +677,7 @@ mod tests {
         let write = record(4);
         assert_eq!(
             perform(&records, &bodies, &crypto, write.clone()),
-            Err(write.clone())
+            Err(write.clone().into())
         );
         assert_eq!(perform(&records, &bodies, &crypto, write), Ok(()));
     }
@@ -610,7 +698,101 @@ mod tests {
         ));
         records.fail_next(1);
         let back = perform(&records, &bodies, &crypto, Write::Record(r.clone()));
-        assert_eq!(back, Err(Write::Record(r)));
+        assert_eq!(back, Err(Write::Record(r).into()));
+    }
+
+    fn body_write(height: u64, tag: u8) -> Write {
+        Write::Body(Box::new(super::super::tests::block(
+            height,
+            Hash32([tag; 32]),
+            Hash32::ZERO,
+            &[tag; 10],
+        )))
+    }
+
+    /// F1 (a): a body in flight when the `Prune` of its height is queued, and then failing, is
+    /// dropped, not put back in front of the `Prune` (a store too full for the body would refuse
+    /// it forever, and the `Prune` that frees the store would wait behind it). A body above every
+    /// pruned height is still retried.
+    #[test]
+    fn a_failed_body_at_a_pruned_height_is_dropped() {
+        let mut queue = PersistQueue::new(Backoff::default());
+        queue.push(body_write(5, 1));
+        let (seq, write) = queue.next(0).unwrap();
+        let prune = queue.push(Write::Prune(5));
+        assert_eq!(queue.failed(seq, write.into(), 0), Failure::Pruned);
+        assert_eq!(
+            queue.wakeup(),
+            Millis::MAX,
+            "no backoff for a dropped write"
+        );
+        assert_eq!(
+            queue.next(0).map(|(s, _)| s),
+            Some(prune),
+            "the prune is next"
+        );
+        queue.done(prune);
+        queue.push(body_write(6, 2));
+        let (seq, write) = queue.next(0).unwrap();
+        assert_eq!(queue.failed(seq, write.into(), 0), Failure::Retried);
+        assert_eq!(
+            queue.next(10).map(|(s, _)| s),
+            Some(seq),
+            "height 6 is not pruned"
+        );
+    }
+
+    /// F1 (b): a body the store refuses for capacity is dropped without a retry or a backoff,
+    /// and the safety record behind it is written next: a full body store holds no record.
+    /// A body that fails for an I/O fault is still retried before anything behind it.
+    #[test]
+    fn a_body_refused_for_capacity_holds_nothing_behind_it() {
+        let mut queue = PersistQueue::new(Backoff::default());
+        queue.push(body_write(5, 1));
+        let record_seq = queue.push(record(5));
+        let (seq, write) = queue.next(0).unwrap();
+        let Failure::Refused(body) = queue.failed(seq, Failed { write, full: true }, 0) else {
+            panic!("refused for capacity")
+        };
+        assert_eq!(body.header().height, 5);
+        assert_eq!(queue.next(0).map(|(s, _)| s), Some(record_seq));
+        assert_eq!(queue.done(record_seq), record_seq, "the record is durable");
+        queue.push(body_write(5, 2));
+        queue.push(record(5));
+        let (seq, write) = queue.next(0).unwrap();
+        assert_eq!(queue.failed(seq, write.into(), 0), Failure::Retried);
+        assert!(queue.next(5).is_none(), "an I/O fault backs off");
+        assert_eq!(
+            queue.next(10).map(|(s, _)| s),
+            Some(seq),
+            "and retries the body first"
+        );
+    }
+
+    /// `perform` marks a body the store refused for capacity, and only a body.
+    #[test]
+    fn perform_marks_a_capacity_refusal() {
+        let crypto = FakeCrypto::new();
+        let records = FakeRecords::default();
+        let bodies = super::super::tests::fakes::FakeBodies::default();
+        bodies.set_capacity(Some(0));
+        let write = body_write(3, 7);
+        assert_eq!(
+            perform(&records, &bodies, &crypto, write.clone()),
+            Err(Failed { write, full: true })
+        );
+        bodies.set_capacity(None);
+        bodies.fail_next(1);
+        let write = body_write(3, 7);
+        assert_eq!(
+            perform(&records, &bodies, &crypto, write.clone()),
+            Err(Failed { write, full: false })
+        );
+        // A filesystem ENOSPC is an I/O fault, retried: only the store's own bound is final.
+        let enospc = std::io::Error::from_raw_os_error(28);
+        assert_eq!(enospc.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!BodyCapacityRefusal::is(&enospc));
+        assert!(BodyCapacityRefusal::is(&BodyCapacityRefusal::error()));
     }
 
     /// The store-id check marks every key of a mismatched log imported as one event: the marks

@@ -92,7 +92,7 @@ use iroha_sumeragi::{
         LocalParams,
     },
     crypto::{Crypto, Signer},
-    message::{ByteAdmissionError, Evidence, TrafficClass, WireMessage},
+    message::{ByteAdmissionError, Evidence, TrafficClass, VoteKind, WireMessage},
     pacemaker::FRAME_OVERHEAD,
     safety::RecordState,
     types::{
@@ -107,7 +107,7 @@ use self::{
     barrier::{Barrier, HeldLimits},
     exec::{ExecDone, ExecOp, ExecSched},
     ingress::{Ingress, IngressLimits},
-    persist::{Backoff, PersistQueue, Write},
+    persist::{Backoff, Failed, Failure, PersistQueue, Write},
     serve::{ServeLimits, ServeRequest, ServeSched, Served},
     traits::{
         BlockStore, BodyStore, Clock, Executor, Frame, Net, Observer, PendingSend,
@@ -213,12 +213,13 @@ pub enum Op {
     reason = "Variants retain their original paid owners across suspension and retry without new unbudgeted allocations."
 )]
 pub enum Completion {
-    /// Write `seq` became durable, or failed and comes back to be retried.
+    /// Write `seq` became durable, or failed and comes back (to be retried, or dropped when it
+    /// is a body the store refused for capacity or of a pruned height).
     Persisted {
         /// Sequence number.
         seq: u64,
         /// Its result.
-        result: Result<(), Write>,
+        result: Result<(), Failed>,
     },
     /// The executor answered its operation.
     Exec(ExecDone),
@@ -363,6 +364,14 @@ pub struct Kernel {
     serve: ServeSched,
     out: VecDeque<Op>,
     frame_limit: u64,
+    /// Body writes queued or in flight: sequence number → (block hash, height).
+    body_writes: BTreeMap<u64, (Hash32, u64)>,
+    /// `Executed` answers for blocks whose body write is not resolved yet (§7.4 body
+    /// durability: the core signs a block only once its body is durable or refused).
+    awaiting_body: BTreeMap<Hash32, Vec<Event>>,
+    /// Blocks whose body the store refused for capacity, with their heights, until applied:
+    /// no proposal of them and no Prepare vote for them leaves this node.
+    unstored: BTreeMap<Hash32, u64>,
     /// Local time of the latest call that told it.
     now: Millis,
     /// Prometheus telemetry of the instance (never read back by the kernel).
@@ -411,6 +420,9 @@ impl Kernel {
             serve: ServeSched::new(config.serve),
             out: VecDeque::new(),
             frame_limit: config.frame_limit,
+            body_writes: BTreeMap::new(),
+            awaiting_body: BTreeMap::new(),
+            unstored: BTreeMap::new(),
             now: start.now,
             metrics: None,
         };
@@ -512,8 +524,11 @@ impl Kernel {
                 }
                 Action::StoreBody { block } => {
                     // An applied height lives in the block store.
-                    if block.header().height > self.exec.applied() {
-                        self.persist.push(Write::Body(Box::new(block)));
+                    let height = block.header().height;
+                    if height > self.exec.applied() {
+                        let block_hash = block.hash(&*self.hasher);
+                        let seq = self.persist.push(Write::Body(Box::new(block)));
+                        self.body_writes.insert(seq, (block_hash, height));
                     }
                 }
                 Action::Execute {
@@ -572,6 +587,55 @@ impl Kernel {
         self.collect();
     }
 
+    /// Whether `msg` is a proposal of, or a Prepare vote for, a block whose body the store
+    /// refused for capacity (§7.4 body durability: such a signature never leaves this node).
+    fn signs_unstored(&self, msg: &WireMessage) -> bool {
+        if self.unstored.is_empty() || cfg!(all(test, sumeragi_core_mutation = "HC819")) {
+            return false;
+        }
+        let block_hash = match msg {
+            WireMessage::Proposal(p) => p.proposal.header.hash(&*self.hasher),
+            WireMessage::Vote(vote) if vote.kind == VoteKind::Prepare => vote.block_hash,
+            _ => return false,
+        };
+        self.unstored.contains_key(&block_hash)
+    }
+
+    /// The body write `seq` is resolved: durable (`stored`), refused or dropped. The `Executed`
+    /// answers that waited for it go to the core if it is durable, and are dropped otherwise.
+    fn body_resolved(&mut self, seq: u64, stored: bool) -> Option<(Hash32, u64)> {
+        let (block_hash, height) = self.body_writes.remove(&seq)?;
+        if self
+            .body_writes
+            .values()
+            .any(|(other, _)| *other == block_hash)
+        {
+            return Some((block_hash, height));
+        }
+        if let Some(events) = self.awaiting_body.remove(&block_hash)
+            && stored
+        {
+            self.local.extend(events);
+        }
+        Some((block_hash, height))
+    }
+
+    /// The height `height` is applied and its stored bodies pruned: forget its body writes,
+    /// the answers that waited for them and its refused bodies.
+    fn bodies_applied(&mut self, height: u64) {
+        let mut dropped = Vec::new();
+        self.body_writes.retain(|_, (block_hash, h)| {
+            if *h <= height {
+                dropped.push(*block_hash);
+            }
+            *h > height
+        });
+        for block_hash in dropped {
+            self.awaiting_body.remove(&block_hash);
+        }
+        self.unstored.retain(|_, h| *h > height);
+    }
+
     /// Carry out an effect the barrier let through.
     fn effect(&mut self, action: Action) {
         // A tick or an older local event may ask for the same source before Core
@@ -618,6 +682,11 @@ impl Kernel {
     }
 
     fn send(&mut self, to: Vec<PublicKey>, msg: WireMessage) {
+        // §7.4 body durability: no proposal of, or Prepare vote for, a block whose body the
+        // store refused leaves this node.
+        if self.signs_unstored(&msg) {
+            return;
+        }
         let to: Vec<PublicKey> = to.into_iter().filter(|k| !self.own.contains(k)).collect();
         if !to.is_empty() {
             self.out.push_back(Op::Send { to, msg });
@@ -653,6 +722,26 @@ impl Kernel {
                     self.out.push_back(Op::Report(Report::FrameLimit(exceeded)));
                 }
             }
+            // §7.4 body durability: the verdict that lets the core Prepare-vote a block waits
+            // for that block's body to be durable, and is never given for a refused body.
+            if let Event::Executed { block_hash, .. } = &event
+                && !cfg!(all(test, sumeragi_core_mutation = "HC819"))
+            {
+                if self
+                    .body_writes
+                    .values()
+                    .any(|(pending, _)| pending == block_hash)
+                {
+                    self.awaiting_body
+                        .entry(*block_hash)
+                        .or_default()
+                        .push(event);
+                    continue;
+                }
+                if self.unstored.contains_key(block_hash) {
+                    continue;
+                }
+            }
             self.local.push_back(event);
         }
     }
@@ -664,18 +753,32 @@ impl Kernel {
             Completion::Persisted { seq, result } => match result {
                 Ok(()) => {
                     let durable = self.persist.done(seq);
+                    if let Some((block_hash, _)) = self.body_resolved(seq, true) {
+                        self.unstored.remove(&block_hash);
+                    }
                     for effect in self.barrier.release(durable) {
                         self.effect(effect);
                     }
                 }
-                Err(write) => {
-                    if let Some((old, newer)) = self.persist.failed(seq, write, now) {
-                        self.barrier.superseded(old, newer);
+                Err(failed) => match self.persist.failed(seq, failed, now) {
+                    Failure::Superseded { old, newer } => self.barrier.superseded(old, newer),
+                    Failure::Pruned => {
+                        self.body_resolved(seq, false);
                     }
-                }
+                    Failure::Refused(_) => {
+                        if let Some((block_hash, height)) = self.body_resolved(seq, false) {
+                            self.unstored.insert(block_hash, height);
+                            self.out.push_back(Op::Report(Report::Fault(
+                                LocalFault::BodyStoreFull { height, block_hash },
+                            )));
+                        }
+                    }
+                    Failure::Retried | Failure::Unknown => {}
+                },
             },
             Completion::Exec(done) => {
                 if let Some(height) = self.exec.done(now, done) {
+                    self.bodies_applied(height);
                     self.persist.push(Write::Prune(height));
                     self.serve.push(
                         ServeRequest::Payload(Box::new(payload_worker::PayloadWork::Applied(

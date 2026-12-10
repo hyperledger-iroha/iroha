@@ -714,7 +714,7 @@ fn body_read_refund_callbacks_reenter_after_physical_read_lock_release() {
 }
 
 #[test]
-fn distinct_body_handles_share_one_capacity_lock_and_retained_loser_retries_after_prune() {
+fn distinct_body_handles_share_one_capacity_lock_and_a_capacity_refusal_is_final() {
     let root = tempfile::tempdir().unwrap();
     let (first_body, first_source, first_budget) = fixture(1025);
     let (second_body, second_source, second_budget) = fixture(3000);
@@ -779,38 +779,19 @@ fn distinct_body_handles_share_one_capacity_lock_and_retained_loser_retries_afte
     };
     assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::StorageFull);
     assert!(loser.bytes().unwrap() <= limit);
-    let pointer = loser
-        .pending_write
-        .lock()
-        .as_mut()
-        .unwrap()
-        .prepared
-        .prepare(budget)
-        .unwrap()
-        .as_ptr();
-    let charged = budget.reserved_bytes();
+    // The refusal is final: nothing of the body was published and its prepared bytes are
+    // released, so another body is not held behind it.
+    assert!(loser.pending_write.lock().is_none());
     loser.prune_through(source.height()).unwrap();
     assert_eq!(loser.bytes().unwrap(), 0);
-    assert_eq!(
-        loser
-            .pending_write
-            .lock()
-            .as_mut()
-            .unwrap()
-            .prepared
-            .prepare(budget)
-            .unwrap()
-            .as_ptr(),
-        pointer
-    );
-    assert_eq!(budget.reserved_bytes(), charged);
+    // A later fresh write of the same body is an ordinary write.
     loser.put(&source.block_hash(), body).unwrap();
     assert!(loser.pending_write.lock().is_none());
     assert_eq!(&restored(loser, &source, budget), body);
 }
 
 #[test]
-fn explicit_retirement_releases_only_pending_height_and_preserves_original_publication_bytes() {
+fn explicit_retirement_releases_a_pending_publication_of_its_height() {
     let root = tempfile::tempdir().unwrap();
     let (body, source, budget) = fixture(1025);
     let faults = Arc::new(FailPublishedSync::default());
@@ -823,6 +804,7 @@ fn explicit_retirement_releases_only_pending_height_and_preserves_original_publi
         faults.clone(),
     )
     .unwrap();
+    let before = budget.reserved_bytes();
     faults.0.store(true, Ordering::SeqCst);
     assert!(store.put(&source.block_hash(), &body).is_err());
     assert!(
@@ -834,41 +816,16 @@ fn explicit_retirement_releases_only_pending_height_and_preserves_original_publi
             .directory
             .is_some()
     );
-    let pointer = store
-        .pending_write
-        .lock()
-        .as_mut()
-        .unwrap()
-        .prepared
-        .prepare(&budget)
-        .unwrap()
-        .as_ptr();
-    let charged = budget.reserved_bytes();
     faults.0.store(false, Ordering::SeqCst);
+    // Below the pending height nothing is released.
+    store.prune_through(source.height() - 1).unwrap();
+    assert!(store.pending_write.lock().is_some());
+    // The persistence queue never writes a body of a pruned height again: the prune releases
+    // the pending publication and its prepared bytes.
     store.prune_through(source.height()).unwrap();
     assert!(store.retirement_authorized(source.height()));
-    assert!(
-        store
-            .pending_write
-            .lock()
-            .as_ref()
-            .unwrap()
-            .directory
-            .is_none()
-    );
-    assert_eq!(
-        store
-            .pending_write
-            .lock()
-            .as_mut()
-            .unwrap()
-            .prepared
-            .prepare(&budget)
-            .unwrap()
-            .as_ptr(),
-        pointer
-    );
-    assert_eq!(budget.reserved_bytes(), charged);
+    assert!(store.pending_write.lock().is_none());
+    assert!(budget.reserved_bytes() <= before);
     assert_eq!(store.bytes().unwrap(), 0);
     store.put(&source.block_hash(), &body).unwrap();
     assert_eq!(restored(&store, &source, &budget), body);

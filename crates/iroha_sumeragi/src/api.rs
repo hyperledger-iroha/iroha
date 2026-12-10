@@ -643,6 +643,15 @@ pub enum LocalFault {
         /// The new `T_req(nominal)`.
         t_req: Millis,
     },
+    /// Driver only, never emitted by the core: the body store refused the body of
+    /// `(height, block_hash)` for capacity (§7.4 body durability). No proposal of that block
+    /// and no Prepare vote for it leave this node until its height is applied.
+    BodyStoreFull {
+        /// Height of the block.
+        height: u64,
+        /// Its hash.
+        block_hash: Hash32,
+    },
 }
 
 /// Memory footprint counters of a core (§8.4), checked by the O-MEM oracle.

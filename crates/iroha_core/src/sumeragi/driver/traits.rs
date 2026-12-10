@@ -144,13 +144,42 @@ pub trait RecordStore: Send + Sync {
     }
 }
 
+/// The error payload of a body the store refused because it would exceed the store's own bound
+/// (§7.4 body durability). Only this refusal is final; a filesystem `ENOSPC` is an I/O fault
+/// that the driver retries like any other.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyCapacityRefusal;
+
+impl std::fmt::Display for BodyCapacityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sumeragi body store is full")
+    }
+}
+
+impl std::error::Error for BodyCapacityRefusal {}
+
+impl BodyCapacityRefusal {
+    /// The refusal as the error of [`BodyStore::put`].
+    pub fn error() -> io::Error {
+        io::Error::new(io::ErrorKind::StorageFull, Self)
+    }
+
+    /// Whether `error` is this refusal (and not, say, an `ENOSPC` of the filesystem).
+    pub fn is(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::StorageFull
+            && error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
 /// Durable store of block bodies the core accepted and that are not applied yet (§7.4 body
 /// durability), keyed by `(height, block_hash)`.
 pub trait BodyStore: BodyReader {
     /// Durably store `block` (hash `block_hash`).
     ///
     /// # Errors
-    /// A write failure (the driver retries, never skips).
+    /// [`BodyCapacityRefusal::error`] when the body would exceed the store's bound (final: the
+    /// driver drops the write and signs nothing for the block); any other error is a write
+    /// failure that the driver retries, never skips.
     fn put(&self, block_hash: &Hash32, block: &AvailableBody) -> io::Result<()>;
     /// Drop every body at or below `height` (applied heights live in the block store).
     ///

@@ -345,7 +345,7 @@ fn barrier_and_ordered_persistence() {
         0,
         Completion::Persisted {
             seq,
-            result: Err(write),
+            result: Err(write.into()),
         },
     );
     assert!(kernel.poll(5).is_empty());
@@ -600,7 +600,7 @@ fn failing_disk_bounds_the_queues_and_releases_in_batches() {
                     now,
                     Completion::Persisted {
                         seq,
-                        result: Err(write),
+                        result: Err(write.into()),
                     },
                 ),
                 Op::Exec(op) => complete_exec(&mut kernel, now, &op),

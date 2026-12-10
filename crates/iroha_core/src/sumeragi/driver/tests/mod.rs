@@ -10,6 +10,7 @@
 
 pub(super) mod fakes;
 
+mod body_store_full;
 mod conformance;
 mod file_stores;
 mod kernel;

@@ -7,12 +7,16 @@
 //! [`BodyStore::prune_through`] drops every height at or below the applied height (the
 //! committed body then lives in the block store).
 //!
-//! The store is bounded by [`BodyLimits::max_bytes`]: a body that would exceed it fails like a
-//! full disk and is retried by the persistence worker until pruning frees space. Uncommitted
-//! view churn can exhaust this finite capacity. Prepared bodies remain durable because a
-//! delayed valid certificate can still require them; deleting superseded in-memory proposals
-//! alone is not authority to evict their bodies. Capacity exhaustion stops persistence until
-//! storage is recovered, preserving custody rather than silently discarding certified work.
+//! The store is bounded by [`BodyLimits::max_bytes`]: a body that would exceed it is refused
+//! with [`BodyCapacityRefusal`], and the refusal is final. A filesystem `ENOSPC` is not this
+//! refusal: it fails the write like any I/O error, and the persistence queue retries it. Nothing of it was published, so its prepared
+//! bytes are released; the persistence queue does not retry it and holds nothing behind it, and
+//! the driver lets no proposal of that block or Prepare vote for it leave the node
+//! (`specs/sumeragi.md` §7.4 body durability). Uncommitted view churn can exhaust this finite
+//! capacity. Stored bodies remain durable until their height is applied because a delayed valid
+//! certificate can still require them; deleting superseded in-memory proposals alone is not
+//! authority to evict their bodies. A body whose height is pruned is never written again, so the
+//! prune also releases a publication of that height that is still pending.
 
 use std::{
     fs::File,
@@ -37,7 +41,10 @@ use std::fs;
 use super::{
     body_read::{BodyReadError, BodyReadJob, BodyReader, FileBodyRead},
     body_record::PreparedBodyWrite,
-    driver::{SharedCrypto, traits::BodyStore},
+    driver::{
+        SharedCrypto,
+        traits::{BodyCapacityRefusal, BodyStore},
+    },
     durable_artifact,
     records::{Faults, FsStep, NoFaults},
 };
@@ -332,10 +339,10 @@ impl BodyStore for FileBodyStore {
                         .checked_add(len)
                         .is_none_or(|total| total > self.limits.max_bytes)
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::StorageFull,
-                        "sumeragi body store is full",
-                    ));
+                    // A capacity refusal is final (the persistence queue does not retry it) and
+                    // nothing was published: release the prepared bytes with it.
+                    *pending = None;
+                    return Err(BodyCapacityRefusal::error());
                 }
                 let display = self.dir.join(&height);
                 if original.directory.is_none() {
@@ -367,18 +374,19 @@ impl BodyStore for FileBodyStore {
     }
 
     fn prune_through(&self, height: u64) -> io::Result<()> {
-        // Match put's pending-owner then operation-lock order. Explicit retirement may
-        // release a height handle, but never the pending original bytes or their funding.
+        // Match put's pending-owner then operation-lock order. A publication of a pruned height
+        // is never retried (the persistence queue drops such a body), so its bytes are released.
         let mut pending = self.pending_write.lock();
         let _guard = self.custody.lock()?;
         // Publish local applied-height authority before removing any path. An open
         // read may race with removal, but must still verify the same source again
         // in committed storage. This frontier is never inferred from disk absence.
         self.retirement_through.fetch_max(height, Ordering::Release);
-        if let Some(original) = pending.as_mut()
-            && original.prepared.body().header().height <= height
+        if pending
+            .as_ref()
+            .is_some_and(|original| original.prepared.body().header().height <= height)
         {
-            original.directory = None;
+            *pending = None;
         }
         self.custody.directory.visit_entries(|name| {
             self.custody.revalidate()?;

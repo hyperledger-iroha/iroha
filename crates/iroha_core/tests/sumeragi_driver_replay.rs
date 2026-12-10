@@ -315,7 +315,7 @@ fn timed_out_vote_waits_for_directory_sync_and_survives_restart() {
         ..FileAttempts::default()
     };
     let result = persist::perform(&records, &bodies, &crypto, write);
-    assert_eq!(result, Err(Write::Record(record.clone())));
+    assert_eq!(result, Err(Write::Record(record.clone()).into()));
     trace.extend(hook.0.lock().steps.drain(..).map(String::from));
     kernel.complete(now, Completion::Persisted { seq, result });
     assert_eq!(held_timeouts(&kernel), votes);

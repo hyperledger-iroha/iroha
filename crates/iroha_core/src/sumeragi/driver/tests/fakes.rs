@@ -27,8 +27,8 @@ use parking_lot::Mutex;
 use super::super::{
     DriverHandle, FrameLimitExceeded, Worker,
     traits::{
-        BlockStore, BodyStore, Clock, Executor, Frame, LogEntry, Net, Observer, PublicationError,
-        RecordStore, SendOutcome,
+        BlockStore, BodyCapacityRefusal, BodyStore, Clock, Executor, Frame, LogEntry, Net,
+        Observer, PublicationError, RecordStore, SendOutcome,
     },
 };
 
@@ -172,12 +172,19 @@ impl RecordStore for FakeRecords {
 pub struct FakeBodies {
     bodies: Mutex<BTreeMap<(u64, Hash32), AvailableBody>>,
     fail: Mutex<u32>,
+    capacity: Mutex<Option<usize>>,
 }
 
 impl FakeBodies {
     /// Fail the next `n` writes.
     pub fn fail_next(&self, n: u32) {
         *self.fail.lock() = n;
+    }
+
+    /// Hold at most `bodies` bodies (`None`: unbounded); a body beyond it is refused with
+    /// [`BodyCapacityRefusal`], like the file store at its byte cap.
+    pub fn set_capacity(&self, bodies: Option<usize>) {
+        *self.capacity.lock() = bodies;
     }
 
     /// Bodies held.
@@ -193,9 +200,13 @@ impl BodyStore for FakeBodies {
             *fail -= 1;
             return Err(io::Error::other("injected EIO"));
         }
-        self.bodies
-            .lock()
-            .insert((block.header().height, *block_hash), block.clone());
+        let mut bodies = self.bodies.lock();
+        let key = (block.header().height, *block_hash);
+        if !bodies.contains_key(&key) && self.capacity.lock().is_some_and(|cap| bodies.len() >= cap)
+        {
+            return Err(BodyCapacityRefusal::error());
+        }
+        bodies.insert(key, block.clone());
         Ok(())
     }
 

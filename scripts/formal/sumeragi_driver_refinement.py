@@ -395,7 +395,7 @@ _ARMS = {
     "routeRecord": ("route", "Action::PersistSafety(record) => {"),
     "routeHeld": ("route", "gated => {"),
     "completeAck": ("complete", "Ok(()) => {"),
-    "completeFailure": ("complete", "Err(write) => {"),
+    "completeFailure": ("complete", "Err(failed) => match self.persist.failed(seq, failed, now) {"),
 }
 
 for key in ("restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
