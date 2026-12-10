@@ -9,9 +9,13 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import Enum
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, Sequence, Union, cast
 
-from ._account_id import decode_canonical_i105_account_id
+from ._account_id import (
+    AccountIdLayoutError,
+    account_id_is_single_key,
+    decode_canonical_i105_account_id,
+)
 from ._canonical_values import _canonical_quantity, _offline_canonical_asset_definition_id
 
 _U64_MAX = (1 << 64) - 1
@@ -255,6 +259,25 @@ def _account_id(value: Any, context: str) -> str:
     except ValueError as exc:
         raise TypeError(f"{context} must be an exact canonical I105 account id") from exc
     return literal
+
+
+def _require_distinct_single_key_providers(canonical_ids: Sequence[bytes], context: str) -> None:
+    """Require five distinct single-key reference providers.
+
+    Rust admits a provider only if its account is single-key
+    (``AccountClass::SingleKey``): the class the owner reads from the header,
+    whatever the key's curve or width. Complete canonical originals are compared, so
+    changing the I105 network sentinel cannot make a repeated signing key appear to
+    be an independent provider.
+    """
+
+    message = f"{context} requires five distinct single-signature provider controllers"
+    try:
+        single_key = all(account_id_is_single_key(raw) for raw in canonical_ids)
+    except AccountIdLayoutError as exc:
+        raise TypeError(message) from exc
+    if not single_key or len(canonical_ids) != 5 or len(set(canonical_ids)) != 5:
+        raise TypeError(message)
 
 
 def _asset_definition_id(value: Any, context: str) -> str:
@@ -947,12 +970,10 @@ class GovernanceValidationFeePayoutBinding:
         if not isinstance(providers, list) or len(providers) != 5:
             raise TypeError(f"{context} requires five independently controlled reference providers")
         provider_ids = tuple(_account_id(item, f"{context}.reference_provider_accounts[{index}]") for index, item in enumerate(providers))
-        # Admission remains with the actual Rust account codec. Compare complete
-        # single-controller originals, so changing the I105 network sentinel cannot
-        # make a repeated signing key appear to be an independent provider.
-        controllers = [decode_canonical_i105_account_id(item) for item in provider_ids]
-        if any(len(raw) < 2 or raw[1] != 0 for raw in controllers) or len(set(controllers)) != 5:
-            raise TypeError(f"{context} requires five distinct single-signature provider controllers")
+        # Admission remains with the actual Rust account codec.
+        _require_distinct_single_key_providers(
+            [decode_canonical_i105_account_id(item) for item in provider_ids], context
+        )
         values["reference_provider_accounts"] = provider_ids
         for field in ("reference_feed_config_version", "max_sbd_per_attempt_minor", "max_sbd_per_day_minor", "min_interval_ms", "max_source_age_ms", "min_reward_claim_xor_minor", "max_slippage_bps", "validator_lane_id"):
             maximum = 0xFFFFFFFF if field in ("reference_feed_config_version", "validator_lane_id") else _U64_MAX
