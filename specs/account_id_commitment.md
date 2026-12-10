@@ -491,6 +491,34 @@ uses (section 5.3). `AccountController` is not the transaction witness: its
 `AuthorityWitnessRef<'_>`, and `AuthorityWitness::account_id()` hashes the
 bytes as encoded.
 
+Norito encoding. `AuthorityWitness`, `AuthorityWitnessPolicy` and
+`AuthorityWitnessMember` (`account/witness.rs`) derive the codec in the layout
+of `norito.md` "Derived Record Layout": fields in declaration order, each
+framed as `[len][payload]`, `Single` with tag 0 and `Multisig` with tag 1.
+`algorithm` is `iroha_crypto::Algorithm`, a derived fieldless enum, so its
+payload is its wire tag as a little-endian `u32` in the minor-0 layouts (a
+varint in the dense layout), framed like any other field. It is not the
+one-byte algorithm tag that leads a `PublicKey`'s bytes. `key` is a `Vec<u8>`:
+an 8-byte count, then the bytes. In the default compact layout the bare
+payload of V1's Ed25519 single-key witness is 50 bytes: the 4-byte variant
+tag, the 5-byte `algorithm` field and the 41-byte `key` field. Each Ed25519
+member of a multisig witness takes 50 bytes, and V5's witness is 171 bytes.
+`account/witness/codec_tests.rs` pins V1, V2 (51 bytes) and V5 byte for byte,
+and `tests/account_id_commitment_vectors.rs` pins the length and BLAKE2b-256
+of every witness in the vectors.
+
+JSON form. A witness's JSON is the JSON form of `AccountController`:
+`{"kind":"Single","payload":"<key>"}` or `{"kind":"Multisig","payload":
+{"version":1,"threshold":<t>,"members":[{"public_key":"<key>","weight":<w>},
+...]}}`, where `<key>` is the `PublicKey` text spelling
+(`account/witness/json.rs`). The decoder reads each key's algorithm and bytes
+from that text (`iroha_crypto::public_key_text_parts`) without decoding the
+key, and leaves the structure to step W3. It inherits the `PublicKey` text cap
+of `MAX_PUBLIC_KEY_PAYLOAD_BYTES` (8,258 payload bytes), which the Norito
+decoder does not apply. Every witness that passes step W3 fits under the cap;
+a W3-invalid key longer than the cap encodes to JSON but does not decode from
+it.
+
 The witness is:
 
 - **outside the signed payload**: signatures still cover
@@ -611,6 +639,18 @@ Notes:
   member can no longer sign. A policy is validated in full once, at
   registration (section 7.3), and the controller record holds only fully
   validated policies.
+- **W3's interface.** `AuthorityWitnessRef::check_structure` (and
+  `AuthorityWitness::check_structure`, `account/witness.rs`) is step W3. It
+  returns `WitnessStructureError`: `MalformedKey` for a key outside its
+  algorithm's envelope, and `Policy` for a policy shape rule. Admission maps
+  both to `MalformedAuthorityWitness`. A single key is checked with
+  `validate_public_key_structure`. A multisig witness is checked first with
+  the commitment's shape rules (`account/commitment.rs` `check_multisig`), then
+  each member key with `validate_public_key_structure`. The shape rules
+  include a member key of at most 65,535 bytes, as the preimage's
+  `key_len:u16` requires (section 3.2). That rule decides no verdict, because
+  every structurally valid key is at most 8,258 bytes (section 5.7); it only
+  makes an oversized key a `Policy` error instead of `MalformedKey`.
 
 ### 5.4 Multisig bundle
 
@@ -654,7 +694,7 @@ would give the same key a second wire form. The `Multisig` variant is not a
 second encoding of a single-key witness: it never binds a single-key ID.
 
 Its JSON forms (`SignedQueryJson`, `SignedQueryCanonicalJson`) gain the same
-field in the `AuthorityWitness` JSON form (section 10, item 10), which for a
+field in the `AuthorityWitness` JSON form (section 5.2; section 11, item 10), which for a
 single key is the `PublicKey` spelling read without decoding the key.
 `SignedQuery::verify_signature` checks, in order: authority class single key
 (`AuthorityNotSingleKey`); witness variant `Single` (`AuthorityKeyMismatch`,
@@ -2212,8 +2252,12 @@ Every commit compiles and passes its tests. The cutover lands in four phases.
 
 1. **Preparation.** Additive changes, each deployable to Taira's current chain:
    - consumers move off the APIs that section 4 deletes;
-   - `AuthorityWitness`, `AuthorityWitnessRef` and the section 6.2 witness
-     types gain their Norito codec, schema and JSON;
+   - `AuthorityWitness`, `AuthorityWitnessPolicy` and
+     `AuthorityWitnessMember` gain their Norito codec, schema and JSON form
+     (section 5.2), and `AuthorityWitnessRef::check_structure` gives step W3
+     (section 5.3). `AuthorityWitnessRef` is a borrowed view with no codec of
+     its own. The section 6.2 object fields arrive with their objects in
+     phase 2, step 3;
    - the Core fee sites bill `fee_metered_bytes` (section 5.8);
    - Torii accepts an optional `X-Iroha-Public-Key` (section 6.3);
    - the SDKs gain the commitment helpers (section 6.7).
@@ -2480,6 +2524,11 @@ Decided during implementation (2026-12-10), for owner review:
   mint destination as the recipient (section 9.3.5).
 - The retired-layout decoder is deleted at the cutover and recreated in the
   adoption import module under `predecessor_…` names (section 9.3.6).
+- The witness follows its types as written (section 5.2): `algorithm` is the
+  derived `Algorithm` enum, a framed four-byte tag that takes 5 bytes with its
+  length prefix, where an unframed one-byte curve identifier would take 1. That
+  costs 4 bytes per key, so 4 bytes for a single-key transaction and 4 per
+  member for a multisig one, which section 5.8's per-byte fee bills.
 - `D`'s new ID is the adoption release's owner function applied to the
   imported row, and a row whose stored derived account differs from the
   predecessor derivation of its fields refuses adoption. Domains with no State
