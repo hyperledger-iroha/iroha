@@ -199,7 +199,7 @@ def test_controller_reader_returns_key_or_policy():
 @pytest.mark.parametrize(
     ("canonical", "message"),
     [
-        (bytes((0x02, 0x02, 0x01, 0x00, 0x20)) + bytes(32), "invalid single-key controller"),
+        (bytes((0x02, 0x02, 0x01, 0x00, 0x20)) + bytes(32), "compact controller tag"),
         (bytes((0x02, 0x02, 0x02, 0x07, 0xA0)) + bytes(1951), "invalid single-key controller"),
         (bytes((0x02, 0x00, 0x01, 0x20)) + bytes(31), "invalid single-key controller"),
         (bytes((0x02, 0x02, 0x02, 0x07)), "invalid account address payload"),

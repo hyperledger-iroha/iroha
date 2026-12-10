@@ -333,7 +333,10 @@ def read_account_controller(canonical: bytes) -> AccountController:
                 raise AccountIdLayoutError("invalid account address payload")
             length, cursor = int.from_bytes(data[3:5], "big"), 5
             if length <= 0xFF:
-                raise AccountIdLayoutError("invalid single-key controller")
+                raise AccountIdLayoutError(
+                    "invalid single-key controller: short public keys must use the compact"
+                    " controller tag"
+                )
         if len(data) - cursor != length:
             raise AccountIdLayoutError("invalid single-key controller")
         return AccountKey(curve, data[cursor:])

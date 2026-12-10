@@ -291,44 +291,6 @@ class ControllerPayload:
             out.extend(len(self.public_key).to_bytes(2, byteorder="big"))
         out.extend(self.public_key)
 
-    @classmethod
-    def decode(cls, data: bytes, cursor: int) -> Tuple[Union["ControllerPayload", "MultisigControllerPayload"], int]:
-        if cursor >= len(data):
-            raise AccountAddressError("invalid length for address payload")
-        tag = data[cursor]
-        cursor += 1
-        if tag == 1:
-            return MultisigControllerPayload.decode(data, cursor)
-        if tag not in (
-            cls.CONTROLLER_SINGLE_KEY_TAG,
-            cls.CONTROLLER_SINGLE_KEY_EXTENDED_TAG,
-        ):
-            raise AccountAddressError(f"unknown controller payload tag: {tag}")
-        if cursor >= len(data):
-            raise AccountAddressError("invalid length for address payload")
-        curve = CurveId.from_byte(data[cursor])
-        cursor += 1
-        if tag == cls.CONTROLLER_SINGLE_KEY_TAG:
-            if cursor >= len(data):
-                raise AccountAddressError("invalid length for address payload")
-            length = data[cursor]
-            cursor += 1
-        else:
-            if cursor + 1 >= len(data):
-                raise AccountAddressError("invalid length for address payload")
-            length = int.from_bytes(data[cursor : cursor + 2], byteorder="big")
-            cursor += 2
-            if length <= 0xFF:
-                raise AccountAddressError(
-                    "short public keys must use the compact controller tag"
-                )
-        end = cursor + length
-        if end > len(data):
-            raise AccountAddressError("invalid length for address payload")
-        public_key = data[cursor:end]
-        cls._validate_public_key(curve, public_key)
-        return cls(tag=tag, curve=curve, public_key=public_key), end
-
 
 @dataclass(frozen=True)
 class MultisigMember:
@@ -388,30 +350,6 @@ class MultisigControllerPayload:
             out.extend(len(member.public_key).to_bytes(2, "big"))
             out.extend(member.public_key)
 
-    @classmethod
-    def decode(cls, data: bytes, cursor: int) -> Tuple["MultisigControllerPayload", int]:
-        if cursor + 5 > len(data):
-            raise AccountAddressError("truncated multisig policy header")
-        version = data[cursor]
-        threshold = int.from_bytes(data[cursor + 1:cursor + 3], "big")
-        count = int.from_bytes(data[cursor + 3:cursor + 5], "big")
-        cursor += 5
-        if count == 0 or count > (len(data) - cursor) // 6:
-            raise AccountAddressError("truncated multisig members")
-        members = []
-        for _ in range(count):
-            if cursor + 5 > len(data):
-                raise AccountAddressError("truncated multisig member")
-            curve = CurveId.from_byte(data[cursor])
-            weight = int.from_bytes(data[cursor + 1:cursor + 3], "big")
-            length = int.from_bytes(data[cursor + 3:cursor + 5], "big")
-            cursor += 5
-            if length == 0 or cursor + length > len(data):
-                raise AccountAddressError("truncated multisig public key")
-            members.append(MultisigMember(curve, data[cursor:cursor + length], weight))
-            cursor += length
-        return cls(version, threshold, tuple(members)), cursor
-
 
 @dataclass(frozen=True)
 class AccountAddress:
@@ -466,10 +404,25 @@ class AccountAddress:
         if not payload or len(payload) > ACCOUNT_ADDRESS_MAX_BYTES:
             raise AccountAddressError("invalid length for address payload")
         header = AddressHeader.decode(payload[0])
-        cursor = 1
-        controller, cursor = ControllerPayload.decode(payload, cursor)
-        if cursor != len(payload):
-            raise AccountAddressError("unexpected trailing bytes in canonical payload")
+        # The account-ID owner reads the controller out of the bytes; this model
+        # only validates and wraps what it read.
+        try:
+            read = _account_id.read_account_controller(payload)
+        except _account_id.AccountIdLayoutError as error:
+            raise AccountAddressError(str(error)) from error
+        if isinstance(read, _account_id.AccountKey):
+            tag = (
+                ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
+                if len(read.public_key) <= 0xFF
+                else ControllerPayload.CONTROLLER_SINGLE_KEY_EXTENDED_TAG
+            )
+            controller = ControllerPayload(tag, read.curve, read.public_key)
+        else:
+            controller = MultisigControllerPayload(
+                read.version,
+                read.threshold,
+                tuple(MultisigMember(member.curve, member.public_key, member.weight) for member in read.members),
+            )
         return cls(header=header, controller=controller)
 
     @classmethod
