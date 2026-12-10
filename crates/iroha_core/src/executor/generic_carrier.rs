@@ -33,14 +33,15 @@ fn verify_source_signature(
 /// Native selections retain their existing instruction-metered admission exactly.
 pub(super) fn fee_bound(
     world: &impl WorldReadOnly,
-    payload: &TransactionPayload,
+    subject: FeeQuoteSubject<'_>,
     zk_gas: &ConfidentialGas,
 ) -> Result<(usize, usize, u64), ExecutionAttemptError<NexusFeeAdmissionError>> {
+    let payload = subject.payload();
     if admission::original_candidate(world.runtime_selection(), &payload.instructions)
         .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?
         .is_none()
     {
-        return fee_bound_for_admission_payload(payload, zk_gas);
+        return fee_bound_for_admission_payload(subject, zk_gas);
     }
     let gas_limit = payload
         .fee_payment
@@ -52,7 +53,7 @@ pub(super) fn fee_bound(
                 "missing gas limit in fee payment intent",
             )
         })?;
-    let tx_bytes_len = norito::canonical_frame_len(payload).map_err(|original| {
+    let tx_bytes_len = subject.metered_bytes().map_err(|original| {
         norito_decode_attempt_error(original, |error| {
             NexusFeeAdmissionError::ConfigInvalid(format!(
                 "failed to encode carrier transaction for fee metering: {error}"

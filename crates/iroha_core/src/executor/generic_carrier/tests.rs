@@ -91,7 +91,7 @@ fn selected_carrier_quotes_signed_vm_exposure_without_changing_native_metering()
     let world = carrier_world();
     let gas = crate::gas::DEFAULT_ZK_GAS;
     let carrier = signed(Executable::from(vec![envelope()]), Some(8_000_000));
-    let quote = fee_bound(&world.view(), carrier.payload(), &gas).unwrap();
+    let quote = fee_bound(&world.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap();
     assert_eq!((quote.1, quote.2), (1, 8_000_000));
     assert_eq!(
         quote.0,
@@ -106,13 +106,13 @@ fn selected_carrier_quotes_signed_vm_exposure_without_changing_native_metering()
         Some(8_000_000),
     );
     assert_eq!(
-        fee_bound(&world.view(), native.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(native.payload(), &gas).unwrap()
+        fee_bound(&world.view(), FeeQuoteSubject::Signed(&native), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&native), &gas).unwrap()
     );
     let baseline = World::new();
     assert_eq!(
-        fee_bound(&baseline.view(), carrier.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(carrier.payload(), &gas).unwrap()
+        fee_bound(&baseline.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&carrier), &gas).unwrap()
     );
 }
 
@@ -122,13 +122,13 @@ fn selected_carrier_requires_a_signed_limit_while_native_no_limit_is_unchanged()
     let gas = crate::gas::DEFAULT_ZK_GAS;
     let carrier = signed(Executable::from(vec![envelope()]), None);
     assert!(matches!(
-        fee_bound(&world.view(), carrier.payload(), &gas),
+        fee_bound(&world.view(), FeeQuoteSubject::Signed(&carrier), &gas),
         Err(ExecutionAttemptError::Rejected(_))
     ));
     let baseline = World::new();
     assert_eq!(
-        fee_bound(&baseline.view(), carrier.payload(), &gas).unwrap(),
-        fee_bound_for_admission_payload(carrier.payload(), &gas).unwrap()
+        fee_bound(&baseline.view(), FeeQuoteSubject::Signed(&carrier), &gas).unwrap(),
+        fee_bound_for_admission_payload(FeeQuoteSubject::Signed(&carrier), &gas).unwrap()
     );
 }
 
@@ -138,7 +138,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     let carrier = signed(Executable::from(vec![envelope()]), Some(8_000_000));
     let expected = fee_bound(
         &world.view(),
-        carrier.payload(),
+        FeeQuoteSubject::Signed(&carrier),
         &crate::gas::DEFAULT_ZK_GAS,
     )
     .unwrap();
@@ -150,7 +150,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     let quote = norito::with_decode_limits_scope(limits, || {
         fee_bound(
             &world.view(),
-            carrier.payload(),
+            FeeQuoteSubject::Signed(&carrier),
             &crate::gas::DEFAULT_ZK_GAS,
         )
     });
@@ -160,7 +160,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     assert_eq!(
         fee_bound(
             &world.view(),
-            carrier.payload(),
+            FeeQuoteSubject::Signed(&carrier),
             &crate::gas::DEFAULT_ZK_GAS
         )
         .unwrap()

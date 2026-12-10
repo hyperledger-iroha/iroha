@@ -1051,6 +1051,68 @@ mod tests {
         assert_eq!(tx.world.current_dataspace_id, Some(ds));
     }
 
+    /// The Nexus fee receipt accepts only the transaction's `fee_metered_bytes` as its byte
+    /// input (`specs/account_id_commitment.md` section 5.8): one byte more is refused before
+    /// any debit, even under a zero per-byte rate that leaves the fee unchanged.
+    #[test]
+    fn nexus_fee_receipt_requires_the_fee_metered_bytes() {
+        let (state, ds, asset) = fixture(true, true);
+        let transaction = TransactionBuilder::new(
+            *state.view().network_id(),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset.clone(),
+                    Quantity::from(9_u32),
+                )],
+                None,
+            ),
+        )
+        .with_instructions([iroha_data_model::isi::Log::new(
+            iroha_logger::Level::INFO,
+            "metered receipt".into(),
+        )])
+        .sign(ALICE_KEYPAIR.private_key());
+        let metered = crate::executor::fee_metered_bytes(&transaction).unwrap();
+        assert_eq!(
+            metered,
+            norito::canonical_frame_len(transaction.payload()).unwrap()
+        );
+        let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0));
+        let mut tx = block.transaction();
+        tx.current_dataspace_id = Some(ds);
+        tx.world.current_dataspace_id = Some(ds);
+        tx.current_entrypoint_index = Some(0);
+        tx.current_network_entrypoint_hash = Some(transaction.hash_as_entrypoint());
+        tx.current_tx_hash = Some(transaction.hash());
+        tx.tx_call_hash = Some(Hash::from(transaction.hash_as_entrypoint()));
+        tx.current_lane_id = Some(iroha_model_base::topology::LaneId::SINGLE);
+        let scoped = AssetId::with_scope(
+            asset.clone(),
+            ALICE_ID.clone(),
+            AssetBalanceScope::Dataspace(ds),
+        );
+        let error =
+            Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, metered + 1, 1, 1)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            ValidationFail::InternalError(
+                "actual Nexus receipt has invalid amount, metering or bound".to_owned()
+            )
+        );
+        assert_eq!(
+            tx.world.assets().get(&scoped).unwrap().as_ref(),
+            &Quantity::from(1000_u32)
+        );
+        Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, metered, 1, 1).unwrap();
+        assert_eq!(
+            tx.world.assets().get(&scoped).unwrap().as_ref(),
+            &Quantity::from(991_u32)
+        );
+    }
+
     #[test]
     fn private_fee_limits_and_funding_reject_before_any_balance_or_supply_change() {
         for (limit, gas) in [(8_u32, 1_u64), (2000, 300)] {

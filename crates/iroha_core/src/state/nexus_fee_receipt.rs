@@ -93,7 +93,7 @@ impl StateTransaction<'_, '_> {
             || norito::canonical_frame_len(&receipt)
                 .map_err(|_| fail("Nexus receipt encoding failed"))?
                 > iroha_data_model::block::consensus::MAX_NEXUS_FEE_RECEIPT_BYTES
-            || norito::canonical_frame_len(signed.payload())
+            || crate::executor::fee_metered_bytes(signed)
                 .map_err(|_| fail("Nexus payload encoding failed"))?
                 != tx_bytes_len
         {
