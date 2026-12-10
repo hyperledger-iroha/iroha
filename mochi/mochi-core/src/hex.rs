@@ -13,7 +13,7 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
             (b'a' - 10) + nibble
         }
     };
-    for (&byte, pair) in bytes.iter().zip(encoded.chunks_exact_mut(2)) {
+    for (&byte, pair) in bytes.iter().zip(encoded.as_chunks_mut::<2>().0) {
         pair[0] = digit(byte >> 4);
         pair[1] = digit(byte & 0x0f);
     }
