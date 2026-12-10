@@ -905,7 +905,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         })
         .collect();
     let expected_xor_minor = if production_pool {
-        9_960_039_960
+        9_960_034_988
     } else {
         20_000_000_000
     };
@@ -986,13 +986,13 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         assert!(view.world.assets.get(&fixture.pool.treasury_sbd).is_none());
     }
     let expected_claims = match (production_pool, two_validators) {
-        (true, false) => vec![(2, "1.992007992"), (3, "2.988011988"), (4, "4.98001998")],
+        (true, false) => vec![(2, "1.992006998"), (3, "2.988010496"), (4, "4.980017494")],
         (false, false) => vec![(2, "4"), (3, "6"), (4, "10")],
         (true, true) => vec![
-            (2, "0.996003996"),
-            (3, "1.494005994"),
-            (4, "2.49000999"),
-            (5, "4.98001998"),
+            (2, "0.996003499"),
+            (3, "1.494005248"),
+            (4, "2.490008747"),
+            (5, "4.980017494"),
         ],
         (false, true) => vec![(2, "2"), (3, "3"), (4, "5"), (5, "10")],
     };

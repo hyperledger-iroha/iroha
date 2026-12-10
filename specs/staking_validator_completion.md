@@ -31,14 +31,11 @@ retention keeps the current key generation without claiming forward security.
 Missing target readiness cannot change the frozen roster in place. Missing the
 current quorum does not authorize weakened voting rules.
 
-The freshly compiled full Iroha DLMM fixture is 59,961 bytes, including 33,800
-bytes of code. Removing private forwarding functions and selecting the swap
-direction once before a common call removes 344 bytes from the 60,305-byte
-baseline: 272 code bytes and 72 metadata bytes. The public manifest changes only
-its code hash; schemas, permissions, access hints and ABI hash remain unchanged.
-This measurement covers the full current Iroha fixture. The sibling SoraSwap
-source still needs its current-language and shared-traversal migration;
-cross-repository source or artifact parity remains unqualified.
+The Iroha payout fixture uses geometric bin prices, directional placement and
+separate fee custody. It compiles to 59,613 bytes for the baseline ABI V1 profile.
+The SoraSwap production pool shares the accounting rules and includes its
+launchpad entrypoints and instance permissions. The two artifacts have
+different public interfaces.
 Seven codec, three allocation and two compiler controls pass for CS1, together
 with both JavaScript tape controls. Complete genuine native outputs are recorded;
 mandatory reproduction rejects the obsolete captures, whose replacement awaits
@@ -51,15 +48,13 @@ The current IVM run passed seven of eight local cases; the map recorder's exact
 diagnostic allocation was underfunded before execution and its repaired fixture
 awaits a fresh run. Full compiler and VM candidate qualification remain open.
 
-The full current Iroha DLMM fixture passes the production native wrapper and
-effect-owner test under the unchanged default four-million-gas limit. Both the
-full DLMM and funded-pool cases preserve nested pool authorities and exact
-output through the signed callback. The artifact's nested byte charge remains
-3,837,504 gas at the unchanged 64-gas-per-byte price; no metering or policy
-allowance was relaxed. Focused native integration tests pass scheduled full-DLMM
-and funded-pool conversion, automatic accrual for multiple validators and
-nominators, authenticated signed claims and certified suffix replay. Real
-four-peer network qualification remains open.
+The payout wrapper's default block budget is 4,000,000 gas. Loading the
+59,613-byte pool in a nested frame costs 3,815,232 gas at 64 gas per byte.
+The signed wrapper test passes under that budget. The independent native
+preview measures 3,929,781 gas including execution, leaving 70,219 gas.
+Both checks preserve the three ordered transfers that convert 10 SBD into
+9.960034988 XOR and fund the reward reserve. Four-peer network qualification
+remains open.
 The strict workspace source inventory refuses an unsafe nested checkout path;
 component measurements do not establish candidate or network qualification.
 TODO: qualify the actual enacted payout under the default policy on the

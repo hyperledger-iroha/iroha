@@ -1366,7 +1366,15 @@
      }
     }
    },
-   "effects": ["atomic_settlement.abort", "atomic_settlement.finalize", "atomic_settlement.pool_activation", "atomic_settlement.prepare"],
+   "effects": [
+    "atomic_settlement.abort",
+    "atomic_settlement.finalize",
+    "atomic_settlement.pool_activation",
+    "atomic_settlement.prepare",
+    "atomic_settlement.priced_commit",
+    "atomic_settlement.priced_prepare",
+    "atomic_settlement.priced_release"
+   ],
    "defects": [
     "D-SETTLEMENT-GENESIS-COMMITMENTS-UNBOUNDED",
     "D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER",
@@ -5495,6 +5503,380 @@
    "defects": []
   },
   {
+   "id": "atomic_settlement.priced_prepare",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::RegisterPricedSettlementPrepareV1",
+   "class": "inter_pool_movement",
+   "summary": "The sponsor registers the complete priced Prepare barrier of a two-leg bundle: the head, two nullifiers, three outputs and three recipients of each note pool become staged locks and the head of the swap pool is locked, until the completion or a release after expiry. The ledger recomputes the APX1 public-input digest of the swap statement through the linked adapter and refuses a barrier whose certified digest differs. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("}
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No unit is issued: a priced barrier only locks resources of the two note pools and the head of the swap pool."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "spent_once",
+     "status": "enforced",
+     "statement": "A note-pool head, nullifier, output or recipient that a bundle of either family holds or has finalized, and a swap-pool head that is locked or differs from the head the barrier names, refuse the barrier whole.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/private_swap/planner.rs",
+       "symbol": "pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProofSystemV1>("
+      },
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "Only the sponsor of the intent registers, with exact-quorum certificates of the committed lane committees over the priced Prepare bodies, which bind the swap-statement digest the ledger recomputes.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
+      {
+       "path": "crates/iroha_core/src/private_swap/planner.rs",
+       "symbol": "if &material.sponsor != sponsor",
+       "within": "pub(crate) fn check_priced_manifest_gates_v1<'ledger, P: PrivateSwapProofSystemV1>("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "bounded_lifetime",
+     "status": "enforced",
+     "statement": "The barrier carries the expiry height of its ordinary material. A registration above that height is refused, and above it any account releases exactly the registered locks.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_release_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "no",
+     "bound": "A barrier only locks pool resources. The hidden value a wrongly admitted leg or swap statement creates enters the note pools at the completion and is recorded for that row."
+    },
+    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
+    "transparent_minting": {"possible": "no", "bound": "Registering a priced barrier touches no asset balance."},
+    "summary": "A priced barrier registered for a leg or a swap statement that a wrong committee check admitted locks pool heads and the swap-pool head until the completion or a release after expiry and creates nothing by itself. Nothing transparent is exposed."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "registration_refuses_every_misbound_barrier",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["plan_priced_prepare_registration_with_proof_system_v1"],
+     "shows": "Under the test-only probe proof system, which accepts the probe digest as a faulty verifier would, every misbound barrier is still refused by the ledger checks after the statement digest."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "of_two_bundles_on_one_head_only_one_can_ever_register",
+     "status": "existing",
+     "shows": "A second bundle on a locked swap-pool head never registers."
+    },
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head",
+     "status": "added",
+     "shows": "A genuine APX1 swap registers through the signed carrier and moves the pool head as its statement says; the same barrier with one changed public value, certified over the honest digest, is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/committee_tests.rs",
+     "test": "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+     "status": "added",
+     "shows": "A committee member signs no priced Prepare body and stages nothing for a changed swap statement, a flipped APX1 byte, unbound evidence or a wrong leg proof; a verifier stop keeps its class; the honest leg is staged before its vote, and another valid leg proof for the same leg is refused."
+    }
+   ],
+   "required_before_enabling": "Committee-side verification of the swap proof (`verify_private_swap_proof_v1`) before a priced Prepare vote (P.20); activation of the `iroha.private_swap.v1` addition by a governed change set.",
+   "defects": ["D-PRICED-SETTLEMENT-LEG-PROOF-NOT-LINKED"]
+  },
+  {
+   "id": "atomic_settlement.priced_commit",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::RecordPricedSettlementCommitV1",
+   "class": "inter_pool_movement",
+   "summary": "Any account records one leg's Commit certificate of a registered priced bundle. The record that completes both legs applies both note deltas and the successor head of the swap pool in one overlay, writes the receipt and removes every lock; an earlier record changes only its certificate slot. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("}
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No unit is issued: notes of the two note pools change owner at the price the swap statement fixes."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "spent_once",
+     "status": "enforced",
+     "statement": "A bundle completes once: a completed or released bundle refuses every later record, and the completion is planned whole against the nullifiers, outputs, recipients and receipts of both families before the first write.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_commit_record_v1("},
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "A Commit certificate is an exact-quorum certificate of the committee the registration row pins, over the priced Commit body of the registered barrier.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "cross_pool_conservation",
+     "status": "not_enforced",
+     "statement": "Nothing on the ledger relates the value leaving one note pool to the value entering the other or to the price of the swap pool: the ledger recomputes the swap-statement digest and checks the committee certificates that bind it; the leg proofs and the swap proof stay with the committees.",
+     "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "yes",
+     "bound": "A completion for a leg or a swap statement that a wrong committee check admitted creates hidden value in the two note pools, bounded by the notes of that bundle; the pools have no transparent exit."
+    },
+    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
+    "transparent_minting": {"possible": "no", "bound": "A completion touches no asset balance."},
+    "summary": "Hidden value a wrongly admitted leg or swap statement creates stays inside the two closed note pools; nothing transparent is exposed. The swap proof and the leg proofs are checked only by committees; the priced committee check verifies the swap proof, and a priced leg's APZ1 proof has no linked verifier yet."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "both_recording_orders_complete_in_one_step_and_the_first_record_moves_nothing",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["plan_priced_commit_record_v1"],
+     "shows": "On a barrier the test-only probe proof system admitted, either recording order completes in one step and the first record moves nothing."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "commit_records_are_refused_unless_they_complete_the_live_registration",
+     "status": "existing",
+     "shows": "A record for no live registration, or for a completed or released one, is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "priced_relayer_atomic_end_to_end",
+     "status": "added",
+     "shows": "Prepare QCs from the priced committee path over a genuine APX1 wire register; after the first relayed Commit record note heads, book and receipts are unchanged, an injected completion refusal keeps that record, and the second record completes both legs, the book and the receipt and releases every lock."
+    }
+   ],
+   "required_before_enabling": "Committee-side verification of the swap proof (`verify_private_swap_proof_v1`) before a priced Prepare vote (P.20); activation of the `iroha.private_swap.v1` addition by a governed change set.",
+   "defects": ["D-PRICED-SETTLEMENT-LEG-PROOF-NOT-LINKED"]
+  },
+  {
+   "id": "atomic_settlement.priced_release",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::ReleaseExpiredPricedSettlementV1",
+   "class": "inter_pool_movement",
+   "summary": "Above the expiry height of a registered priced bundle that did not complete, any account releases exactly the locks its registration row records, on both note pools and on the head of the swap pool, and marks the bundle released. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for ReleaseExpiredPricedSettlementV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_release_v1("}
+   ],
+   "authorized_issuance_source": {"kind": "existing_pool_units", "statement": "No unit is issued or moved: a release only frees the locks of one bundle."},
+   "proof": {
+    "authorizes": false,
+    "why": "No proof and no certificate: the registration row and the block height authorize the release, and the request names the bundle and its prepared-bundle digest."
+   },
+   "invariants": [
+    {
+     "kind": "bounded_lifetime",
+     "status": "enforced",
+     "statement": "A release is refused at or below the expiry height and for a bundle that completed or was released; it removes the locks of that one bundle and no other row.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_release_v1("},
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_release_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {"possible": "not_applicable", "bound": "No proof authorizes this effect."},
+    "reserve_theft": {"possible": "not_applicable", "bound": "No proof authorizes this effect."},
+    "transparent_minting": {"possible": "not_applicable", "bound": "No proof authorizes this effect."}
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "release_removes_exactly_one_owners_locks",
+     "status": "existing",
+     "shows": "A release removes the locks of its own bundle and no other row."
+    }
+   ],
+   "required_before_enabling": "Committee-side verification of the swap proof (`verify_private_swap_proof_v1`) before a priced Prepare vote (P.20); activation of the `iroha.private_swap.v1` addition by a governed change set.",
+   "defects": []
+  },
+  {
    "id": "axt.fee_sponsor_vault_allocation",
    "protocol": "axt",
    "operation": "nexus::RegisterVerifiedFeeSponsorVaultAllocation",
@@ -7224,7 +7606,20 @@
    "reason": "administrative",
    "note": "A governed record of a key, policy, profile, issuer, parameter set or lifecycle state. It creates, moves and locks no unit."
   },
-  "privacy::SubmitPrivacyIronwoodProofV1": {"value_bearing": true, "effects": ["ironwood.shield", "ironwood.transfer", "ironwood.unshield"]}
+  "privacy::SubmitPrivacyIronwoodProofV1": {"value_bearing": true, "effects": ["ironwood.shield", "ironwood.transfer", "ironwood.unshield"]},
+  "private_swap::RegisterPrivateSwapPoolV1": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "Records a swap pool at epoch zero: its immutable configuration, the two note pools it prices and the liquidity provider's opaque book head. It creates, moves and locks no unit."
+  },
+  "private_swap::UpdatePrivateSwapPoolV1": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "The liquidity provider replaces the opaque book head (active rank and root) of its own pool by compare-and-set, which a registered priced bundle on that head excludes. It creates, moves and locks no unit: the liquidity is notes of the two note pools, which only a priced completion moves."
+  },
+  "private_swap::RegisterPricedSettlementPrepareV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_prepare"]},
+  "private_swap::RecordPricedSettlementCommitV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_commit"]},
+  "private_swap::ReleaseExpiredPricedSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_release"]}
  },
  "tripwire": {
   "what": "Identifiers of ledger value. The handler of an operation recorded as moving no value, with the functions of its file it calls, must name none that its entry does not record.",
@@ -7421,6 +7816,16 @@
    "required": "P.20 puts spend authorization and conservation in a relation the ledger verifies, or P.2 names the public quantity that is conserved across legs."
   },
   {
+   "id": "D-PRICED-SETTLEMENT-LEG-PROOF-NOT-LINKED",
+   "kind": "invariant_not_enforced",
+   "owner": ["P.20"],
+   "path": "crates/iroha_core/src/private_swap/committee.rs",
+   "symbol": "pub trait PricedLegProofSystemV1 {",
+   "line": 188,
+   "summary": "The priced committee check (`verify_priced_prepare_leg_v1`) verifies the APX1 swap proof and binds both leg statements, each role's slot-zero pair and the local delta before a priced Prepare vote, but it checks the member's own APZ1 leg proof through the `PricedLegProofSystemV1` parameter, which has no linked implementation: the public APZ1 entry derives its binding from an ordinary intent. Outside tests, which use a probe, no committee can sign a priced Prepare vote, and no route calls the priced signer.",
+   "required": "P.20 adds a typed priced-intent APZ1 entry, links it as the leg proof system of the priced Prepare signer, and a genuine three-proof test (APX1 and both APZ1 legs) passes."
+  },
+  {
    "id": "D-HARNESS-NO-SEAM-AFTER-VERIFIER",
    "kind": "harness_seam_missing",
    "owner": ["P.3", "P.1"],
@@ -7497,23 +7902,23 @@
  "summary": {
   "protocols": 26,
   "value_bearing_protocols": 12,
-  "operations": 95,
-  "value_bearing_operations": 20,
-  "effects": 33,
+  "operations": 100,
+  "value_bearing_operations": 23,
+  "effects": 36,
   "effects_by_class": {
-   "private_issuance": 5,
-   "transparent_supply_change": 1,
    "deposit": 6,
-   "withdrawal": 4,
+   "inter_pool_movement": 7,
+   "private_issuance": 5,
    "reserve_movement": 4,
    "settlement": 9,
-   "inter_pool_movement": 4
+   "transparent_supply_change": 1,
+   "withdrawal": 4
   },
-  "effects_by_status": {"implemented": 22, "gated": 5, "unreachable": 3, "absent": 3},
-  "invariants_by_status": {"enforced": 92, "enforced_by_absence": 6, "not_enforced": 12, "not_applicable": 2},
-  "cited_tests": 68,
-  "added_tests": 9,
-  "defects": 16,
+  "effects_by_status": {"absent": 3, "gated": 8, "implemented": 22, "unreachable": 3},
+  "invariants_by_status": {"enforced": 98, "enforced_by_absence": 9, "not_applicable": 2, "not_enforced": 13},
+  "cited_tests": 76,
+  "added_tests": 12,
+  "defects": 17,
   "suspension_switches": 0
  }
 }

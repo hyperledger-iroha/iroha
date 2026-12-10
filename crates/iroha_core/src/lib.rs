@@ -112,6 +112,9 @@ pub mod privacy_release_evidence;
 /// Atomic private-settlement runtime helpers.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod private_settlement;
+/// Priced private settlement: swap pools, priced bundles, certificates and recovery.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod private_swap;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub(crate) mod publication_lock;
 /// Reader/writer publication locks with original release-driven retry custody.

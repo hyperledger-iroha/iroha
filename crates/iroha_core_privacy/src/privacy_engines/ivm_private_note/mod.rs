@@ -19,13 +19,13 @@
 //! Compiling the profile does not create or activate a protocol lifecycle record; deployment still
 //! requires explicit governed admission after the release gates pass. There is no legacy proof or
 //! ciphertext codec.
-mod air;
+pub(super) mod air;
 mod codec;
 mod facade;
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 mod fixture;
 mod relation;
-mod stark;
+pub(super) mod stark;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_fixtures;
 #[cfg(test)]
@@ -50,7 +50,8 @@ pub use fixture::{
     ivm_private_note_release_invalid_path_fixture_v1,
 };
 pub(crate) use relation::{
-    IVM_PRIVATE_NOTE_ENGINE_DESCRIPTOR_V1, IVM_PRIVATE_NOTE_HASH_PROFILE_DESCRIPTOR_V1,
+    HASH_FRAME_DOMAIN_V1, IVM_PRIVATE_NOTE_ENGINE_DESCRIPTOR_V1,
+    IVM_PRIVATE_NOTE_HASH_PROFILE_DESCRIPTOR_V1, NOTE_COMMITMENT_DOMAIN_V1,
     PrivateNoteRelationProfileV1, derive_private_note_input_openings_commitment_v1,
     derive_profiled_input_commitment_v1, derive_profiled_output_commitment_v1,
     preflight_private_note_relation_with_profile_v1,

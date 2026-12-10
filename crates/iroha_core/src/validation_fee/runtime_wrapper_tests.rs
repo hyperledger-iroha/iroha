@@ -79,7 +79,7 @@ fn install_wrapper_fixture(
     let sbd = fee_asset();
     let xor = xor_asset();
     let expected_output: Quantity = if production_pool {
-        "9.960039960".parse().unwrap()
+        "9.960034988".parse().unwrap()
     } else {
         Quantity::from(20u64)
     };
@@ -101,7 +101,7 @@ seiyaku FullFillPool { permission SwapQuotePublic;
 }
 "#.replace("@@SBD@@", &sbd.to_string()).replace("@@XOR@@", &xor.to_string());
     let pool_source = if production_pool {
-        include_str!("fixtures/dlmm_pool.ko").to_owned()
+        super::runtime_dlmm_tests::production_pool_source()
     } else {
         pool_source
     };

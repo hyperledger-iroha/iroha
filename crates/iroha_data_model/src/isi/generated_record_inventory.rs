@@ -1813,4 +1813,30 @@ record!(
     crate::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1,
     "iroha_data_model::isi::asset_escrow_scope::InitializeAssetEscrowReadScopeV1"
 );
+
+record!(
+    private_swap_record_priced_settlement_commit_v1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    "iroha_data_model::isi::private_swap::RecordPricedSettlementCommitV1"
+);
+record!(
+    private_swap_register_priced_settlement_prepare_v1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    "iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1"
+);
+record!(
+    private_swap_register_private_swap_pool_v1,
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    "iroha_data_model::isi::private_swap::RegisterPrivateSwapPoolV1"
+);
+record!(
+    private_swap_release_expired_priced_settlement_v1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+    "iroha_data_model::isi::private_swap::ReleaseExpiredPricedSettlementV1"
+);
+record!(
+    private_swap_update_private_swap_pool_v1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    "iroha_data_model::isi::private_swap::UpdatePrivateSwapPoolV1"
+);
 }

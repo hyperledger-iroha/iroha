@@ -195,16 +195,68 @@ fn ironwood_fixture_rows() -> &'static [Value] {
         .expect("Ironwood captured type rows")
 }
 
+/// The five instructions of the `iroha.private_swap.v1` addition, in nominal order.
+const PRIVATE_SWAP_RECORD_NOMINALS: [&str; 5] = [
+    "iroha_data_model::isi::private_swap::RecordPricedSettlementCommitV1",
+    "iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1",
+    "iroha_data_model::isi::private_swap::RegisterPrivateSwapPoolV1",
+    "iroha_data_model::isi::private_swap::ReleaseExpiredPricedSettlementV1",
+    "iroha_data_model::isi::private_swap::UpdatePrivateSwapPoolV1",
+];
+const PRIVATE_SWAP_RECORD_SOURCE: &str =
+    include_str!("../../tests/fixtures/instruction_record_private_swap_identity_frames.json");
+
+fn private_swap_fixture_rows() -> &'static [Value] {
+    static CAPTURE: OnceLock<Value> = OnceLock::new();
+    CAPTURE
+        .get_or_init(|| {
+            use sha2::{Digest as _, Sha256};
+            assert_eq!(
+                hex(&Sha256::digest(PRIVATE_SWAP_RECORD_SOURCE.as_bytes())),
+                "e830d5df2056a30d1d461fbf3e0247fbe909fb8ed27ab9344df442ae1ae04acb",
+                "private-swap instruction record capture digest drift"
+            );
+            let capture: Value = json::from_str(PRIVATE_SWAP_RECORD_SOURCE)
+                .expect("immutable private-swap instruction record capture");
+            let rows = capture.as_array().expect("private-swap captured type rows");
+            let nominals: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    row.get("nominal")
+                        .and_then(Value::as_str)
+                        .expect("captured nominal")
+                })
+                .collect();
+            assert_eq!(
+                nominals, PRIVATE_SWAP_RECORD_NOMINALS,
+                "the five additive private-swap instruction records, in nominal order"
+            );
+            for row in rows {
+                assert_eq!(
+                    row.get("cases").and_then(Value::as_array).unwrap().len(),
+                    1,
+                    "one complete populated private-swap record case"
+                );
+            }
+            capture
+        })
+        .as_array()
+        .expect("private-swap captured type rows")
+}
+
 fn fixture_rows() -> impl Iterator<Item = &'static Value> {
     baseline_fixture_rows()
         .iter()
         .chain(ironwood_fixture_rows())
+        .chain(private_swap_fixture_rows())
 }
 
 fn captured(nominal: &str) -> &'static Value {
     // This explicit fixture dispatch is test-only: production decoding has one nominal layout.
     let rows = if nominal == IRONWOOD_RECORD_NOMINAL {
         ironwood_fixture_rows()
+    } else if PRIVATE_SWAP_RECORD_NOMINALS.contains(&nominal) {
+        private_swap_fixture_rows()
     } else {
         baseline_fixture_rows()
     };
@@ -302,8 +354,8 @@ fn ironwood_reference_request() -> super::privacy::BootstrapPrivacyIronwoodPoolV
     super::privacy::BootstrapPrivacyIronwoodPoolV1::new(bootstrap)
 }
 
-fn ironwood_capture_row() -> Value {
-    let value = capture(ironwood_reference_request());
+/// The additive fixture row of one captured record: its identities and its one populated case.
+fn additive_capture_row(value: Value) -> Value {
     json::object([
         ("nominal", value.get("nominal").unwrap().clone()),
         (
@@ -316,7 +368,55 @@ fn ironwood_capture_row() -> Value {
         ),
         ("cases", Value::Array(vec![frame_fields(&value)])),
     ])
-    .expect("Ironwood instruction capture row")
+    .expect("additive instruction capture row")
+}
+
+fn ironwood_capture_row() -> Value {
+    additive_capture_row(capture(ironwood_reference_request()))
+}
+
+/// One populated value of each private-swap instruction, in nominal order,
+/// from the deterministic priced-settlement fixture of the data model.
+fn private_swap_reference_values() -> Vec<Value> {
+    use super::private_swap::{
+        RecordPricedSettlementCommitV1, RegisterPricedSettlementPrepareV1,
+        RegisterPrivateSwapPoolV1, ReleaseExpiredPricedSettlementV1, UpdatePrivateSwapPoolV1,
+    };
+    use crate::nexus::{SwapBookRootV1, SwapDirectionV1, private_swap_fixtures::fixture};
+
+    let fixture = fixture(SwapDirectionV1::BaseIn, [0, 1]);
+    vec![
+        capture(RecordPricedSettlementCommitV1::new(
+            fixture.commits[0].clone(),
+        )),
+        capture(RegisterPricedSettlementPrepareV1::new(
+            fixture.barrier.clone(),
+        )),
+        capture(RegisterPrivateSwapPoolV1::new(
+            fixture.creation_nonce,
+            fixture.config,
+            7,
+            SwapBookRootV1::new([0x31; 32]),
+        )),
+        capture(ReleaseExpiredPricedSettlementV1::new(
+            fixture.barrier.manifest.intent.bundle_id,
+            fixture.barrier.prepared_bundle_digest,
+        )),
+        capture(UpdatePrivateSwapPoolV1::new(
+            fixture.config.pool_id,
+            fixture.config.digest(),
+            fixture.predecessor,
+            3,
+            SwapBookRootV1::new([0x32; 32]),
+        )),
+    ]
+}
+
+fn private_swap_capture_rows() -> Vec<Value> {
+    private_swap_reference_values()
+        .into_iter()
+        .map(additive_capture_row)
+        .collect()
 }
 
 #[test]
@@ -334,6 +434,28 @@ fn print_ironwood_record_fixture_rows() {
     println!(
         "IRONWOOD_RECORD_FRAMES_V1\t{}",
         json::to_json(&Value::Array(vec![ironwood_capture_row()])).unwrap()
+    );
+}
+
+#[test]
+fn populated_private_swap_records_preserve_their_additive_capture() {
+    let rows = private_swap_capture_rows();
+    assert_eq!(rows.len(), PRIVATE_SWAP_RECORD_NOMINALS.len());
+    for (nominal, row) in PRIVATE_SWAP_RECORD_NOMINALS.into_iter().zip(&rows) {
+        fixture_json::assert_json_matches(captured(nominal), row, nominal);
+    }
+}
+
+/// Generator of `tests/fixtures/instruction_record_private_swap_identity_frames.json`.
+///
+/// The capture pins the current codec of the five instructions; it is not an
+/// independent golden.
+#[test]
+#[ignore = "explicit maintenance command captures the additive private-swap instructions"]
+fn print_private_swap_record_fixture_rows() {
+    println!(
+        "PRIVATE_SWAP_RECORD_FRAMES_V1\t{}",
+        json::to_json(&Value::Array(private_swap_capture_rows())).unwrap()
     );
 }
 

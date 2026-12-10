@@ -11,6 +11,10 @@
 //!
 //! - **Selected SoraFS authorities.** Granted heads, pending proposals and unprocessed leases
 //!   retain the exact selected authority services and original completion closure.
+//! - **Priced private settlement bundles** (`crate::private_swap`). A bundle whose priced Prepare
+//!   is registered and that has neither completed nor been released
+//!   (`world.priced_settlement_bundles`): its note-pool resources and its swap pool's exclusion
+//!   key stay locked until the Commit record that completes it or, after its expiry, its release.
 //!
 //! A restriction never removes settlement authority (§7.1):
 //!
@@ -62,6 +66,14 @@
 //! completions are native and invoke no IVM contract, so unlike controlled locks they retain no
 //! host profile.
 //!
+//! **Priced settlement steps.** Recording a Commit certificate of a registered priced bundle and
+//! releasing the bundle after its expiry complete it. Any fee-paying account may run either, and
+//! neither adds exposure: a record carries a certificate its committee already signed, the last
+//! one applies exactly the registered legs and pool transition, and a release returns exactly the
+//! registered locks. Registering a priced Prepare is new work. Both continuations are native and
+//! invoke no IVM contract. Until each registration captures its own completion closure, the
+//! predecessor's bindings of both continuations stay pinned while a bundle is registered.
+//!
 //! **Registered obligations.** An account, or the account that controls a contract's lifecycle,
 //! registers an obligation with the kernel ([`registry`]): the record in
 //! `world.runtime_obligations` commits to the exact instructions that complete it and captures
@@ -94,12 +106,14 @@ use iroha_data_model::{
         escrow_control::{
             CancelControlledAssetLockV1, DrawdownControlledAssetLockV1, ExpireControlledAssetLockV1,
         },
+        private_swap::{RecordPricedSettlementCommitV1, ReleaseExpiredPricedSettlementV1},
         sumeragi_amx::{
             ExpireAmxV1, RelayAmxHandoffV1, RelayAmxPreparedV1, RelayGlobalAmxHandoffV1,
             SettleAmxV1,
         },
         wire_id_of,
     },
+    nexus::{PricedBundleIdV1, PricedBundleStateV1},
     runtime::{
         definition::{
             BindingV1, DefinitionDescriptorV1, DefinitionId, DefinitionLookup, RestrictionV1,
@@ -322,6 +336,20 @@ pub fn amx_step(instruction: &InstructionBox) -> Option<(AmxParticipation, Step)
     Some((participation, Step::Complete))
 }
 
+/// The priced bundle `instruction` continues and how (`crate::private_swap`): the bundle of the
+/// Commit certificate it records, or the bundle it releases after expiry. Both complete it.
+/// Registering a priced Prepare starts new work, and every other instruction acts on no priced
+/// bundle.
+pub fn priced_settlement_step(instruction: &InstructionBox) -> Option<(PricedBundleIdV1, Step)> {
+    let instruction = instruction.as_any();
+    if let Some(record) = instruction.downcast_ref::<RecordPricedSettlementCommitV1>() {
+        return Some((record.certificate.body.bundle_id, Step::Complete));
+    }
+    instruction
+        .downcast_ref::<ReleaseExpiredPricedSettlementV1>()
+        .map(|release| (release.bundle_id, Step::Complete))
+}
+
 /// How `instruction` acts on a live obligation of `world`, if it does.
 pub fn step(
     instruction: &InstructionBox,
@@ -339,6 +367,13 @@ pub fn step(
             .get(&escrow_id)
             .is_some_and(|record| is_live(record.status))
             .then_some(step);
+    }
+    if let Some((bundle_id, step)) = priced_settlement_step(instruction) {
+        return matches!(
+            world.priced_settlement_bundles.get(&bundle_id),
+            Some(PricedBundleStateV1::Registered(_))
+        )
+        .then_some(step);
     }
     if let Some(step) = content_step(instruction, world) {
         return Some(step);
@@ -499,6 +534,13 @@ const AMX_DECISION_COMPLETIONS: [&str; 3] = [
 const AMX_SETTLEMENT_COMPLETIONS: [&str; 2] =
     [SettleAmxV1::WIRE_ID, RelayGlobalAmxHandoffV1::WIRE_ID];
 
+/// Wire IDs of the two continuations of a registered priced bundle: its Commit records and its
+/// release after expiry.
+const PRICED_SETTLEMENT_COMPLETIONS: [&str; 2] = [
+    RecordPricedSettlementCommitV1::WIRE_ID,
+    ReleaseExpiredPricedSettlementV1::WIRE_ID,
+];
+
 /// Live obligations whose completion needs the same instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -508,11 +550,24 @@ enum Class {
     AmxDecision,
     /// AMX escrows a participant has not settled.
     AmxSettlement,
+    /// Registered priced private settlement bundles.
+    // TODO: capture each registration's completion closure by definition id when it registers,
+    // as the selected native AMX capture does (`super::native_amx_capture`): the bundle as the
+    // obligation, both Commit records and the release as its bounded continuations, with its
+    // verifier, authority, storage and budget definitions and persistence and closure-gap
+    // checks. A change set could then rebind the continuations beside the retained code; until
+    // then the predecessor graph of both continuations stays pinned, as for uncaptured escrows.
+    PricedSettlement,
 }
 
 impl Class {
     /// Every class, in the order [`stranded`] checks them.
-    const ALL: [Self; 3] = [Self::Escrow, Self::AmxDecision, Self::AmxSettlement];
+    const ALL: [Self; 4] = [
+        Self::Escrow,
+        Self::AmxDecision,
+        Self::AmxSettlement,
+        Self::PricedSettlement,
+    ];
 
     /// The kind of the class's obligations and what they await.
     const fn kind(self) -> (ObligationKindV1, &'static str) {
@@ -520,6 +575,10 @@ impl Class {
             Self::Escrow => (ObligationKindV1::Escrow, ""),
             Self::AmxDecision => (ObligationKindV1::AmxParticipation, " awaiting a decision"),
             Self::AmxSettlement => (ObligationKindV1::AmxParticipation, " awaiting settlement"),
+            Self::PricedSettlement => (
+                ObligationKindV1::Escrow,
+                " held by priced private settlement bundles",
+            ),
         }
     }
 
@@ -529,11 +588,13 @@ impl Class {
             Self::Escrow => escrow_completions(),
             Self::AmxDecision => AMX_DECISION_COMPLETIONS.to_vec(),
             Self::AmxSettlement => AMX_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::PricedSettlement => PRICED_SETTLEMENT_COMPLETIONS.to_vec(),
         }
     }
 
     /// Whether the completions' native code can invoke IVM contracts, so the predecessor's
-    /// admitted host profiles stay executable too: controlled locks can, AMX cannot.
+    /// admitted host profiles stay executable too: controlled locks can, AMX and priced
+    /// settlement cannot.
     const fn invokes_contracts(self) -> bool {
         matches!(self, Self::Escrow)
     }
@@ -565,6 +626,8 @@ pub struct LiveObligations {
     amx_decisions: usize,
     /// AMX escrows this root holds as a participant and has not settled.
     amx_settlements: usize,
+    /// Registered priced private settlement bundles, which hold note-pool locks.
+    priced_bundles: usize,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
     /// The distinct completion closures of the live obligations registered through the kernel,
@@ -588,8 +651,9 @@ impl LiveObligations {
         self
     }
 
-    /// The custody and participation obligations of `world`: escrows, native game transfers, AMX and
-    /// selected SoraFS authorities. [`Self::with_registered`] adds the registered ones.
+    /// The custody and participation obligations of `world`: escrows, native game transfers, AMX,
+    /// selected SoraFS authorities and registered priced bundles. [`Self::with_registered`] adds the
+    /// obligations registered through the kernel.
     pub(crate) fn of(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
         let sorafs_authorities =
             if super::sorafs_authority_enabled(world.runtime_selection.get()).ok() == Some(true) {
@@ -643,6 +707,11 @@ impl LiveObligations {
                         && super::native_escrow_capture::pins_predecessor(world, id)
                 })
                 .count(),
+            priced_bundles: world
+                .priced_settlement_bundles
+                .iter()
+                .filter(|(_, state)| matches!(state, PricedBundleStateV1::Registered(_)))
+                .count(),
             ..amx
         }
     }
@@ -665,6 +734,7 @@ impl LiveObligations {
                 .filter(|entry| entry.decided.is_none())
                 .count(),
             amx_settlements: participant.map_or(0, unsettled_escrows),
+            priced_bundles: 0,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
@@ -777,6 +847,7 @@ impl LiveObligations {
             Class::Escrow => self.escrows,
             Class::AmxDecision => self.amx_decisions,
             Class::AmxSettlement => self.amx_settlements,
+            Class::PricedSettlement => self.priced_bundles,
         }
     }
 }
@@ -801,9 +872,15 @@ impl LiveObligations {
             captured_game: Vec::new(),
             amx_decisions: decisions,
             amx_settlements: settlements,
+            priced_bundles: 0,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
+    }
+
+    /// How many registered priced bundles are live.
+    pub(crate) const fn priced_bundles(&self) -> usize {
+        self.priced_bundles
     }
 }
 

@@ -267,6 +267,26 @@ capture_world_table_once!(
     "world.account_signing_key_reservations"
 );
 capture_world_table_once!(
+    capture_private_swap_pools_once,
+    private_swap_pools,
+    "world.private_swap_pools"
+);
+capture_world_table_once!(
+    capture_priced_settlement_bundles_once,
+    priced_settlement_bundles,
+    "world.priced_settlement_bundles"
+);
+capture_world_table_once!(
+    capture_private_swap_head_locks_once,
+    private_swap_head_locks,
+    "world.private_swap_head_locks"
+);
+capture_world_table_once!(
+    capture_private_swap_transitions_once,
+    private_swap_transitions,
+    "world.private_swap_transitions"
+);
+capture_world_table_once!(
     capture_runtime_obligations_once,
     runtime_obligations,
     "world.runtime_obligations"
@@ -991,6 +1011,10 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_game_partitions_once::MATERIALIZER,
     capture_account_signing_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
+    capture_private_swap_pools_once::MATERIALIZER,
+    capture_priced_settlement_bundles_once::MATERIALIZER,
+    capture_private_swap_head_locks_once::MATERIALIZER,
+    capture_private_swap_transitions_once::MATERIALIZER,
     capture_runtime_obligations_once::MATERIALIZER,
     capture_runtime_deferred_consents_once::MATERIALIZER,
     capture_runtime_amx_captures_once::MATERIALIZER,
@@ -1469,6 +1493,10 @@ mod tests {
             "world.game_partitions",
             "world.account_signing_keys",
             "world.account_signing_key_reservations",
+            "world.private_swap_pools",
+            "world.priced_settlement_bundles",
+            "world.private_swap_head_locks",
+            "world.private_swap_transitions",
             "world.runtime_obligations",
             "world.runtime_deferred_consents",
             "world.runtime_amx_captures",

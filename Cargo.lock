@@ -4470,6 +4470,7 @@ dependencies = [
  "iroha_pasta",
  "iroha_plonk",
  "iroha_primitives",
+ "iroha_private_swap_math",
  "iroha_sccp",
  "iroha_schema",
  "iroha_sumeragi",
@@ -4523,6 +4524,7 @@ dependencies = [
  "iroha_fhe",
  "iroha_measurement",
  "iroha_model_base",
+ "iroha_private_swap_math",
  "iroha_schema",
  "iroha_zkp_halo2",
  "ivm",
@@ -5388,6 +5390,10 @@ dependencies = [
  "url",
  "zeroize",
 ]
+
+[[package]]
+name = "iroha_private_swap_math"
+version = "2.0.0-rc.2.0"
 
 [[package]]
 name = "iroha_process_bridge"

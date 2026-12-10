@@ -1,0 +1,163 @@
+module DlmmPoolRules {
+    koto_test { target: "dlmm_pool.ko" }
+
+    fixture pool_actor {
+        actor(
+            "owner",
+            AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"),
+            "0x0909090909090909090909090909090909090909090909090909090909090909",
+        );
+        actor(
+            "public_trader",
+            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+        );
+        actor("vault", AccountId::parse("sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF"));
+        grant_seiyaku_permission("vault", "AssetOps");
+        grant_permission("owner", "read_assets:sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF");
+        grant_seiyaku_lifecycle_permission("owner", "hajimari");
+        caller(AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"));
+        grant_seiyaku_permission("owner", "AssetOps");
+        grant_seiyaku_permission("owner", "Admin");
+        grant_seiyaku_permission("owner", "OperatePool");
+        grant_seiyaku_permission("public_trader", "AssetOps");
+        grant_permission(
+            "owner",
+            "read_assets:sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        );
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"}",
+        ));
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"}",
+        ));
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX\"}",
+        ));
+        set_balance(AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"), AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"), 100000);
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF\"}",
+        ));
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF\"}",
+        ));
+        grant_seiyaku_effect_permission(Json::parse(
+            "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX\"}",
+        ));
+        set_balance(
+            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
+            100000,
+        );
+        set_balance(
+            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
+            100000,
+        );
+        set_balance(
+            AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"),
+            AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
+            100000,
+        );
+    }
+
+    fn initialize_pool(int _ step, int _ visits, quantity _ cap) {
+        test::invoke_kotoage_as(
+            actor: "owner",
+            kotoage: "hajimari",
+            arguments: {
+                base_asset: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
+                quote_asset: AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
+                vault_account: AccountId::parse("sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF"),
+                fee_pips: 3000,
+                bin_step: step,
+                active_bin: 0,
+                impact_cap_bps: 10000,
+                min_reserve_base: 0,
+                min_reserve_quote: 0,
+                max_bins_per_swap: visits,
+                bin_liquidity_cap: cap,
+            },
+        );
+    }
+
+    fn seed(int _ bin, Name _ id, quantity _ b, quantity _ q) {
+        test::invoke_kotoage_as(actor: "owner", kotoage: "seed_bin", arguments: {
+            position_id: id, bin_id: bin, base_amount: b, quote_amount: q,
+        });
+    }
+    fn sell(quantity _ amount) -> quantity {
+        return test::invoke_kotoage_as(actor: "owner", kotoage: "swap_exact_in_base",
+            arguments: { amount_in: amount, min_out: 0 });
+    }
+    #[test(fixture = "pool_actor")]
+    fn d1_lower_sparse_liquidity() {
+        initialize_pool(1, 32, 0); seed(-1, Name::parse("lower"), 0, 100); test::assert(sell(2) > 0);
+        test::assert(ActiveBin == -1);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d2_initial_placement() {
+        initialize_pool(1, 32, 0);
+        test::expect_reject_as(actor: "owner", kotoage: "seed_bin", arguments: {
+            position_id: Name::parse("wrong"), bin_id: 1, base_amount: 0, quote_amount: 1,
+        }, expected: DlmmPoolError::WrongSide);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d3_principal_excludes_fee() {
+        initialize_pool(1, 32, 0); seed(0, Name::parse("lp"), 100, 100); sell(10);
+        test::assert(bin_reserve_base_value(0) == 109.97);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d4_second_mint_uses_net_value() {
+        initialize_pool(1, 32, 0); seed(0, Name::parse("first"), 100, 100); seed(0, Name::parse("second"), 100, 0);
+        test::assert(bin_share_supply_value(0) < 300);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d5_last_fill_at_visit_limit() {
+        initialize_pool(1, 1, 0);
+        seed(0, Name::parse("mid"), 0, 1);
+        seed(1, Name::parse("upper"), 1, 0); seed(-1, Name::parse("lower"), 0, 1);
+        test::assert(sell(10) == 1); test::assert(ActiveBin == 0);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d6_cap_preserves_best_bin() {
+        initialize_pool(1, 32, 10);
+        seed(0, Name::parse("mid"), 8, 10); seed(1, Name::parse("upper"), 10, 0);
+        seed(-1, Name::parse("lower"), 0, 10);
+        test::assert(sell(5) == 1); test::assert(ActiveBin == 0);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d7_redemption_with_pending_credit() {
+        initialize_pool(1, 32, 0); seed(0, Name::parse("lp"), 10, 10); sell(2);
+        let paid = test::invoke_kotoage_as(actor: "owner", kotoage: "remove_position_liquidity",
+            arguments: {position_id: Name::parse("lp"), shares: 7});
+        test::assert(paid > 0);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d8_governor_respects_liquidity() {
+        initialize_pool(1, 32, 0); seed(0, Name::parse("mid"), 10, 10); seed(2, Name::parse("upper"), 1, 0);
+        RangeGovernorEnabled = 1; RangeGovernorNextSlot = 0; RangeGovernorMaxActiveBinDrift = 1;
+        RangeGovernorTargetActiveBin = 2;
+        test::invoke_kotoage_as(actor: "owner", kotoage: "native_range_governor_tick", arguments: {});
+        test::assert(ActiveBin == 0 && RangeGovernorLastAction == 4);
+    }
+    #[test(fixture = "pool_actor")]
+    fn d9_two_percentage_steps() {
+        test::assert(bin_price(bin_id: 2, bin_step: 100_000) == 1.21);
+        initialize_pool(100_000, 32, 0);
+        test::expect_reject_as(actor: "owner", kotoage: "mirror_bin",
+            arguments: {bin_id: 104}, expected: DlmmPoolError::InvalidBinId);
+    }
+    #[test(fixture = "pool_actor")]
+    fn subscale_value_is_retained_in_proportional_mint() {
+        initialize_pool(100_000, 32, 0);
+        seed(1, Name::parse("index"), 1, 0);
+        // One base tick backed one initial share tick. A proportional base
+        // deposit must mint at the same rate, even when its quote value has
+        // a 29th decimal place. Exercise the math independently of transfer scale.
+        BinReserveBase[1] = 0.0000000000000000000000000001;
+        BinShareSupply[1] = 0.0000000000000000000000000001;
+        let terms = deposit_terms(1, 1, 0);
+        test::assert(terms.0 == 1);
+    }
+
+}

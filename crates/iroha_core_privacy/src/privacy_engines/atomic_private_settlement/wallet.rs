@@ -1218,7 +1218,7 @@ pub fn consume_atomic_private_settlement_wallet_bundle_v1(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         privacy_engines::atomic_private_settlement::{
@@ -1722,7 +1722,7 @@ mod tests {
         }
     }
 
-    fn funded_quotient_proof_fixture() -> (
+    pub(crate) fn funded_quotient_proof_fixture() -> (
         PrivateSettlementProofIntentV1,
         PrivateSettlementProofStatementV1,
         AtomicPrivateSettlementProverWitnessV1,

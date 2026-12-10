@@ -23,6 +23,7 @@ fn empty_quota_test_state_v1() -> SidecarStoreStateV1 {
         next_pending_ticket: 0,
         canonical_bytes: 0,
         accounting: SidecarAccountingV1::default(),
+        priced: PricedCustodyIndexV1::default(),
         poisoned: false,
     }
 }

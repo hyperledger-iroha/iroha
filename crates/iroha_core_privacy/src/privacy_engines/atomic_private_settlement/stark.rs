@@ -35,26 +35,28 @@ use rand::TryRng;
 /// Exact settlement proof relation and transcript descriptor.
 pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-successor-root+epoch,canonical-internal-statement,canonical-genesis):successor-correctness=validator-derived-frontier:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
 
-const SETTLEMENT_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
-    aggregate::AggregateStarkParametersV1 {
-        proof_magic: *b"APZ1",
-        proof_version: 1,
-        fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
-        security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
-        query_count: PROOF_MANAGED_NOTE_QUERY_COUNT_V1,
-        blowup_log2: PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1,
-        terminal_log2: PROOF_MANAGED_NOTE_TERMINAL_LOG2_V1,
-        terminal_degree_bound: PROOF_MANAGED_NOTE_TERMINAL_DEGREE_BOUND_V1,
-        composition_degree_chunks: PROOF_MANAGED_NOTE_COMPOSITION_DEGREE_CHUNKS_V1,
-        minimum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
-        maximum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
-        maximum_trace_groups: 1,
-        maximum_segment_instances: 1,
-        maximum_base_columns_per_instance: PRIVATE_NOTE_BASE_WIDTH_V1,
-        maximum_aux_columns_per_instance: NOTE_COPY_AUX_WIDTH_V1
-            + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1,
-        maximum_proof_bytes: IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1,
-    };
+pub(in crate::privacy_engines) const SETTLEMENT_PARAMETERS_V1:
+    aggregate::AggregateStarkParametersV1 = aggregate::AggregateStarkParametersV1 {
+    proof_magic: *b"APZ1",
+    quotient_mask_domain: Some(
+        b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+    ),
+    proof_version: 1,
+    fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
+    security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
+    query_count: PROOF_MANAGED_NOTE_QUERY_COUNT_V1,
+    blowup_log2: PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1,
+    terminal_log2: PROOF_MANAGED_NOTE_TERMINAL_LOG2_V1,
+    terminal_degree_bound: PROOF_MANAGED_NOTE_TERMINAL_DEGREE_BOUND_V1,
+    composition_degree_chunks: PROOF_MANAGED_NOTE_COMPOSITION_DEGREE_CHUNKS_V1,
+    minimum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
+    maximum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
+    maximum_trace_groups: 1,
+    maximum_segment_instances: 1,
+    maximum_base_columns_per_instance: PRIVATE_NOTE_BASE_WIDTH_V1,
+    maximum_aux_columns_per_instance: NOTE_COPY_AUX_WIDTH_V1 + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1,
+    maximum_proof_bytes: IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1,
+};
 
 // The adjacent-block reserve covers each sampled position, one DEEP point, and one unopened position.
 const _: () = assert!(PROOF_MANAGED_NOTE_DEEP_QUERY_COUNT_V1 == 1);
@@ -145,6 +147,7 @@ impl ProofManagedNoteStarkAdapterV1 for AtomicPrivateSettlementStarkAdapterV1<'_
             // This test-only prefix is absent from the transcript and the AIR.
             let mut reference = settlement_protocol_v1();
             reference.parameters.proof_magic = *b"REF1";
+            reference.parameters.quotient_mask_domain = None;
             return reference;
         }
         settlement_protocol_v1()

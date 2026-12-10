@@ -740,8 +740,8 @@ impl PrivateSettlementDurableAvailabilityV1 {
 )]
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
 pub struct PrivateSettlementSuccessorFrontierV1 {
-    pub(super) epoch: u64,
-    pub(super) root: PrivacyRootV1,
+    pub(crate) epoch: u64,
+    pub(crate) root: PrivacyRootV1,
     pub(super) tree_size: u64,
     pub(super) leaf: Option<[u8; 32]>,
     pub(super) ommers: Vec<[u8; 32]>,

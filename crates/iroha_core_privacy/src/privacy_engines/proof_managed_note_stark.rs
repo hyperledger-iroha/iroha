@@ -1855,23 +1855,23 @@ fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
 }
 type NoteLdeColumnsV1<'a> = (&'a [Vec<F>], &'a [Vec<F>], &'a [Vec<F>]);
 
-/// Each candidate uses fresh source bytes whitened by a settlement-specific
+/// Each candidate uses fresh source bytes whitened by a profile-specific
 /// stream from a separate secret draw. Even conditioned on that stream, XOR
 /// preserves independent uniform source draws for canonical rejection sampling.
-struct SettlementQuotientMaskRngV1<'a, R> {
+struct NoteQuotientMaskRngV1<'a, R> {
     source: &'a mut R,
     stream: shake::Shake256Reader,
 }
 
-impl<'a, R: TryRng> SettlementQuotientMaskRngV1<'a, R> {
-    fn new(source: &'a mut R) -> Result<Self, ProofManagedNoteStarkErrorV1> {
+impl<'a, R: TryRng> NoteQuotientMaskRngV1<'a, R> {
+    fn new(source: &'a mut R, domain: &[u8]) -> Result<Self, ProofManagedNoteStarkErrorV1> {
         use shake::{ExtendableOutput, Shake256, Update};
         let mut seed = zeroize::Zeroizing::new([0_u8; 64]);
         source
             .try_fill_bytes(seed.as_mut())
             .map_err(|_| ProofManagedNoteStarkErrorV1::Randomness)?;
         let mut state = Shake256::default();
-        state.update(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
+        state.update(domain);
         state.update(seed.as_slice());
         Ok(Self {
             source,
@@ -1880,7 +1880,7 @@ impl<'a, R: TryRng> SettlementQuotientMaskRngV1<'a, R> {
     }
 }
 
-impl<R: TryRng> TryRng for SettlementQuotientMaskRngV1<'_, R> {
+impl<R: TryRng> TryRng for NoteQuotientMaskRngV1<'_, R> {
     type Error = R::Error;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut bytes = [0_u8; 4];
@@ -2018,13 +2018,13 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
         .try_reserve_exact(lanes.len())
         .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
     let parameters = prepared.protocol.parameters;
-    if parameters.masked_note_quotient_v1() {
+    if let Some(domain) = parameters.quotient_mask_domain {
         let geometry = super::composition_masking::QuotientChunkGeometryV1::new_v1(
             &prepared.layout,
             parameters,
         )
         .map_err(map_aggregate_error_v1)?;
-        let mut mask_rng = SettlementQuotientMaskRngV1::new(rng)?;
+        let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
         for lane in lanes.iter_mut() {
             compositions.push(
                 geometry
@@ -2925,6 +2925,20 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
     }
     Ok(())
 }
+/// Exact canonical wire length of every proof of one adapter's profile.
+///
+/// The encoder pads to this length and the decoder refuses any other length,
+/// so it depends only on the profile parameters and trace layout.
+pub(crate) fn proof_managed_note_stark_wire_bytes_v1<A: ProofManagedNoteStarkAdapterV1>(
+    adapter: &A,
+) -> Result<usize, ProofManagedNoteStarkErrorV1> {
+    let prepared = prepare_note_profile_with_fixed_v1(adapter, false)?;
+    aggregate::maximum_encoded_proof_with_deep_bytes_v1(
+        prepared.protocol.parameters,
+        &prepared.layout,
+    )
+    .map_err(map_aggregate_error_v1)
+}
 /// Verify the exact canonical proof wire against one statement-derived adapter.
 pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
@@ -3670,6 +3684,7 @@ mod tests {
     fn mock_parameters_v1() -> aggregate::AggregateStarkParametersV1 {
         aggregate::AggregateStarkParametersV1 {
             proof_magic: *b"PMN1",
+            quotient_mask_domain: None,
             proof_version: 1,
             fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -4205,7 +4220,11 @@ mod tests {
             power = power.mul(inverse);
         }
         let mut source = ChaCha12Rng::from_seed([0x6d; 32]);
-        let mut rng = SettlementQuotientMaskRngV1::new(&mut source).unwrap();
+        let mut rng = NoteQuotientMaskRngV1::new(
+            &mut source,
+            b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+        )
+        .unwrap();
         for boundary in 1..blocks.len() {
             for term in 0..reserve {
                 let mask = random_goldilocks_fp4_v1(&mut rng).unwrap();
@@ -4405,6 +4424,8 @@ mod tests {
         assert_eq!(run(4, &prepared), serial);
         let mut masked = prepared.clone();
         masked.protocol.parameters.proof_magic = *b"APZ1";
+        masked.protocol.parameters.quotient_mask_domain =
+            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
         let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &masked)];
         assert_eq!(run(1, &masked), expected);
         assert_eq!(run(4, &masked), expected);
@@ -4529,6 +4550,8 @@ mod tests {
         assert_eq!(subgroup, vec![expected]);
         let mut masked = prepared;
         masked.protocol.parameters.proof_magic = *b"APZ1";
+        masked.protocol.parameters.quotient_mask_domain =
+            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
         let subgroup = composition_lanes_v1(
             &adapter,
             &masked,
@@ -4575,7 +4598,11 @@ mod tests {
         // The test source is deterministic so the purpose string and both word
         // encodings are independently pinned.
         let mut source = MaxValueRng;
-        let mut rng = SettlementQuotientMaskRngV1::new(&mut source).unwrap();
+        let domain =
+            crate::privacy_engines::atomic_private_settlement::stark::SETTLEMENT_PARAMETERS_V1
+                .quotient_mask_domain
+                .expect("APZ1 masks the quotient");
+        let mut rng = NoteQuotientMaskRngV1::new(&mut source, domain).unwrap();
         assert_eq!(rng.try_next_u32().unwrap(), 0x87a2_7ec1);
         assert_eq!(rng.try_next_u64().unwrap(), 0x4f80_ceb4_fbb1_aad6);
         let mut tail = [0_u8; 8];

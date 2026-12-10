@@ -4,6 +4,11 @@
 //! committee verifier or by the read-only complete-barrier check. Prepare
 //! returns only after the exact transition is durably staged. Commit requires
 //! a locally durable Prepare QC and never writes world state.
+//!
+//! The same key signs a priced Prepare body only after the priced committee
+//! check (`crate::private_swap::committee`) passed and the store staged its
+//! result with the shared evidence.
+//! TODO: the priced Commit vote, Prepare-QC handoff and custody repair.
 
 use super::{
     committee::{PrivateSettlementCommitteeErrorV1, prepare_private_settlement_leg_v1},
@@ -18,11 +23,24 @@ use super::{
     },
     sidecar_store::PrivateSettlementFileSidecarStoreV1,
 };
-use crate::state::StateView;
+use crate::{
+    private_swap::{
+        committee::{
+            PricedCommitteeRefusalV1, PricedLegProofSystemV1, PricedPrepareRequestV1,
+            verify_priced_prepare_leg_v1,
+        },
+        planner::{PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1},
+        protocol::{
+            Apx1PrivateSwapProofSystemV1, PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
+        },
+    },
+    state::{StateView, private_swap_execution::PricedCommitteeViewV1},
+};
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::nexus::{
-    AtomicPrivateSettlementV1, PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
-    PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
+    AtomicPrivateSettlementV1, PricedPhaseVoteV1, PrivateSettlementPhaseBodyV1,
+    PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1,
+    PrivateSettlementPrepareBarrierV1,
 };
 use iroha_model_base::peer::PeerId;
 use std::fmt;
@@ -139,6 +157,87 @@ impl PrivateSettlementPhaseSignerV1 {
             return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
         self.sign(body)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
+    }
+
+    /// Verify one priced leg against a committed view, stage it durably with
+    /// the shared evidence, then sign its priced Prepare body.
+    ///
+    /// The view must be at `authoritative_height`. The swap proof is checked
+    /// by the linked APX1 system; `leg_proofs` checks the member's own APZ1
+    /// leg proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateSettlementCommitteeErrorV1::Rejected`] for any refusal,
+    /// or the class of a proof verifier that stopped before it judged a proof.
+    /// No vote is signed on any error, and nothing is staged unless every
+    /// check passed.
+    pub fn priced_prepare_vote<L: PricedLegProofSystemV1>(
+        &self,
+        state: &StateView<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        request: &PricedPrepareRequestV1,
+        authoritative_height: u64,
+        leg_proofs: &L,
+    ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
+        let state_height = u64::try_from(state.height())
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        if state_height != authoritative_height {
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
+        }
+        let view = PricedCommitteeViewV1::read(state, authoritative_height)
+            .ok_or(PrivateSettlementCommitteeErrorV1::Rejected)?;
+        self.priced_prepare_vote_with(
+            &view.ledger,
+            &view.context,
+            &view.admission(),
+            store,
+            request,
+            &Apx1PrivateSwapProofSystemV1,
+            leg_proofs,
+        )
+    }
+
+    /// [`Self::priced_prepare_vote`] over an explicit committed reader,
+    /// context, admission and swap-proof system.
+    ///
+    /// The body signed is the one [`verify_priced_prepare_leg_v1`] derived, and
+    /// it is signed only after `store` reported both priced objects durable.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::priced_prepare_vote`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn priced_prepare_vote_with<R, P, L>(
+        &self,
+        ledger: &R,
+        context: &PricedExecutionContextV1,
+        admission: &PricedAdmissionV1<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        request: &PricedPrepareRequestV1,
+        swap_proofs: &P,
+        leg_proofs: &L,
+    ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1>
+    where
+        R: PrivateSwapLedgerReadV1,
+        P: PrivateSwapProofSystemV1,
+        L: PricedLegProofSystemV1,
+    {
+        let verified = verify_priced_prepare_leg_v1(
+            ledger,
+            context,
+            admission,
+            swap_proofs,
+            leg_proofs,
+            &self.peer_id,
+            request,
+        )
+        .map_err(PricedCommitteeRefusalV1::redact)?;
+        store
+            .stage_priced_prepare_v1(&request.shared, &verified)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        sign_priced_phase_vote_v1(*verified.prepare_body(), &self.key_pair)
             .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     }
 

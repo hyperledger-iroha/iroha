@@ -179,6 +179,8 @@ impl AggregateFriCommitmentLayoutV1 {
 pub struct AggregateStarkParametersV1 {
     /// Four-byte exact wire magic.
     pub(crate) proof_magic: [u8; 4],
+    /// SHAKE domain for blinding adjacent quotient blocks. None selects disjoint unmasked blocks.
+    pub(crate) quotient_mask_domain: Option<&'static [u8]>,
     /// Exact proof version.
     pub(crate) proof_version: u16,
     /// Relation-fixed leaf geometry for every FRI layer, including the terminal.
@@ -211,9 +213,9 @@ pub struct AggregateStarkParametersV1 {
     pub(crate) maximum_proof_bytes: usize,
 }
 impl AggregateStarkParametersV1 {
-    /// Settlement uses overlapping, independently blinded quotient blocks.
+    /// Select the quotient decomposition prescribed by this profile.
     pub(crate) fn masked_note_quotient_v1(self) -> bool {
-        self.proof_magic == *b"APZ1"
+        self.quotient_mask_domain.is_some()
     }
     /// Terminal vector length.
     pub(crate) fn terminal_size(self) -> Result<usize, AggregateStarkErrorV1> {
@@ -260,6 +262,7 @@ impl AggregateStarkParametersV1 {
             .checked_add(self.blowup_log2)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
         if self.proof_magic == [0; 4]
+            || self.quotient_mask_domain.is_some_and(<[u8]>::is_empty)
             || self.proof_version == 0
             || self.security_lanes == 0
             || self.query_count
@@ -7149,6 +7152,7 @@ mod tests {
     use rand_chacha::ChaCha12Rng;
     pub(super) const PARAMETERS: AggregateStarkParametersV1 = AggregateStarkParametersV1 {
         proof_magic: *b"AGG1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: 2,
@@ -7732,6 +7736,28 @@ mod tests {
         .expect("layout")
     }
     #[test]
+    fn quotient_blinding_is_an_explicit_profile_parameter() {
+        let unmasked = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            ..PARAMETERS
+        };
+        assert!(!unmasked.masked_note_quotient_v1());
+        let masked = AggregateStarkParametersV1 {
+            proof_magic: *b"TEST",
+            quotient_mask_domain: Some(b"test-boundary-mask"),
+            ..PARAMETERS
+        };
+        assert!(masked.masked_note_quotient_v1());
+        assert_eq!(
+            AggregateStarkParametersV1 {
+                quotient_mask_domain: Some(b""),
+                ..masked
+            }
+            .validate(),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+    }
+    #[test]
     fn unmasked_historical_split_fails_settlement_sampled_and_deep_identities() {
         let layout = layout();
         let historical = AggregateStarkParametersV1 {
@@ -7740,6 +7766,9 @@ mod tests {
         };
         let current = AggregateStarkParametersV1 {
             proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
             ..historical
         };
         let old_stride = layout.fri_degree_cap(historical).unwrap();
@@ -7806,6 +7835,7 @@ mod tests {
     fn release_fri_parameters_v1() -> AggregateStarkParametersV1 {
         AggregateStarkParametersV1 {
             proof_magic: *b"FRI2",
+            quotient_mask_domain: None,
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: 1,
@@ -10443,6 +10473,9 @@ mod tests {
         };
         let parameters = AggregateStarkParametersV1 {
             proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: shared::PROOF_MANAGED_NOTE_SECURITY_LANES_V1,

@@ -11046,6 +11046,34 @@
       "test_note": "The test validates a leg payload whose proof has exactly 8 MiB (the size check passes; the fixture is then refused for a binding) and one byte more (InvalidProofSize, before anything else of the payload is read). No test verifies an 8 MiB settlement proof; P.20 owns the settlement relation."
     },
     {
+      "id": "proof.private_swap_max_proof_bytes",
+      "group": "proof",
+      "what": "Largest swap proof wire of one priced settlement, required padding included. The node's seam for the committee check before a priced Prepare vote refuses a statement whose wire bound is larger and a wire of any other length than that bound. The proof never travels in a transaction: a priced carrier holds the swap-statement digest only.",
+      "unit": "bytes",
+      "value": 8388608,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/nexus/private_swap.rs",
+        "symbol": "PRIVATE_SWAP_MAX_PROOF_BYTES_V1",
+        "kind": "const",
+        "expr": "8 * 1024 * 1024"
+      },
+      "inclusive": true,
+      "framing": "Counts the proof wire of the swap relation only; the two leg proofs are budgeted by proof.private_settlement_max_proof_bytes.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/private_swap/protocol.rs",
+          "contains": "if bound > PRIVATE_SWAP_MAX_PROOF_BYTES_V1 || proof.len() != bound {"
+        }
+      ],
+      "test_gap": {
+        "owner": "P.20",
+        "summary": "The linked APX1 system admits exactly one wire length, 2,529,520 bytes, below this ceiling; `a_genuine_apx1_wire_passes_the_committee_check_and_its_settlement_moves_the_head` refuses a wire one byte shorter and one byte longer before verification. No linked system reaches the ceiling itself, so no test verifies a swap proof of the ceiling and one byte more; the seam's ceiling comparison is exercised only with a test-only probe. P.20 owns the swap relation, its wire bound and that boundary test."
+      }
+    },
+    {
       "id": "proof.sccp_source_proof_max_bytes",
       "group": "proof",
       "what": "Largest SCCP source proof (the SccpSourceProofV1 frame of an inbound or void instruction). The bounded wrapper refuses an empty or longer value when it is built and when it is decoded, so an instruction that carries a longer proof does not decode.",
@@ -11905,6 +11933,71 @@
       ],
       "refs": {
         "PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1": "transaction.private_settlement_native_receipt_bytes"
+      }
+    },
+    {
+      "id": "transaction.priced_settlement_record_bytes",
+      "group": "transaction",
+      "what": "Largest canonical priced Prepare barrier and largest canonical priced receipt: the record a priced registration carries and the State retains for a registered or completed bundle. The data model refuses a longer record in barrier and in receipt validation, which the node's planners and its restore validation call. It is the fixed native receipt ceiling of the ordinary family.",
+      "unit": "bytes",
+      "value": 4194304,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/nexus/private_swap.rs",
+        "symbol": "PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1",
+        "kind": "const",
+        "expr": "super::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1"
+      },
+      "inclusive": true,
+      "framing": "Counts the canonical Norito bytes of the barrier or of the receipt. The signed transaction that carries a barrier is bounded separately by the committed transaction.private_settlement_max_carrier_bytes.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/nexus/private_swap/validation.rs",
+          "contains": "if self.canonical_bytes_len().map_err(encoding)? > PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1 {",
+          "count": 2
+        }
+      ],
+      "test_gap": {
+        "owner": "P.20",
+        "summary": "No test validates a priced barrier or receipt of exactly the bound and one byte more: the fixtures of crates/iroha_data_model/src/nexus/private_swap/tests.rs only assert that their records are below it. P.20 owns that boundary case with the swap relation."
+      },
+      "refs": {
+        "PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1": "transaction.private_settlement_native_receipt_bytes"
+      }
+    },
+    {
+      "id": "transaction.priced_settlement_continuation_frame_bytes",
+      "group": "transaction",
+      "what": "Canonical SignedTransaction frame of every carrier of the private-swap family except the priced registration: one Commit record, one release of an expired registration, a pool registration and a pool update. The carrier binding refuses a longer frame when the executor derives it and again when the instruction consumes it. A priced registration is bounded by the committed transaction.private_settlement_max_carrier_bytes instead.",
+      "unit": "bytes",
+      "value": 65536,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/nexus/private_swap.rs",
+        "symbol": "PRICED_SETTLEMENT_MAX_CONTINUATION_TRANSACTION_BYTES_V1",
+        "kind": "const",
+        "expr": "64 * 1024"
+      },
+      "inclusive": true,
+      "framing": "Counts the complete canonical signed-transaction frame, signatures and Norito header included.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/private_swap/carrier.rs",
+          "contains": "&& signed_transaction_bytes > PRICED_SETTLEMENT_MAX_CONTINUATION_TRANSACTION_BYTES_V1"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+          "contains": ".consume(executing, max_signed_transaction_bytes)"
+        }
+      ],
+      "test_gap": {
+        "owner": "P.20",
+        "summary": "No test signs a continuation carrier of exactly 64 KiB and one byte more. a_binding_is_consumed_once_by_the_exact_instruction_within_its_frame_bound in crates/iroha_core/src/private_swap/carrier.rs exercises the comparison at a chosen bound and one below it only; P.20 owns the boundary case through the executor."
       }
     },
     {
@@ -27111,7 +27204,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging and inventory directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup.",
+        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging, inventory and priced directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup. The priced directory holds at most one shared evidence object and one staged priced leg per record the store can hold; a staged priced leg (one phase body, three digests, two nullifiers, three commitments) is read up to 64 KiB, and a shared evidence object is held to the admitted-record size. All are local custody limits of a committee member: a refusal never meets a transaction.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -27120,7 +27213,7 @@
               "SIDECAR_MAX_STAGED_FILES_V1"
             ],
             "exprs": {
-              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 4",
+              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 5",
               "SIDECAR_MAX_STAGED_FILES_V1": "1"
             }
           },
@@ -27131,6 +27224,17 @@
             ],
             "exprs": {
               "MAX_FRAME_BYTES": "256"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/private_settlement/sidecar_store/priced.rs",
+            "symbols": [
+              "PRICED_MAX_NAMES_V1",
+              "PRICED_STAGED_PREPARE_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "PRICED_MAX_NAMES_V1": "2 * PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1",
+              "PRICED_STAGED_PREPARE_MAX_BYTES_V1": "64 * 1024"
             }
           }
         ]
@@ -27599,6 +27703,48 @@
           "MAX": "iroha_data_model::isi::runtime_carrier::MAX_CARRIER_ARTIFACT_BYTES_V1"
         },
         "reason": "Function-local alias of the listed transaction.generic_carrier_artifact_bytes bound used by snapshot restore; it does not define an independent size policy. Its restore enforcement sites and test are recorded on that bound."
+      },
+      {
+        "reason": "Shape and range constants of the private-swap family (specs/private_swap.md), none of them a byte or work ceiling of the path: the exact leg count of a priced settlement (two) with its file-local alias, the only book depth of the first profile (six) and the bin count it gives (64), and the admitted ranges of a pool configuration, which is immutable for the life of a pool identifier: at most four visits, an asset scale of at most 28, a fee strictly below the pips denominator, a bin step of at most 100,000 pips and bin identifiers of at most 200,000 in absolute value. Each refuses a malformed carrier or pool configuration identically on every validator and bounds no frame, proof or stored row. The byte ceilings of the family are the listed transaction.priced_settlement_record_bytes, transaction.priced_settlement_continuation_frame_bytes and proof.private_swap_max_proof_bytes.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/nexus/private_swap.rs",
+            "symbols": [
+              "PRICED_PRIVATE_SETTLEMENT_LEGS_V1",
+              "PRIVATE_SWAP_DEPTH_V1",
+              "PRIVATE_SWAP_BIN_COUNT_V1",
+              "PRIVATE_SWAP_MAX_VISITS_V1",
+              "PRIVATE_SWAP_MAX_SCALE_V1",
+              "PRIVATE_SWAP_FEE_PIPS_DENOMINATOR_V1",
+              "PRIVATE_SWAP_MAX_BIN_STEP_V1",
+              "PRIVATE_SWAP_MAX_ABS_BIN_ID_V1"
+            ],
+            "exprs": {
+              "PRICED_PRIVATE_SETTLEMENT_LEGS_V1": "2",
+              "PRIVATE_SWAP_DEPTH_V1": "6",
+              "PRIVATE_SWAP_BIN_COUNT_V1": "1 << PRIVATE_SWAP_DEPTH_V1",
+              "PRIVATE_SWAP_MAX_VISITS_V1": "4",
+              "PRIVATE_SWAP_MAX_SCALE_V1": "28",
+              "PRIVATE_SWAP_FEE_PIPS_DENOMINATOR_V1": "1_000_000",
+              "PRIVATE_SWAP_MAX_BIN_STEP_V1": "100_000",
+              "PRIVATE_SWAP_MAX_ABS_BIN_ID_V1": "200_000"
+            },
+            "term_of": {
+              "PRIVATE_SWAP_DEPTH_V1": [
+                "crates/iroha_data_model/src/nexus/private_swap.rs: PRIVATE_SWAP_BIN_COUNT_V1"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/nexus/private_swap/validation.rs",
+            "symbols": [
+              "LEGS"
+            ],
+            "exprs": {
+              "LEGS": "super::PRICED_PRIVATE_SETTLEMENT_LEGS_V1"
+            }
+          }
+        ]
       }
     ],
     "literals": {
