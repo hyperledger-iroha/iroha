@@ -211,8 +211,10 @@ const UPGRADE_REJECTION_CHILD: &str = "IROHA_UPGRADE_REJECTION_CHILD";
 /// Execute an authorized upgrade whose bytecode does not load and return the
 /// committed rejection text and the hash of the transaction result that the
 /// block's result root covers.
-fn rejected_upgrade_result() -> (String, HashOf<iroha_data_model::transaction::TransactionResult>)
-{
+fn rejected_upgrade_result() -> (
+    String,
+    HashOf<iroha_data_model::transaction::TransactionResult>,
+) {
     let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
     world.account_permissions.insert(
         ALICE_ID.clone(),
@@ -226,8 +228,9 @@ fn rejected_upgrade_result() -> (String, HashOf<iroha_data_model::transaction::T
     );
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 3, 0));
     let mut tx = block.transaction();
-    let malformed =
-        data_model_executor::Executor::new(IvmBytecode::from_compiled(vec![0xde, 0xad, 0xbe, 0xef]));
+    let malformed = data_model_executor::Executor::new(IvmBytecode::from_compiled(vec![
+        0xde, 0xad, 0xbe, 0xef,
+    ]));
     let error = iroha_data_model::isi::Upgrade::new(malformed)
         .execute(&ALICE_ID, &mut tx)
         .unwrap_err();
@@ -277,7 +280,10 @@ fn executor_upgrade_rejection_is_independent_of_environment_and_source_location(
         // The harness prints the test name on the same line before the report.
         let line = stdout
             .lines()
-            .find_map(|line| line.split_once("UPGRADE-REJECTION ").map(|(_, report)| report))
+            .find_map(|line| {
+                line.split_once("UPGRADE-REJECTION ")
+                    .map(|(_, report)| report)
+            })
             .unwrap_or_else(|| panic!("child reported no rejection: {stdout}"));
         let (hash, text) = line.split_once(' ').expect("hash and text");
         (
@@ -293,7 +299,10 @@ fn executor_upgrade_rejection_is_independent_of_environment_and_source_location(
         "RUST_BACKTRACE changed the committed rejection"
     );
     for part in ["Location", "world.rs", "backtrace", "Caused by"] {
-        assert!(!quiet.contains(part), "{part:?} in the committed rejection: {quiet:?}");
+        assert!(
+            !quiet.contains(part),
+            "{part:?} in the committed rejection: {quiet:?}"
+        );
     }
     assert!(quiet.starts_with("Migration failed: "), "{quiet:?}");
 }
