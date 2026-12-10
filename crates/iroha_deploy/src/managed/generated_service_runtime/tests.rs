@@ -756,13 +756,12 @@ fn catalog_first_launch_retains_exact_siblings_roles_topology_and_originals_with
                     role.credential_filename()
                 );
                 assert_eq!(
-                    &binding.public_key,
                     inventory
                         .authority(role)
                         .unwrap()
                         .account
-                        .try_signatory()
-                        .unwrap()
+                        .bind_signer_key(&binding.public_key),
+                    Ok(&binding.public_key)
                 );
                 assert_ne!(binding.policy_digest, [0; 32]);
             }
@@ -773,7 +772,10 @@ fn catalog_first_launch_retains_exact_siblings_roles_topology_and_originals_with
                 .unwrap()
                 .account;
             assert_eq!(&reserve.authority, account);
-            assert_eq!(&reserve.public_key, account.try_signatory().unwrap());
+            assert_eq!(
+                account.bind_signer_key(&reserve.public_key),
+                Ok(&reserve.public_key)
+            );
             assert_eq!(
                 reserve
                     .software_credential
@@ -1214,7 +1216,10 @@ fn ingest_projection_retains_original_signer_policy_paths_and_all_four_execution
                     .parse()
                     .unwrap();
             let key = iroha_crypto::KeyPair::from_private_key(private.0).unwrap();
-            assert_eq!(Some(key.public_key()), signer.try_signatory());
+            assert_eq!(
+                signer.bind_signer_key(key.public_key()),
+                Ok(key.public_key())
+            );
             assert_eq!(
                 ingest.native_completion_credential.as_ref(),
                 Some(&credential)

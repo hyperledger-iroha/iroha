@@ -11,6 +11,8 @@ use sorafs_manifest::signer::{
 use std::{collections::BTreeMap, io};
 const FINALITY_PATH: &str = "/v1/bridge/finality/1";
 
+// TODO(account-id cutover): the role accounts no longer carry keys; take the
+// token-signer and attester keys from their credential files.
 pub(super) fn policy(coordinator: &ManagedStreamTokenCustody) -> SignerCustodyPolicyV1 {
     let now = now_ms().unwrap();
     SignerCustodyPolicyV1 {
