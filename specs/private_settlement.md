@@ -701,8 +701,9 @@ force excludes. Fresh material in that class is refused by admission and by the
 pre-write recheck (see the share route and committed validity policy) until the
 mask permits the class or governance rotates the pool to a revision whose class
 it permits. When a successor mask takes effect at its height `E`, a revision
-whose class it excludes stays recorded and active, admits no fresh material from
-`E`, and can be rotated out under the ordinary rotation guards.
+whose class it excludes stays recorded and active, admits no fresh material at
+a check whose last committed view is at or after `E`, and can be rotated out
+under the ordinary rotation guards.
 Original-policy recovery, historical access and close-out are unchanged.
 
 No pool activation or rotation can run in the genesis block: block `h` resolves
@@ -877,10 +878,15 @@ The share route runs these steps in order:
    A block that commits after that fresh view and before the signature is
    not seen: Torii reads committed state without ordering against block
    commit, and the store lock does not order against it either, so no local
-   guard closes this window. A share signed in it is unusable, because
-   registration and finalization refuse a bundle with a committed receipt or
-   abort. Its cost is the record: it stays charged to its own sponsor, the
-   only account that may upload for that manifest, until its signed
+   guard closes this window. Class membership is decided at the last
+   committed view used by the check. A terminal receipt or Abort defeats
+   subsequent use of that bundle, and a changed head can defeat Prepare. A
+   mask change after that view does not invalidate the signature or release
+   retained custody. Fresh promotion still checks the current mask.
+   Registration, Prepare and finalization retain their own height and state
+   checks. A share signed in this window costs its record: it stays charged
+   to its own sponsor, the only account that may upload for that manifest,
+   until its signed
    retention passes, unless a committed receipt that binds its exact material
    releases the charge earlier (see unbound records below). An abort alone
    does not.
@@ -909,10 +915,13 @@ The share route runs these steps in order:
      of the committed private-settlement policy parameter, or the protocol
      default, which permits all four classes, when that parameter is absent; a
      present parameter that does not decode as a valid canonical policy
-     entitles nothing. So from a mask change's effective height no fresh
-     material is admitted in a class it excludes, even under a revision that
+     entitles nothing. Class membership is decided at this committed view, so
+     a check whose view is at or after a mask change's effective height admits
+     no fresh material in a class it excludes, even under a revision that
      remains active, and custody already held stays readable;
-   - its digest is non-zero and equals the pool's restricted policy digest;
+   - the governance digest (`governance_digest`) of the pool's committed
+     governance is non-zero and equals the pool's restricted policy digest. A
+     mask-permitted class alone is never an entitlement;
    - route, pool and asset binding match;
    - the pool does not retire at or before the leg's expiry;
    - the statement spends the current committed head (`old_epoch`, `old_root`);
@@ -2040,7 +2049,8 @@ which classes fresh material is admitted. Share and upload admission and the
 pre-write recheck compare the class that the authenticated policy body fixes with
 the current limits at their committed view, where a committed policy parameter
 that does not decode admits nothing, and wallet preparation compares it with the
-mask of the original selected cut; none consults a pending successor.
+mask of the original selected cut. Class membership uses the currently effective
+mask. Pending effective heights still bound admission.
 Pool activation and rotation do not consult the mask in this release. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
@@ -2064,11 +2074,13 @@ overlay. Snapshot restoration checks both current and predecessor policy state.
 No policy-history archive is introduced.
 
 A successor mask that excludes a class drains like any other limit change. Up
-to `E - 1` fresh material in that class is admitted under the current mask only
-with original expiry strictly below `E`, so no admitted obligation in that class
-outlives the boundary. From `E` an audit-policy revision in that class stays
-recorded and active but admits no fresh material, and governance may rotate the
-pool to a permitted class. Registered recovery, exact replay, terminal and
+to `E - 1` fresh material in that class is admitted under the current mask.
+Fresh admission requires original expiry below `E`. Retention, authorized
+historical access and cleanup can continue past `E`. From `E` an audit-policy
+revision in that class stays recorded and active, but a check whose last
+committed view is at or after `E` admits no fresh material in that class, and
+governance may rotate the pool to a permitted class. Registered recovery, exact
+replay, terminal and
 expired cleanup, and retained access continue under their existing rules, and
 retained capsules keep their original class: no mask or class is applied
 retroactively to bytes sealed earlier. Committee Prepare checks the capsule's
