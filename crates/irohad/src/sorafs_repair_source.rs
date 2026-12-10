@@ -106,7 +106,7 @@ fn load_key(
     if !matches!(
         key.public_key().algorithm(),
         Algorithm::Ed25519 | Algorithm::MlDsa
-    ) || authority.try_signatory() != Some(key.public_key())
+    ) || authority.bind_signer_key(key.public_key()).is_err()
     {
         return Err(rejected());
     }
@@ -343,6 +343,17 @@ mod tests {
             );
             let other = KeyPair::try_from_seed(vec![0x62; 32], algorithm).unwrap();
             assert!(load_key(&path, &AccountId::new(other.public_key().clone())).is_err());
+            let multisig = AccountId::new_multisig(
+                iroha_data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                            .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+            assert!(load_key(&path, &multisig).is_err());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(load_key(&path, &authority).is_err());
         }

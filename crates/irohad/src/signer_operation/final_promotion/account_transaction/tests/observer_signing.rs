@@ -119,7 +119,23 @@ fn observer_rejects_instruction_purpose_authority_and_fee_substitution_before_ke
 #[test]
 fn observer_rejects_protected_keys_provider_substitution_and_wrong_message() {
     let f = Fixture::new();
-    for observer in [account(2), account(4)] {
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key(3).public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let secp256k1 = AccountId::new(
+        iroha_crypto::KeyPair::try_from_seed(vec![3; 32], iroha_crypto::Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    for observer in [account(2), account(4), multisig, secp256k1] {
         assert!(matches!(
             FinalPromotionObserverTransactionsV1::new(
                 f.receipt_policy.binding.clone(),

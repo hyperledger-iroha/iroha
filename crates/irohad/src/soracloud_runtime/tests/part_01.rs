@@ -1,6 +1,6 @@
 fn canonical_inrou_test_peer_id() -> &'static str {
     static PEER_ID: OnceLock<String> = OnceLock::new();
-    PEER_ID.get_or_init(|| ALICE_ID.expect_single_signatory().to_string())
+    PEER_ID.get_or_init(|| iroha_test_samples::ALICE_KEYPAIR.public_key().to_string())
 }
 
 fn assert_eyre_error_contains(error: &eyre::Report, expected: &str) {

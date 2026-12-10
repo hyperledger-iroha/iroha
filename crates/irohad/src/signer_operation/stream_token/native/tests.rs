@@ -296,6 +296,33 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         .as_mut()
         .unwrap();
     native.operator_credential = correct;
+    let operator = native.operator.clone();
+    native.operator = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(
+        runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
+            .is_err()
+    );
+    let native = storage
+        .stream_tokens
+        .signer
+        .as_mut()
+        .unwrap()
+        .native
+        .as_mut()
+        .unwrap();
+    native.operator = operator;
     let mut record = fixture.record.clone();
     let index = record.len() - 1;
     record[index] ^= 1;
@@ -304,6 +331,45 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
             .is_err()
     );
+}
+
+#[test]
+fn native_transactions_require_the_key_that_binds_the_operator() {
+    let fixture = Fixture::new_at(now_ms());
+    let build = |operator: AccountId| {
+        NativeTransactionsV1::new(
+            fixture.state.clone(),
+            queue(),
+            operator,
+            Fixture::key(2),
+            Fixture::key(3),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            Duration::from_secs(10),
+        )
+    };
+    assert!(build(AccountId::new(Fixture::key(2).public_key().clone())).is_ok());
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for operator in [
+        AccountId::new(Fixture::key(4).public_key().clone()),
+        multisig,
+    ] {
+        assert!(matches!(
+            build(operator),
+            Err(SignerOperationErrorV1::InvalidOperation)
+        ));
+    }
 }
 
 #[test]

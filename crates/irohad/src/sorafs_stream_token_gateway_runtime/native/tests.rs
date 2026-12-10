@@ -1071,6 +1071,55 @@ fn native_gateway_delivery_commits_expiry_before_returning_without_an_append() {
 }
 
 #[test]
+fn native_gateway_roles_must_be_single_key_ed25519_accounts_bound_by_their_credentials() {
+    let fixture = Fixture::new();
+    let (_dir, config) = credentials();
+    let queue = queue();
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key(2).public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let secp256k1 = AccountId::new(
+        KeyPair::try_from_seed(vec![2; 32], Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    let mut cases = Vec::new();
+    for role in 0..3 {
+        for account in [multisig.clone(), secp256k1.clone()] {
+            let mut changed = config.clone();
+            match role {
+                0 => changed.operator = account,
+                1 => changed.observer = account,
+                _ => changed.reputation_recorder = account,
+            }
+            cases.push(changed);
+        }
+    }
+    let mut swapped = config.clone();
+    std::mem::swap(&mut swapped.operator, &mut swapped.observer);
+    cases.push(swapped);
+    for changed in cases {
+        assert!(matches!(
+            NativeTransactions::new(
+                fixture.chain.state().clone(),
+                queue.clone(),
+                &changed,
+                fixture.policy.qualification
+            ),
+            Err(Error::BindingMismatch)
+        ));
+    }
+    assert_eq!(queue.queued_len(), 0);
+}
+#[test]
 fn native_gateway_recorder_custody_rejects_missing_unsafe_and_substituted_credentials() {
     let fixture = Fixture::new();
     let (_dir, config) = credentials();

@@ -20,7 +20,7 @@ use iroha_core::query::{
 };
 use iroha_crypto::{Algorithm, Signature};
 use iroha_data_model::{
-    account::AccountId,
+    account::{AccountClass, AccountId},
     isi::InstructionBox,
     sorafs::{
         final_promotion_account_custody::FinalPromotionAccountCustodyActionV1,
@@ -129,18 +129,29 @@ impl FinalPromotionObserverTransactionsV1 {
         else {
             return Err(Error::Binding);
         };
-        let observer_key = observer.try_signatory().ok_or(Error::Binding)?;
+        // The observer is a single-key Ed25519 account that neither custody key binds
+        // (`AccountId::new(key) != observer` for both binding keys).
+        if observer.class() != AccountClass::SingleKey {
+            return Err(Error::Binding);
+        }
         if receipt_binding.role != SignerRoleV1::FinalPromotionProvenance
             || account_binding.role != SignerRoleV1::FinalPromotionAccountTransaction
             || receipt_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
             || account_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
-            || observer_key.try_algorithm().map_err(|_| Error::Binding)? != Algorithm::Ed25519
+            || observer
+                .single_key_algorithm()
+                .map_err(|_| Error::Binding)?
+                != Algorithm::Ed25519
             || receipt != account
             || receipt_binding.chain_id != account_binding.chain_id
             || receipt_binding.network_id != account_binding.network_id
             || receipt_binding.public_key == account_binding.public_key
-            || observer_key == &receipt_binding.public_key
-            || observer_key == &account_binding.public_key
+            || observer
+                .bind_signer_key(&receipt_binding.public_key)
+                .is_ok()
+            || observer
+                .bind_signer_key(&account_binding.public_key)
+                .is_ok()
         {
             return Err(Error::Binding);
         }
@@ -274,6 +285,9 @@ impl FinalPromotionObserverTransactionsV1 {
     ) -> Result<Signature, Error> {
         let signature = provider(&FinalPromotionObserverKeyRequestV1 { payload, message })
             .map_err(|_| Error::Provider)?;
+        // TODO(account-id cutover): the observer ID no longer carries its key. The
+        // observer's public key must then come from configuration (or the provider's
+        // reply) and be bound with `bind_signer_key` before this verification.
         signature
             .verify(
                 self.observer.try_signatory().ok_or(Error::Binding)?,
