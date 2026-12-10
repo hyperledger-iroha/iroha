@@ -539,3 +539,164 @@ fn native_gateway_check_missing_lifecycle_ack_or_pending_row_fails_closed() {
         .contains(&source.execution)
     );
 }
+
+/// A threshold-one multisig account over `member`'s key.
+fn threshold_one_over(member: u8) -> AccountId {
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(key(member).public_key().clone(), 1)
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    AccountId::new_multisig(policy)
+}
+
+/// Evaluate `instruction`'s Check at the next height, as its expected observer executing it.
+fn evaluate_next_check(
+    fixture: &Fixture,
+    instruction: &MutateSorafsStreamTokenGateway,
+) -> Result<check::GatewayCheckedReadV1, TransitionError> {
+    let Action::Check(check) = &instruction.request.action else {
+        unreachable!("the instruction carries a Check")
+    };
+    let now = fixture.now();
+    let state = fixture.chain.state();
+    let header = iroha_data_model::block::BlockHeader::new(
+        (fixture.chain.height() + 1).try_into().unwrap(),
+        state.view().latest_block_hash(),
+        None,
+        now,
+        0,
+    );
+    let mut block = state.block(header);
+    let transaction = block.transaction();
+    let execution = StreamTokenGatewayExecutionV1 {
+        height: fixture.chain.height() + 1,
+        transaction_hash: *Hash::new(b"gateway-check-rule").as_ref(),
+        entry_index: 0,
+        instruction_index: 0,
+        recorded_at_unix_ms: now,
+        authority: check.expected_observer.clone(),
+    };
+    check::evaluate_check(&transaction, &instruction.request, &execution)
+}
+
+/// `specs/account_id_commitment.md` section 6.2, gateway Check rule: a policy whose operator and
+/// observer maps share a key cannot be installed, even when the two accounts are distinct IDs.
+#[test]
+fn native_gateway_policy_with_a_key_shared_between_operators_and_observers_is_not_installed() {
+    use iroha_data_model::sorafs::stream_token_gateway::StreamTokenGatewayAdmissionErrorV1;
+
+    let mut fixture = Fixture::new();
+    let mut shared = fixture.policy.clone();
+    shared.operators = BTreeSet::from([account(2)]);
+    shared.observers = BTreeSet::from([threshold_one_over(2)]);
+    shared.qualification.policy_digest = shared.calculate_policy_digest().unwrap();
+    assert!(shared.operators.is_disjoint(&shared.observers));
+    assert_eq!(
+        shared.validate(),
+        Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+    );
+    // The same shape over different keys is a valid policy.
+    let mut disjoint = shared.clone();
+    disjoint.observers = BTreeSet::from([threshold_one_over(3)]);
+    disjoint.qualification.policy_digest = disjoint.calculate_policy_digest().unwrap();
+    disjoint.validate().unwrap();
+
+    let configure = fixture.instruction(Action::Configure(shared));
+    let now = fixture.now();
+    let state = fixture.chain.state();
+    let header = iroha_data_model::block::BlockHeader::new(
+        (fixture.chain.height() + 1).try_into().unwrap(),
+        state.view().latest_block_hash(),
+        None,
+        now,
+        0,
+    );
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    let execution = StreamTokenGatewayExecutionV1 {
+        height: fixture.chain.height() + 1,
+        transaction_hash: *Hash::new(b"shared-key-configure").as_ref(),
+        entry_index: 0,
+        instruction_index: 0,
+        recorded_at_unix_ms: now,
+        authority: account(1),
+    };
+    assert_eq!(
+        super::super::apply(&configure, &account(1), &mut transaction, &execution),
+        Err(TransitionError::Invalid)
+    );
+    drop(transaction);
+    drop(block);
+    assert!(!fixture.commit(1, vec![configure.into()]));
+    assert!(fixture.current().is_none());
+}
+
+/// `specs/account_id_commitment.md` section 6.2, gateway Check rule: a Check naming two distinct
+/// accounts that share a key is refused, and a Check whose expected roles are not members of the
+/// installed policy is refused by the policy route (`roles()`) with `BindingMismatch`.
+#[test]
+fn native_gateway_check_refuses_shared_key_roles_and_roles_outside_the_policy() {
+    let mut fixture = Fixture::checked();
+    let valid = fixture.check_instruction(Subject::Qualification);
+    assert_eq!(
+        evaluate_next_check(&fixture, &valid).unwrap().value,
+        check::GatewayCheckedValueV1::Qualification
+    );
+
+    // The installed policy's operator and a distinct threshold-one account over its key.
+    let mut shared = valid.clone();
+    let Action::Check(check) = &mut shared.request.action else {
+        unreachable!()
+    };
+    check.expected_observer = threshold_one_over(2);
+    assert_ne!(check.expected_observer, check.expected_operator);
+    // TODO(account-id cutover): the stateless check then accepts this pair (it compares IDs
+    // only), and `roles()` refuses it because the observer is not a member of the installed
+    // policy: this becomes `Err(TransitionError::BindingMismatch)`.
+    assert_eq!(
+        evaluate_next_check(&fixture, &shared),
+        Err(TransitionError::Invalid)
+    );
+
+    // Roles that pass the stateless check and hold both gateway permissions, but are not
+    // members of the installed policy's maps.
+    let gateway_id = fixture.policy.qualification.gateway_id;
+    let grants = [
+        Grant::account_permission(
+            Permission::from(CanCheckSorafsStreamTokenGateway { gateway_id }),
+            account(4),
+        ),
+        Grant::account_permission(
+            Permission::from(CanOperateSorafsStreamTokenGateway { gateway_id }),
+            account(4),
+        ),
+    ];
+    assert!(fixture.commit(1, grants.into_iter().map(Into::into).collect()));
+    let mut outside_observer = fixture.check_instruction(Subject::Qualification);
+    let Action::Check(check) = &mut outside_observer.request.action else {
+        unreachable!()
+    };
+    check.expected_observer = account(4);
+    outside_observer.request.validate().unwrap();
+    assert_eq!(
+        evaluate_next_check(&fixture, &outside_observer),
+        Err(TransitionError::BindingMismatch)
+    );
+    let mut outside_operator = fixture.check_instruction(Subject::Qualification);
+    let Action::Check(check) = &mut outside_operator.request.action else {
+        unreachable!()
+    };
+    check.expected_operator = account(4);
+    outside_operator.request.validate().unwrap();
+    assert_eq!(
+        evaluate_next_check(&fixture, &outside_operator),
+        Err(TransitionError::BindingMismatch)
+    );
+    // The policy members still pass at the same height.
+    let members = fixture.check_instruction(Subject::Qualification);
+    evaluate_next_check(&fixture, &members).unwrap();
+}
