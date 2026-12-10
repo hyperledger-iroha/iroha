@@ -577,19 +577,49 @@ impl GoldilocksFp4V1 {
     }
     /// Field multiplication modulo `w^4 - 7`.
     pub(crate) fn mul(self, rhs: Self) -> Self {
-        let mut product = [GoldilocksFieldV1::ZERO; 7];
-        for (left_degree, left) in self.coefficients.iter().copied().enumerate() {
-            for (right_degree, right) in rhs.coefficients.iter().copied().enumerate() {
-                let degree = left_degree + right_degree;
-                product[degree] = product[degree].add(left.mul(right));
+        // Each output coefficient contains four products. At most three carry
+        // the weight 7 from w^4, so either limb sum is below 22 * 2^64.
+        fn coefficient<const L: usize, const H: usize>(
+            low_degree: [(GoldilocksFieldV1, GoldilocksFieldV1); L],
+            wrapped_degree: [(GoldilocksFieldV1, GoldilocksFieldV1); H],
+        ) -> GoldilocksFieldV1 {
+            fn limbs(terms: &[(GoldilocksFieldV1, GoldilocksFieldV1)]) -> (u128, u128) {
+                let mut low = 0;
+                let mut high = 0;
+                for &(left, right) in terms {
+                    debug_assert!(left.0 < GOLDILOCKS_MODULUS_V1);
+                    debug_assert!(right.0 < GOLDILOCKS_MODULUS_V1);
+                    let product = u128::from(left.0) * u128::from(right.0);
+                    low += u128::from(product as u64);
+                    high += product >> 64;
+                }
+                (low, high)
             }
+
+            let (low, high) = limbs(&low_degree);
+            let (wrapped_low, wrapped_high) = limbs(&wrapped_degree);
+            let nonresidue = u128::from(GOLDILOCKS_FP4_NONRESIDUE_V1.0);
+            let low = low + nonresidue * wrapped_low;
+            let high = high + nonresidue * wrapped_high;
+
+            // With high = q * 2^32 + r, 2^64 = epsilon and 2^96 = -1
+            // modulo p. Since q < 22 * 2^32 < p, adding p keeps the
+            // subtraction unsigned. The input to reduce is below 24 * 2^64.
+            let epsilon = u128::from(GOLDILOCKS_EPSILON_V1);
+            let folded =
+                low + u128::from(GOLDILOCKS_MODULUS_V1) + (high & epsilon) * epsilon - (high >> 32);
+            GoldilocksFieldV1::reduce(folded)
         }
-        for degree in 4..=6 {
-            product[degree - 4] =
-                product[degree - 4].add(product[degree].mul(GOLDILOCKS_FP4_NONRESIDUE_V1));
-        }
+
+        let [a0, a1, a2, a3] = self.coefficients;
+        let [b0, b1, b2, b3] = rhs.coefficients;
         Self {
-            coefficients: [product[0], product[1], product[2], product[3]],
+            coefficients: [
+                coefficient([(a0, b0)], [(a1, b3), (a2, b2), (a3, b1)]),
+                coefficient([(a0, b1), (a1, b0)], [(a2, b3), (a3, b2)]),
+                coefficient([(a0, b2), (a1, b1), (a2, b0)], [(a3, b3)]),
+                coefficient([(a0, b3), (a1, b2), (a2, b1), (a3, b0)], []),
+            ],
         }
     }
     /// Multiply every coefficient by one base-field element.
@@ -1096,6 +1126,17 @@ fn goldilocks_fft_with_inner_parallelism_v1<const PARALLEL_INNER: bool>(
     goldilocks_fft_with_powers_v1::<PARALLEL_INNER>(values, root, None)
 }
 
+fn goldilocks_fft_butterfly_v1(
+    even: &mut GoldilocksFieldV1,
+    odd: &mut GoldilocksFieldV1,
+    twiddle: GoldilocksFieldV1,
+) {
+    let scaled_odd = odd.mul(twiddle);
+    let original_even = *even;
+    *even = original_even.add(scaled_odd);
+    *odd = original_even.sub(scaled_odd);
+}
+
 fn goldilocks_fft_with_powers_v1<const PARALLEL_INNER: bool>(
     values: &mut [GoldilocksFieldV1],
     root: GoldilocksFieldV1,
@@ -1107,12 +1148,7 @@ fn goldilocks_fft_with_powers_v1<const PARALLEL_INNER: bool>(
             width,
             step,
             powers,
-            |even, odd, twiddle| {
-                let scaled_odd = (*odd).mul(twiddle);
-                let original_even = *even;
-                *even = original_even.add(scaled_odd);
-                *odd = original_even.sub(scaled_odd);
-            },
+            goldilocks_fft_butterfly_v1,
         );
     })
 }
@@ -1914,17 +1950,18 @@ impl GoldilocksColumnLdeTablesV1 {
         })
     }
 
-    /// Exactly [`masked_trace_lde_column_with_mask_v1`], computed on the calling worker.
-    pub(crate) fn masked_lde_column_v1(
+    /// Interpolate the masked column once for both the commitment and the DEEP opening.
+    pub(crate) fn masked_lde_with_coefficients_v1(
         &self,
         base_column: &[GoldilocksFieldV1],
         mask: &[GoldilocksFieldV1],
-    ) -> Result<Vec<GoldilocksFieldV1>, TransparentStarkErrorV1> {
-        if mask.is_empty() {
-            return Err(TransparentStarkErrorV1::InvalidDomain);
-        }
-        let coefficients = self.interpolator.coefficients_v1(base_column, mask)?;
-        self.coset_evaluations_v1(&coefficients)
+    ) -> Result<(Vec<GoldilocksFieldV1>, Vec<GoldilocksFieldV1>), TransparentStarkErrorV1> {
+        let coefficients = ZeroizingGoldilocksValuesV1(
+            self.interpolator
+                .masked_coefficients_v1(base_column, mask)?,
+        );
+        let evaluations = self.coset_evaluations_v1(&coefficients)?;
+        Ok((evaluations, coefficients.into_inner()))
     }
 
     /// Unmasked canonical-coset LDE of one public column, computed on the calling worker.
@@ -1949,14 +1986,49 @@ impl GoldilocksColumnLdeTablesV1 {
         evaluations
             .try_reserve_exact(self.lde_size)
             .map_err(|_| TransparentStarkErrorV1::AllocationFailure)?;
-        evaluations.extend(
-            coefficients
-                .iter()
-                .zip(&self.shift_powers)
-                .map(|(coefficient, shift)| coefficient.mul(*shift)),
-        );
         evaluations.resize(self.lde_size, GoldilocksFieldV1::ZERO);
-        goldilocks_fft_coarse_with_powers_v1(&mut evaluations, self.lde_root, &self.lde_powers)?;
+        if coefficients.is_empty() {
+            return Ok(evaluations.into_inner());
+        }
+
+        // With k the largest power of two <= the public coefficient count, split
+        // P(X) by degree modulo k. Each residue has at most two coefficients.
+        // After bit reversal, the first log2(N/k) radix-two stages therefore
+        // evaluate a + bY on the (N/k)-th roots. Missing b gives a constant
+        // block. Construct those blocks directly, including the coset scaling.
+        let residue_count = 1_usize << coefficients.len().ilog2();
+        let block_len = self.lde_size / residue_count;
+        let reverse_shift = usize::BITS - self.lde_size.ilog2();
+        for (index, block) in evaluations.chunks_exact_mut(block_len).enumerate() {
+            // N >= 2 (the LDE strictly extends the native domain).
+            let degree = (index * block_len).reverse_bits() >> reverse_shift;
+            let low = coefficients[degree].mul(self.shift_powers[degree]);
+            if let Some(high) = coefficients.get(degree + residue_count) {
+                let high = high.mul(self.shift_powers[degree + residue_count]);
+                let (left, right) = block.split_at_mut(block_len / 2);
+                for (j, (even, odd)) in left.iter_mut().zip(right).enumerate() {
+                    let term = high.mul(self.lde_powers.values[j * residue_count]);
+                    *even = low.add(term);
+                    *odd = low.sub(term);
+                }
+            } else {
+                block.fill(low);
+            }
+        }
+
+        let mut width = block_len;
+        while width < self.lde_size {
+            width *= 2;
+            let stride = self.lde_size / width;
+            let step = self.lde_root.pow(stride as u128);
+            goldilocks_fft_stage_v1::<_, false>(
+                &mut evaluations,
+                width,
+                step,
+                Some(&self.lde_powers.values),
+                goldilocks_fft_butterfly_v1,
+            );
+        }
         Ok(evaluations.into_inner())
     }
 }
@@ -2152,20 +2224,42 @@ impl PrivacyOuterMerkleTreeV1 {
             let previous = levels
                 .last()
                 .ok_or(TransparentStarkErrorV1::InvalidMerkleShape)?;
-            let next = previous
-                .par_chunks_exact(2)
-                .enumerate()
-                .map(|(index, pair)| {
-                    privacy_outer_merkle_node_v1(
-                        context,
-                        node_role,
-                        parent_level,
-                        index as u64,
-                        pair[0],
-                        pair[1],
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            // The SHA3 sponge state through the level number is common to every parent.
+            // The index and the two length-framed child digests are absorbed after the clone.
+            let catalog = TransparentStarkDigestContextV1::catalog_v1();
+            let prefix = PrivacyOuterDomainPrefixV1::new(context.domain_v1(
+                &catalog,
+                node_role,
+                MERKLE_NODE_PHASE_V1,
+                parent_level,
+                0,
+                0,
+            )?)
+            .ok_or(TransparentStarkErrorV1::FrameLengthOverflow)?;
+            let next = if let [left, right] = previous.as_slice() {
+                vec![
+                    prefix
+                        .hash_at_with_counter(0, 0, &[left.as_bytes(), right.as_bytes()])
+                        .ok_or(TransparentStarkErrorV1::FrameLengthOverflow)?,
+                ]
+            } else {
+                let paired = prefix
+                    .pair_prefix_v1()
+                    .map_err(map_digest_stream_error_v1)?;
+                let (groups, remainder) = previous.as_chunks::<4>();
+                debug_assert!(remainder.is_empty());
+                let mut parents = vec![PrivacyOuterDigestV1::default(); previous.len() / 2];
+                parents
+                    .as_chunks_mut::<2>()
+                    .0
+                    .par_iter_mut()
+                    .zip(groups.par_iter())
+                    .enumerate()
+                    .for_each(|(i, (out, children))| {
+                        *out = paired.merkle_parents_v1(2 * i as u64, children);
+                    });
+                parents
+            };
             levels.push(next);
         }
         Ok(Self { levels })
@@ -2706,12 +2800,16 @@ pub fn fri_fold_pair_with_inverse_x_fp4_v1(
     if inverse_x == GoldilocksFieldV1::ZERO {
         return Err(TransparentStarkErrorV1::DivisionByZero);
     }
-    let inverse_two = GoldilocksFieldV1(2)
-        .inv()
-        .ok_or(TransparentStarkErrorV1::DivisionByZero)?;
-    let even = low.add(high).mul_base(inverse_two);
-    let odd = low.sub(high).mul_base(inverse_two).mul_base(inverse_x);
-    Ok(even.add(beta.mul(odd)))
+    // Factor 1/2 outside the fold. For canonical a, its field half is
+    // floor(a/2) + (a mod 2) * ((p+1)/2), always in [0,p).
+    let sum = low
+        .add(high)
+        .add(beta.mul(low.sub(high)).mul_base(inverse_x));
+    Ok(GoldilocksFp4V1 {
+        coefficients: sum
+            .coefficients
+            .map(|a| GoldilocksFieldV1((a.0 >> 1) + (a.0 & 1) * GOLDILOCKS_MODULUS_V1.div_ceil(2))),
+    })
 }
 /// Check the entire terminal FRI polynomial against an exact degree bound.
 #[cfg(test)]
@@ -2787,21 +2885,16 @@ pub fn grind_nonce_v1(
     if grinding_bits == 0 {
         return Ok(0);
     }
-    let accepts = |nonce| {
-        prefix
-            .hash_at_with_counter(nonce, 0, &[transcript_seed.as_bytes()])
-            .is_some_and(|digest| {
-                u64::from_be_bytes(
-                    digest.as_bytes()[..8]
-                        .try_into()
-                        .expect("eight-byte prefix"),
-                )
-                .leading_zeros()
-                    >= u32::from(grinding_bits)
-            })
-    };
-    first_nonce_in_ordered_parallel_chunks_v1(0, accepts)
-        .ok_or(TransparentStarkErrorV1::InvalidGrinding)
+    let frame = prefix
+        .pair_prefix_v1()
+        .map_err(map_digest_stream_error_v1)?
+        .nonce_frame_v1(transcript_seed);
+    first_nonce_in_ordered_parallel_chunks_v1(0, |nonces| {
+        frame
+            .leading_words_v1(nonces)
+            .map(|word| word.leading_zeros() >= u32::from(grinding_bits))
+    })
+    .ok_or(TransparentStarkErrorV1::InvalidGrinding)
 }
 
 fn first_nonce_in_ordered_parallel_chunks_v1<Accept>(
@@ -2809,13 +2902,19 @@ fn first_nonce_in_ordered_parallel_chunks_v1<Accept>(
     accept: Accept,
 ) -> Option<u64>
 where
-    Accept: Fn(u64) -> bool + Sync,
+    Accept: Fn([u64; 2]) -> [bool; 2] + Sync,
 {
     loop {
         let chunk_end = chunk_start.saturating_add(GRINDING_PARALLEL_CHUNK_SIZE_V1 - 1);
-        if let Some(nonce) = (chunk_start..=chunk_end)
+        let pair_count = (chunk_end - chunk_start) / 2 + 1;
+        if let Some(nonce) = (0..pair_count)
             .into_par_iter()
-            .filter(|nonce| accept(*nonce))
+            .filter_map(|index| {
+                let first = chunk_start + 2 * index;
+                let second = first.saturating_add(1).min(chunk_end);
+                let [a, b] = accept([first, second]);
+                a.then_some(first).or_else(|| b.then_some(second))
+            })
             .min()
         {
             return Some(nonce);
@@ -3383,6 +3482,56 @@ mod tests {
         }
     }
     #[test]
+    fn goldilocks_fp4_multiplication_matches_u128_convolution() {
+        let modulus = u128::from(GOLDILOCKS_MODULUS_V1);
+        let check = |left: [u64; 4], right: [u64; 4]| {
+            let mut expected = [0_u128; 4];
+            for (i, x) in left.into_iter().enumerate() {
+                for (j, y) in right.into_iter().enumerate() {
+                    let degree = i + j;
+                    let product = (u128::from(x) * u128::from(y)) % modulus;
+                    expected[degree % 4] += if degree < 4 { product } else { 7 * product };
+                }
+            }
+            let expected = expected.map(|value| (value % modulus) as u64);
+            assert_eq!(
+                fp4(left).mul(fp4(right)),
+                fp4(expected),
+                "left={left:?}, right={right:?}"
+            );
+        };
+
+        let boundary = [
+            0,
+            1,
+            GOLDILOCKS_EPSILON_V1,
+            GOLDILOCKS_EPSILON_V1 + 1,
+            GOLDILOCKS_MODULUS_V1 / 2,
+            GOLDILOCKS_MODULUS_V1 - 2,
+            GOLDILOCKS_MODULUS_V1 - 1,
+        ];
+        for a in boundary {
+            for b in boundary {
+                for c in boundary {
+                    for d in boundary {
+                        let left = [a, b, c, d];
+                        check(left, [d, c, b, a]);
+                        check(left, [GOLDILOCKS_MODULUS_V1 - 1; 4]);
+                    }
+                }
+            }
+        }
+        let mut rng = ChaCha12Rng::from_seed([0x6E; 32]);
+        for _ in 0..10_000 {
+            let mut coefficient =
+                |_| rng.try_next_u64().expect("test RNG draw succeeds") % GOLDILOCKS_MODULUS_V1;
+            check(
+                core::array::from_fn(&mut coefficient),
+                core::array::from_fn(&mut coefficient),
+            );
+        }
+    }
+    #[test]
     fn division_free_goldilocks_arithmetic_matches_u128_reference() {
         let modulus = u128::from(GOLDILOCKS_MODULUS_V1);
         let boundary_values = [
@@ -3496,6 +3645,26 @@ mod tests {
             Err(TransparentStarkErrorV1::NonCanonicalField)
         );
     }
+    #[test]
+    fn factored_fri_fold_matches_even_and_odd_parts() {
+        let half = GoldilocksFieldV1(2).inv().unwrap();
+        let p = GOLDILOCKS_MODULUS_V1;
+        for word in [0, 1, 2, p / 2, p - 2, p - 1] {
+            let low = fp4([word, p - 1, 1, 0]);
+            let high = fp4([0, word, p - 2, 3]);
+            let beta = fp4([p - 1, 0, word, 1]);
+            for inv_x in [1, 3, p - 1] {
+                let inv_x = GoldilocksFieldV1(inv_x);
+                let even = low.add(high).mul_base(half);
+                let odd = low.sub(high).mul_base(half).mul_base(inv_x);
+                assert_eq!(
+                    fri_fold_pair_with_inverse_x_fp4_v1(low, high, beta, inv_x),
+                    Ok(even.add(beta.mul(odd)))
+                );
+            }
+        }
+    }
+
     #[test]
     fn goldilocks_fp4_fft_coset_terminal_and_fold_are_exact() {
         for log_size in 0..=10 {
@@ -4023,6 +4192,89 @@ mod tests {
         );
     }
     #[test]
+    fn pruned_column_coset_matches_dense_fft_at_degree_boundaries() {
+        type F = GoldilocksFieldV1;
+        for log_size in 1..=7 {
+            let size = 1 << log_size;
+            let tables =
+                GoldilocksColumnLdeTablesV1::new_v1(0, log_size, size - 1).expect("admitted coset");
+            let coefficients: Vec<_> = (0..size)
+                .map(|i| F::reduce(u128::from(GOLDILOCKS_MODULUS_V1 - 1) - i as u128))
+                .collect();
+            for count in 0..=size {
+                let mut dense = vec![F::ZERO; size];
+                for i in 0..count {
+                    dense[i] = coefficients[i].mul(tables.shift_powers[i]);
+                }
+                goldilocks_fft_coarse_v1(&mut dense, tables.lde_root).expect("dense FFT");
+                assert_eq!(
+                    tables
+                        .coset_evaluations_v1(&coefficients[..count])
+                        .expect("pruned FFT"),
+                    dense,
+                    "domain {size}, coefficient count {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing: alternate dense and pruned forward FFTs at settlement column sizes"]
+    fn measure_settlement_column_coset_fft() {
+        use std::{hint::black_box, time::Instant};
+        let mut rng = ChaCha12Rng::from_seed([0xA5; 32]);
+        for (log_size, mask_len) in [(17, 976), (16, 0)] {
+            let count = (1 << 14) + mask_len;
+            let tables = GoldilocksColumnLdeTablesV1::new_v1(14, log_size, mask_len)
+                .expect("settlement column geometry");
+            let coefficients = (0..count)
+                .map(|_| random_goldilocks_v1(&mut rng).expect("field value"))
+                .collect::<Vec<_>>();
+            let measure = |pruned| {
+                let start = Instant::now();
+                let result = if pruned {
+                    tables
+                        .coset_evaluations_v1(black_box(&coefficients))
+                        .unwrap()
+                } else {
+                    let mut dense = Vec::with_capacity(tables.lde_size);
+                    dense.extend(
+                        black_box(&coefficients)
+                            .iter()
+                            .zip(&tables.shift_powers)
+                            .map(|(a, shift)| a.mul(*shift)),
+                    );
+                    dense.resize(tables.lde_size, GoldilocksFieldV1::ZERO);
+                    goldilocks_fft_coarse_with_powers_v1(
+                        &mut dense,
+                        tables.lde_root,
+                        &tables.lde_powers,
+                    )
+                    .unwrap();
+                    dense
+                };
+                (start.elapsed(), black_box(result))
+            };
+            for pair in 0..16 {
+                let pruned_first = pair % 2 == 1;
+                let (first_time, first) = measure(pruned_first);
+                let (second_time, second) = measure(!pruned_first);
+                assert_eq!(first, second);
+                let (dense, pruned) = if pruned_first {
+                    (second_time, first_time)
+                } else {
+                    (first_time, second_time)
+                };
+                eprintln!(
+                    "column FFT log_size={log_size} pair={pair} dense_ns={} pruned_ns={}",
+                    dense.as_nanos(),
+                    pruned.as_nanos()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn single_worker_column_tables_equal_the_inner_parallel_kernels() {
         // (native, LDE, mask) geometries; 11 -> 14 reaches the windowed butterfly stages.
         for (base_log, lde_log, mask_len) in [(3_u8, 6_u8, 5_usize), (4, 7, 8), (11, 14, 976)] {
@@ -4044,7 +4296,16 @@ mod tests {
                     "masked coefficients for 2^{base_log}"
                 );
                 assert_eq!(
-                    tables.masked_lde_column_v1(&column, mask),
+                    tables
+                        .masked_lde_with_coefficients_v1(&column, mask)
+                        .map(|(rows, coeffs)| {
+                            assert_eq!(
+                                coeffs,
+                                masked_trace_coefficients_with_mask_v1(&column, base_log, mask)
+                                    .unwrap()
+                            );
+                            rows
+                        }),
                     masked_trace_lde_column_with_mask_v1(&column, base_log, lde_log, mask),
                     "masked LDE for 2^{base_log} -> 2^{lde_log}"
                 );
@@ -4073,9 +4334,15 @@ mod tests {
         let base = (0..16).map(GoldilocksFieldV1).collect::<Vec<_>>();
         let mask = [GoldilocksFieldV1::ONE; 8];
         for result in [
-            tables.masked_lde_column_v1(&base, &[]),
-            tables.masked_lde_column_v1(&base[..15], &mask),
-            tables.masked_lde_column_v1(&base, &[GoldilocksFieldV1::ONE; 9]),
+            tables
+                .masked_lde_with_coefficients_v1(&base, &[])
+                .map(|(rows, _)| rows),
+            tables
+                .masked_lde_with_coefficients_v1(&base[..15], &mask)
+                .map(|(rows, _)| rows),
+            tables
+                .masked_lde_with_coefficients_v1(&base, &[GoldilocksFieldV1::ONE; 9])
+                .map(|(rows, _)| rows),
             tables.public_lde_column_v1(&base[..15]),
             interpolator.masked_coefficients_v1(&base, &[]),
             interpolator.masked_coefficients_v1(&base[..15], &mask),
@@ -4084,7 +4351,7 @@ mod tests {
         }
         let noncanonical = [GoldilocksFieldV1(GOLDILOCKS_MODULUS_V1)];
         assert_eq!(
-            tables.masked_lde_column_v1(&base, &noncanonical),
+            tables.masked_lde_with_coefficients_v1(&base, &noncanonical),
             Err(TransparentStarkErrorV1::NonCanonicalField)
         );
         assert_eq!(
@@ -4586,23 +4853,26 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let first_chunk = AtomicUsize::new(0);
         let second_chunk = AtomicUsize::new(0);
-        let found = first_nonce_in_ordered_parallel_chunks_v1(0, |nonce| {
-            if nonce < 4096 {
-                first_chunk.fetch_add(1, Ordering::Relaxed);
-            } else {
-                second_chunk.fetch_add(1, Ordering::Relaxed);
-            }
-            nonce == 4096 + 17 || nonce == 4096 + 29
+        let found = first_nonce_in_ordered_parallel_chunks_v1(0, |nonces| {
+            nonces.map(|nonce| {
+                if nonce < 4096 {
+                    first_chunk.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    second_chunk.fetch_add(1, Ordering::Relaxed);
+                }
+                nonce == 4096 + 17 || nonce == 4096 + 29
+            })
         });
         assert_eq!(found, Some(4096 + 17));
         assert_eq!(first_chunk.load(Ordering::Relaxed), 4096);
         assert_eq!(second_chunk.load(Ordering::Relaxed), 4096);
         assert_eq!(
-            first_nonce_in_ordered_parallel_chunks_v1(u64::MAX - 2, |n| n == u64::MAX),
+            first_nonce_in_ordered_parallel_chunks_v1(u64::MAX - 2, |pair| pair
+                .map(|n| n == u64::MAX)),
             Some(u64::MAX)
         );
         assert_eq!(
-            first_nonce_in_ordered_parallel_chunks_v1(u64::MAX, |_| false),
+            first_nonce_in_ordered_parallel_chunks_v1(u64::MAX, |_| [false; 2]),
             None
         );
         let seed = PrivacyOuterDigestV1::from_bytes([0xff; 48]);
@@ -4730,8 +5000,8 @@ mod tests {
                 .build()
                 .expect("private grinding test pool")
                 .install(|| {
-                    first_nonce_in_ordered_parallel_chunks_v1(0, |nonce| {
-                        nonce == first_match || nonce == later_match
+                    first_nonce_in_ordered_parallel_chunks_v1(0, |nonces| {
+                        nonces.map(|nonce| nonce == first_match || nonce == later_match)
                     })
                 })
         };

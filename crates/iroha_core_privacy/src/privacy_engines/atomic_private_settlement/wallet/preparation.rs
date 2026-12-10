@@ -196,7 +196,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     {
         return Err(E::Binding);
     }
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     // Private construction state only. The fully bound public statement is validated below
     // after its real nullifiers, encrypted outputs, successor root and capsule exist.
     let mut statement = PrivateSettlementProofStatementV1 {

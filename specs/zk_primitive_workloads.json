@@ -3814,6 +3814,10 @@
   "privacy-substrate": {
    "description": "Shared privacy STARK substrate: outer hash, transparent STARK driver, shared note AIR and helpers.",
    "uses": {
+    "shake": {
+     "class": "proof-internal",
+     "note": "Prover-only APZ1 quotient block blinding. A labeled SHAKE256 stream from a secret draw is XORed with fresh secret source bytes before canonical field rejection."
+    },
     "keccak": {
      "class": "proof-internal",
      "note": "privacy_outer_pair.rs absorbs two identically framed outer-hash SHA3-384 sponges in lockstep with the paired Keccak-f[1600] permutation of fastpq_prover; the SHA3 implementation keeps the original framing and finalization. No Keccak-256 digest.",
@@ -5312,7 +5316,7 @@
    "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_persistent_avx2_tests.rs": ["sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_pair.rs": ["keccak", "sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs": ["sha3"],
+   "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs": ["sha3", "shake"],
    "crates/iroha_core_privacy/src/privacy_engines/prover_randomness.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/shared_note_air.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/shared_note_profile_constraints.rs": ["sha2-256"],

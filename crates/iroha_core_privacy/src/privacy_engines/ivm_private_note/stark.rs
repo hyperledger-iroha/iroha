@@ -1353,6 +1353,13 @@ mod tests {
             .expect("three-output seam candidate")
             .verify_into_bytes_v1(&adapter)
             .expect("verified three-output seam proof");
+        // Known answer for this fixture and seed, recorded with the dense FFT
+        // and schoolbook extension-field multiplication.
+        assert_eq!(
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&proof)),
+            "636438b8bfdce27b075923c1909de59db620266ecd61c07c9a89f2c0300da4f8",
+            "seeded three-output proof wire changed"
+        );
         verify_proof_managed_note_stark_v1(&adapter, &proof)
             .expect("canonical fixed output memos verify");
 
