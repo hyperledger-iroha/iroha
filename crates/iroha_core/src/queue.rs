@@ -6783,14 +6783,17 @@ pub mod tests {
         let suffix = NEXT_TEST_DOMAIN_SUFFIX.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}{suffix}")
     }
+    /// A random Ed25519 key pair. The queue test admission policy admits Ed25519 and Secp256k1
+    /// but not the default ML-DSA, which would refuse every transaction these keys sign.
     fn checked_random_queue_keypair() -> KeyPair {
-        KeyPair::try_random().expect("queue fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("queue fixture key generation should succeed")
     }
     #[test]
-    fn queue_fixture_key_generation_preserves_default_algorithm() {
+    fn queue_fixture_key_generation_uses_an_admitted_algorithm() {
         assert_eq!(
             checked_random_queue_keypair().public_key().algorithm(),
-            Algorithm::default()
+            Algorithm::Ed25519
         );
     }
     #[test]
