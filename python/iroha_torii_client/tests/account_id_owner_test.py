@@ -12,11 +12,16 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
-from iroha_torii_client._account_id import (
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from iroha_torii_client._account_id import (  # noqa: E402
     ACCOUNT_CLASS_MULTISIG,
     ACCOUNT_CLASS_SINGLE_KEY,
     ACCOUNT_CURVE_WIRE_TAGS,
