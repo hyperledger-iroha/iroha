@@ -65,6 +65,12 @@ fn owner_literal_matches_inner(
     }
     Ok(remaining.is_empty())
 }
+// TODO(account-id cutover): this mirrors the data model's canonical address encoding of the
+// embedded controller so the scratch can be metered before it is allocated. After the
+// cutover the canonical address is the fixed-size ID bytes, and this reads them instead.
+// Before then it can delegate once the data model exposes its bounded canonical-byte
+// emitter for an `AccountId` (length and chunked emission without allocating); the
+// owner-literal regressions pin this copy to the data model meanwhile.
 fn account_address_len(owner: &AccountId) -> Result<usize, InstructionExecutionError> {
     let controller_bytes = match owner.controller() {
         AccountController::Single(key) => {
