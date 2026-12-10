@@ -372,6 +372,107 @@
               }
             ]
           },
+          "parliament_ballot_v1": {
+            "id": "parliament_ballot_v1",
+            "payload": {
+              "casting_window_ms": 1800000,
+              "max_nonterminal_attempts": 3,
+              "max_verification_reservations_per_block": 7,
+              "max_verifier_input_bytes_per_block": 2981888,
+              "stamp_difficulty_bits": 28,
+              "vote_notice_ms": 60000
+            }
+          },
+          "parliament_lifecycle_v1": {
+            "id": "parliament_lifecycle_v1",
+            "payload": {
+              "body_sizes": [
+                {
+                  "alternate_cap": 21,
+                  "body": "rules-committee",
+                  "target_seats": 50
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "agenda-council",
+                  "target_seats": 150
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "interest-panel",
+                  "target_seats": 12
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "review-panel",
+                  "target_seats": 150
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "coordination-council",
+                  "target_seats": 150
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "mpc-committee",
+                  "target_seats": 50
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "fma-committee",
+                  "target_seats": 50
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "oversight-committee",
+                  "target_seats": 50
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "policy-jury",
+                  "target_seats": 500
+                },
+                {
+                  "alternate_cap": 21,
+                  "body": "confirmation-jury",
+                  "target_seats": 1000
+                }
+              ],
+              "lifecycle": {
+                "deliberation_window_ms": 60000,
+                "enactment_delay_ms": 0,
+                "evidence_window_ms": 60000,
+                "invitation_window_ms": 60000,
+                "orientation_window_ms": 60000,
+                "public_finding_window_ms": 1800000,
+                "qualification_window_ms": 60000,
+                "questions_window_ms": 60000,
+                "responses_window_ms": 60000
+              },
+              "sortition": {
+                "max_cross_body_assignment_cap": 10,
+                "max_randomness_redraws": 16,
+                "max_sortition_retries": 16,
+                "minimum_citizenship_bond": "150",
+                "pulse_delay_blocks": 4
+              }
+            }
+          },
+          "runtime_upgrade_policy_v1": {
+            "id": "runtime_upgrade_policy_v1",
+            "payload": {
+              "activation": {
+                "approval_cushion_ms": 0,
+                "blocks": 1,
+                "ms": 1800000
+              },
+              "disable": {
+                "approval_cushion_ms": 0,
+                "blocks": 1,
+                "ms": 1800000
+              }
+            }
+          },
           "sumeragi_npos_parameters": {
             "id": "sumeragi_npos_parameters",
             "payload": {
