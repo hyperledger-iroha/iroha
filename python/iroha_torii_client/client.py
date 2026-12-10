@@ -611,10 +611,6 @@ _SORAFS_ORDERBOOK_LEDGER_EVENT_FIELDS = frozenset(
 )
 
 
-def _parse_i105_sentinel_and_payload(encoded: str) -> Tuple[str, int, str]:
-    return _account_id_codec.parse_i105_sentinel_and_payload(encoded)
-
-
 def _decode_i105_string(encoded: str) -> bytes:
     return _account_id_codec.decode_canonical_i105_account_id(encoded)
 
@@ -655,11 +651,12 @@ def inspect_i105_network_prefix(
 
     This helper intentionally does not convert between network prefixes. Account
     and address prefixes identify separate networks, so callers can inspect or
-    enforce a prefix but must not silently rewrite it.
+    enforce a prefix but must not silently rewrite it. The Rust owner decodes the
+    literal, and the sentinel is the text before the decoded address's payload.
     """
 
-    sentinel, discriminant, _ = _parse_i105_sentinel_and_payload(encoded)
-    _decode_i105_string(encoded)
+    canonical = _decode_i105_string(encoded)
+    sentinel, discriminant = _account_id_codec.split_i105_sentinel(encoded, canonical)
     if (
         expected_chain_discriminant is not None
         and discriminant != int(expected_chain_discriminant)

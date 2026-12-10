@@ -69,31 +69,91 @@ I105_SENTINEL_DISCRIMINANTS = {"sora": 0x02F1, "test": 0x0171, "dev": 0}
 I105_NUMERIC_SENTINEL_PREFIX = "n"
 I105_DISCRIMINANT_MAX = 0xFFFF
 
-def parse_i105_sentinel_and_payload(encoded: str) -> Tuple[str, int, str]:
-    """Return the literal sentinel, chain discriminant, and encoded payload."""
+I105_MAX_NUMERIC_SENTINEL_DIGITS = 5
+_I105_SENTINEL_BY_DISCRIMINANT = {
+    discriminant: sentinel for sentinel, discriminant in I105_SENTINEL_DISCRIMINANTS.items()
+}
 
-    if not isinstance(encoded, str):
-        raise ValueError("i105 address must be a string")
-    for sentinel in I105_SENTINELS:
-        if encoded.startswith(sentinel):
-            return (
-                sentinel,
-                I105_SENTINEL_DISCRIMINANTS[sentinel],
-                encoded[len(sentinel) :],
-            )
-    if encoded.startswith(I105_NUMERIC_SENTINEL_PREFIX):
-        index = len(I105_NUMERIC_SENTINEL_PREFIX)
-        while index < len(encoded) and "0" <= encoded[index] <= "9":
-            index += 1
-        if index > len(I105_NUMERIC_SENTINEL_PREFIX):
-            discriminant = int(
-                encoded[len(I105_NUMERIC_SENTINEL_PREFIX) : index]
-            )
-            if discriminant > I105_DISCRIMINANT_MAX:
-                raise ValueError(
-                    "i105 chain discriminant must fit in an unsigned 16-bit integer"
-                )
-            return encoded[:index], discriminant, encoded[index:]
+
+def i105_sentinel(discriminant: int) -> str:
+    """The canonical sentinel of a chain discriminant: its name, else ``n`` and its decimal."""
+
+    discriminant = _discriminant(discriminant)
+    named = _I105_SENTINEL_BY_DISCRIMINANT.get(discriminant)
+    return named if named is not None else f"{I105_NUMERIC_SENTINEL_PREFIX}{discriminant}"
+
+
+def _i105_checksum_digits(canonical: bytes) -> list:
+    """Bech32m over hrp ``snx`` and ``canonical`` regrouped into five-bit values."""
+
+    values = [ord(ch) >> 5 for ch in "snx"] + [0] + [ord(ch) & 31 for ch in "snx"]
+    accumulator = bits = 0
+    for byte in canonical:
+        accumulator = ((accumulator << 8) | byte) & 0xFFF
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            values.append((accumulator >> bits) & 31)
+    if bits:
+        values.append((accumulator << (5 - bits)) & 31)
+    values += [0] * I105_CHECKSUM_LEN
+    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    residue = 1
+    for value in values:
+        top = residue >> 25
+        residue = ((residue & 0x1FFFFFF) << 5) ^ value
+        for index, generator in enumerate(generators):
+            if (top >> index) & 1:
+                residue ^= generator
+    residue ^= I105_BECH32M_CONST
+    return [
+        (residue >> (5 * (I105_CHECKSUM_LEN - 1 - index))) & 31 for index in range(I105_CHECKSUM_LEN)
+    ]
+
+
+def i105_payload(canonical: bytes) -> str:
+    """The text after an I105 literal's sentinel: the base-105 digits of ``canonical``
+    (one ``0`` digit per leading zero byte) and its six checksum digits."""
+
+    zeros = len(canonical) - len(canonical.lstrip(b"\x00"))
+    number = int.from_bytes(canonical, "big")
+    digits = []
+    while number:
+        number, digit = divmod(number, I105_BASE)
+        digits.append(digit)
+    digits = [0] * zeros + digits[::-1] + _i105_checksum_digits(canonical)
+    return "".join(I105_ALPHABET[digit] for digit in digits)
+
+
+def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
+    """Return the sentinel and chain discriminant of ``encoded``, the I105 literal of
+    ``canonical`` as the Rust owner decoded it.
+
+    The text alone does not say where a numeric sentinel ends: the payload alphabet
+    starts with the digits 1 to 9, so ``n52…`` may be chain 5 with a payload that starts
+    with ``2``. Rust tries every canonical reading of one to five digits and keeps the
+    one that decodes to an address spelling the literal; the payload is therefore the
+    rendering of ``canonical`` and the sentinel is the text before it.
+    """
+
+    if not isinstance(encoded, str) or not isinstance(canonical, bytes):
+        raise TypeError("an I105 literal and its canonical address bytes are required")
+    payload = i105_payload(canonical)
+    if not encoded.endswith(payload):
+        raise ValueError("i105 literal does not spell its decoded account address")
+    sentinel = encoded[: len(encoded) - len(payload)]
+    if sentinel in I105_SENTINEL_DISCRIMINANTS:
+        return sentinel, I105_SENTINEL_DISCRIMINANTS[sentinel]
+    digits = sentinel[len(I105_NUMERIC_SENTINEL_PREFIX) :]
+    if (
+        sentinel.startswith(I105_NUMERIC_SENTINEL_PREFIX)
+        and 1 <= len(digits) <= I105_MAX_NUMERIC_SENTINEL_DIGITS
+        and digits.isascii()
+        and digits.isdigit()
+        and int(digits) <= I105_DISCRIMINANT_MAX
+        and i105_sentinel(int(digits)) == sentinel
+    ):
+        return sentinel, int(digits)
     raise ValueError("i105 address is missing the expected chain-discriminant sentinel")
 
 

@@ -8,7 +8,7 @@ library only.
 
 TODO(account-id cutover): nothing uses this module yet and the package does not
 export it. ``_account_id`` still admits the embedded-controller layout through
-the native owner, with its greedy numeric sentinel and no resource bound; the
+the native owner, with no resource bound; the
 coordinated cutover (native bridge ABI 34) moves account IDs to
 ``AccountIdBytes`` and its section 2.4 text rules in the single codec.
 """
