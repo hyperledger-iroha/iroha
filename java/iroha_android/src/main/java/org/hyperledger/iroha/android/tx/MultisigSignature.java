@@ -57,10 +57,12 @@ public final class MultisigSignature {
    */
   public static MultisigSignature fromCurveId(
       final int curveId, final byte[] publicKey, final byte[] signature) {
-    final int algorithmTag = algorithmTagForCurveId(curveId);
-    if (algorithmTag < 0) {
-      throw new IllegalArgumentException("Unsupported curve id: " + curveId);
-    }
+    Objects.requireNonNull(publicKey, "publicKey");
+    // The compact public-key payload owns the curve-id to algorithm-tag mapping, so a signer is
+    // accepted exactly when its key can be encoded and decoded.
+    // TODO: ML-DSA-87 (0x10) and Aigis-Sig2-SM3 (0x11) signers need their compact tags (11, 12)
+    // in PublicKeyCodec first; until then they are refused as unsupported curves.
+    final int algorithmTag = PublicKeyCodec.compactPublicKeyPayload(curveId, publicKey)[0] & 0xFF;
     return new MultisigSignature(curveId, algorithmTag, publicKey, signature);
   }
 
@@ -105,28 +107,5 @@ public final class MultisigSignature {
   /** Norito public key payload (algorithm tag + raw key). */
   public byte[] publicKeyNoritoPayload() {
     return PublicKeyCodec.compactPublicKeyPayload(curveId, publicKey);
-  }
-
-  private static int algorithmTagForCurveId(final int curveId) {
-    switch (curveId) {
-      case 0x01:
-        return 0;
-      case 0x02:
-        return 4;
-      case 0x0A:
-        return 5;
-      case 0x0B:
-        return 6;
-      case 0x0C:
-        return 7;
-      case 0x0D:
-        return 8;
-      case 0x0E:
-        return 9;
-      case 0x0F:
-        return 10;
-      default:
-        return -1;
-    }
   }
 }

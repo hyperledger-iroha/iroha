@@ -73,6 +73,7 @@ public final class NoritoCodecAdapterTests {
     javaCodecEncodesMultisigAuthority();
     javaCodecVerifiesExactMultisigProposeExecutable();
     javaCodecEncodesMultisigSignatures();
+    javaCodecRoundTripsSecp256k1AndBlsMultisigSignatures();
     javaCodecRejectsMalformedSignedTransactions();
     javaCodecEncodesNetworkIdLayout();
     rejectsLegacyChainIdArchive();
@@ -536,6 +537,73 @@ public final class NoritoCodecAdapterTests {
         mlDsaOffset,
         encodedAllZeroMlDsaPayload.length);
     expectNoritoFailure(() -> SignedTransactionEncoder.decode(allZeroMlDsa));
+  }
+
+  /**
+   * Multisig signers of every curve the compact public-key payload encodes are accepted with Rust's
+   * algorithm tags (secp256k1 = 1, BLS normal = 2, BLS small = 3) and survive a signed-transaction
+   * round trip. Java used to refuse curves 0x03 to 0x05 here, including when decoding a
+   * transaction that carried them.
+   */
+  private static void javaCodecRoundTripsSecp256k1AndBlsMultisigSignatures()
+      throws NoritoException {
+    final TransactionPayload payload =
+        TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
+            .setNetworkId(TEST_NETWORK_ID)
+            .setAuthority(sampleAuthority((byte) 0x02))
+            .setCreationTimeMs(1_735_000_000_790L)
+            .setExecutable(Executable.ivm(new byte[] {0x0C, 0x0D}))
+            .build();
+    final NoritoJavaCodecAdapter adapter = new NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT);
+    final byte[] encodedPayload = adapter.encodeTransaction(payload);
+    final int[][] curves = {{0x04, 1, 33, 64}, {0x03, 2, 48, 96}, {0x05, 3, 96, 48}};
+    final List<MultisigSignature> signatures = new java.util.ArrayList<>();
+    for (final int[] curve : curves) {
+      final MultisigSignature signature =
+          MultisigSignature.fromCurveId(
+              curve[0], fill(0x30 + curve[0], curve[2]), fill(0x60 + curve[0], curve[3]));
+      assert signature.algorithmTag() == curve[1]
+          : "curve " + curve[0] + " must use Rust algorithm tag " + curve[1];
+      assert (signature.publicKeyNoritoPayload()[0] & 0xFF) == curve[1]
+          : "curve " + curve[0] + " compact payload tag mismatch";
+      final MultisigSignature fromLiteral =
+          MultisigSignature.fromPublicKeyLiteral(
+              signature.publicKeyMultihash(), signature.signature());
+      assert fromLiteral.curveId() == curve[0] && fromLiteral.algorithmTag() == curve[1]
+          : "curve " + curve[0] + " multihash literal must round-trip";
+      signatures.add(signature);
+    }
+    final SignedTransaction signed =
+        new SignedTransaction(
+                encodedPayload,
+                fill(0x44, 64),
+                TestEd25519Keys.publicKey(0x55),
+                adapter.schemaName())
+            .toBuilder()
+            .setMultisigSignatures(MultisigSignatures.of(signatures))
+            .build();
+    final byte[] encodedSigned = SignedTransactionEncoder.encode(signed);
+    final List<MultisigSignature> decoded =
+        SignedTransactionEncoder.decode(encodedSigned)
+            .multisigSignatures()
+            .orElseThrow(() -> new IllegalStateException("Decoded multisig bundle missing"))
+            .signatures();
+    assert decoded.size() == curves.length : "Decoded multisig count must match";
+    for (int index = 0; index < curves.length; index++) {
+      final MultisigSignature expected = signatures.get(index);
+      final MultisigSignature actual = decoded.get(index);
+      assert actual.curveId() == expected.curveId() : "multisig[" + index + "] curve mismatch";
+      assert actual.algorithmTag() == expected.algorithmTag()
+          : "multisig[" + index + "] tag mismatch";
+      assert Arrays.equals(actual.publicKey(), expected.publicKey())
+          : "multisig[" + index + "] public key mismatch";
+      assert Arrays.equals(actual.signature(), expected.signature())
+          : "multisig[" + index + "] signature mismatch";
+    }
+    assert Arrays.equals(
+            encodedSigned,
+            SignedTransactionEncoder.encode(SignedTransactionEncoder.decode(encodedSigned)))
+        : "Decoded secp256k1/BLS multisig transaction must re-encode canonically";
   }
 
   private static void javaCodecRejectsMalformedSignedTransactions() throws NoritoException {
