@@ -420,6 +420,16 @@ pub(super) fn account_request_headers(
     )
     .map_err(|_| failed())?;
     let signature = Signature::try_new(key_pair.private_key(), &payload).map_err(|_| failed())?;
+    // A single-key account names its signing key (`specs/account_id_commitment.md`
+    // section 6.3); a multisig account authenticates with a witness instead.
+    let public_key = if account.class() == iroha_data_model::account::AccountClass::SingleKey {
+        Some(
+            iroha::client::canonical_request_public_key_header_value(key_pair.public_key())
+                .map_err(|_| failed())?,
+        )
+    } else {
+        None
+    };
     let values = [
         (
             "x-iroha-account",
@@ -440,6 +450,9 @@ pub(super) fn account_request_headers(
     let mut headers = HeaderMap::new();
     for (name, value) in values {
         headers.insert(name, value.parse().map_err(|_| failed())?);
+    }
+    if let Some(value) = public_key {
+        headers.insert("x-iroha-public-key", value.parse().map_err(|_| failed())?);
     }
     Ok(headers)
 }
@@ -1063,7 +1076,12 @@ mod tests {
             body,
         )
         .unwrap();
-        assert_eq!(headers.len(), 4);
+        assert_eq!(headers.len(), 5);
+        assert_eq!(
+            headers["x-iroha-public-key"],
+            iroha::client::canonical_request_public_key_header_value(config.key_pair.public_key())
+                .unwrap()
+        );
         assert!(!headers.contains_key("x-api-token"));
         assert!(!headers.contains_key("authorization"));
         assert!(!headers.contains_key(OPERATOR_PUBLIC_KEY_HEADER));
@@ -1107,5 +1125,34 @@ mod tests {
         )
         .unwrap();
         assert_ne!(headers["x-iroha-nonce"], fresh["x-iroha-nonce"]);
+    }
+    #[test]
+    fn account_headers_name_the_signing_key_only_for_a_single_key_account() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let config = config();
+        let url =
+            Url::parse("https://storage.example.com/v1/sorafs/storage/token/account").unwrap();
+        let single = account_request_headers(
+            &config.account,
+            &config.key_pair,
+            &config.network_id,
+            &url,
+            b"{}",
+        )
+        .unwrap();
+        // Strict padded base64 of the untagged Ed25519 key bytes.
+        assert_eq!(
+            STANDARD
+                .decode(single["x-iroha-public-key"].as_bytes())
+                .unwrap(),
+            config.key_pair.public_key().to_bytes().1
+        );
+        let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+        let multisig = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+        let headers =
+            account_request_headers(&multisig, &config.key_pair, &config.network_id, &url, b"{}")
+                .unwrap();
+        assert_eq!(headers.len(), 4);
+        assert!(!headers.contains_key("x-iroha-public-key"));
     }
 }
