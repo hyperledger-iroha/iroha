@@ -148,7 +148,7 @@ fn unwrap_some_word(vm: &IVM) -> u64 {
 }
 fn checked_contract_authority_fixture() -> AccountId {
     AccountId::new(
-        KeyPair::try_random()
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .expect("generate checked JSON contract-authority fixture keypair")
             .public_key()
             .clone(),
