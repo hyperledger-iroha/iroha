@@ -576,7 +576,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 166);
+  assert.equal(inputs.length, 167);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -620,10 +620,10 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 194 }],
+    ["toriiClient.js", { modules: 195 }],
     ["transactionCodec.js (browser)", { modules: 107 }],
     ["nexusApp.js (browser)", { modules: 118 }],
-    ["canonicalRequest.js (browser)", { modules: 50 }],
+    ["canonicalRequest.js (browser)", { modules: 51 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
