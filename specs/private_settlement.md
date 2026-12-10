@@ -2111,8 +2111,10 @@ and an old policy digest cannot authenticate a newly filled body. Before such a
 rollout, establish that no private-settlement material
 or pending work exists under the old policy format, or complete or drain it with
 the original software while honoring retention, historical audit and wallet
-recovery, and rotate the affected policies under governance before fresh use. A
-historical class is never inferred and no obligation is discarded. If continuity
+recovery, and rotate the affected policies under governance before fresh use.
+The same inventory, retention and recovery checks apply to material produced
+under an earlier APZ1 proof-profile digest. A historical class is never
+inferred and no obligation is discarded. If continuity
 cannot be established, the rollout is withheld; a governed successor that commits
 the class on chain is open roadmap work.
 
