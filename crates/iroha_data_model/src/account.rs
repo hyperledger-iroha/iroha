@@ -22,6 +22,7 @@ use norito::codec::{Decode, Encode};
 use std::{format, str::FromStr, string::String, vec::Vec};
 pub mod address;
 pub mod admission;
+pub mod adoption_rekey;
 pub(crate) mod borrowed_decode;
 pub mod commitment;
 pub mod controller;
