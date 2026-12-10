@@ -186,8 +186,13 @@ impl PersistQueue {
         self.durable
     }
 
-    /// Write `seq` failed. A body at or below a height queued for pruning is dropped (a `Prune`
-    /// queued while it was in flight would otherwise wait behind it forever); a body the store
+    /// Write `seq` failed. A body at or below a height queued for pruning is replaced, under
+    /// its own sequence number and at the head, by a `Prune` of its height (a `Prune` queued
+    /// while it was in flight would otherwise wait behind it forever, and the store may still
+    /// hold the failed body as its one pending publication, which refuses every other body
+    /// until a success, a capacity refusal or a prune releases it). The replacement touches
+    /// only an applied height, and the sequence order, hence the durability watermark the
+    /// barrier releases by, is unchanged. A body the store
     /// refused for capacity is dropped without a retry, and the writes behind it go on. Nothing
     /// waits for a body itself: the barrier holds effects behind safety records only. A record
     /// that a newer queued record of the same key supersedes is dropped
@@ -205,6 +210,11 @@ impl PersistQueue {
             {
                 self.failures = 0;
                 self.retry_at = None;
+                // §13.4 HC822 drops the body and leaves its pending publication in the store.
+                if !cfg!(all(test, sumeragi_core_mutation = "HC822")) {
+                    self.queue
+                        .push_front((seq, Write::Prune(body.header().height)));
+                }
                 return Failure::Pruned;
             }
             if full && !cfg!(all(test, sumeragi_core_mutation = "HC818")) {
@@ -727,9 +737,15 @@ mod tests {
             "no backoff for a dropped write"
         );
         assert_eq!(
+            queue.next(0),
+            Some((seq, Write::Prune(5))),
+            "a prune of its height replaces the body under its sequence number (N1)"
+        );
+        assert_eq!(queue.done(seq), seq);
+        assert_eq!(
             queue.next(0).map(|(s, _)| s),
             Some(prune),
-            "the prune is next"
+            "the queued prune follows"
         );
         queue.done(prune);
         queue.push(body_write(6, 2));

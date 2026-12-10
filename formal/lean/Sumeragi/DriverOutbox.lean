@@ -2,7 +2,9 @@ import Sumeragi.DriverBarrier
 
 /-! The outbound FIFO between Kernel::effect and Kernel::poll. Message and peer
 identities are opaque. A returned Send hands the original packet to the dispatcher.
-A publication-recovery event clears buffered sends before another poll. -/
+A publication-recovery event clears buffered sends before another poll. The
+guard that drops a proposal of, or Prepare vote for, a refused block before this
+filter is `DriverBodyHold.send`. -/
 namespace Sumeragi.DriverOutbox
 
 inductive Op where
@@ -168,6 +170,7 @@ def membersRust := "fn members_except_me(&self) -> Vec<PublicKey> {
   self.cfg.committee.members().iter().filter(|key| !self.is_local_key(key)).cloned().collect() }"
 
 def sendRust := "fn send(&mut self, to: Vec<PublicKey>, msg: WireMessage) {
+  if self.signs_unstored(&msg) { return; }
   let to: Vec<PublicKey> = to.into_iter().filter(|k| !self.own.contains(k)).collect();
   if !to.is_empty() { self.out.push_back(Op::Send { to, msg }); } }"
 

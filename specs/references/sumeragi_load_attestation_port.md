@@ -249,7 +249,10 @@ validity rule.
 - It holds a block's `Executed` verdict while a write of its body is pending, and delivers it
   once the body is durable.
 - A body write that fails at a height already pruned (a `Prune` queued or performed for it) is
-  dropped.
+  dropped: a `Prune` of its height takes its place at the head of the queue under its sequence
+  number (re-review finding N1). The file store keeps one pending publication, which refuses
+  every other body until a success, a capacity refusal or a prune releases it, so a port whose
+  store has such a publication must release it before a body of the next height is written.
 - The file store releases a refused body's prepared bytes, and a `Prune` releases a pending
   publication of its height.
 
@@ -266,9 +269,11 @@ Pinned by `driver::persist::tests::a_failed_body_at_a_pruned_height_is_dropped`,
 `a_body_refused_for_capacity_holds_nothing_behind_it`, `perform_marks_a_capacity_refusal`,
 `driver::tests::body_store_full::a_full_body_store_holds_no_record_and_the_apply_frees_it`,
 `a_body_failing_in_flight_behind_the_prune_of_its_height_is_dropped`,
+`a_transient_fault_of_a_pruned_body_releases_the_file_store`,
 `no_vote_or_proposal_of_a_refused_body_leaves`, and
 `bodies::tests::distinct_body_handles_share_one_capacity_lock_and_a_capacity_refusal_is_final`,
-`explicit_retirement_releases_a_pending_publication_of_its_height`; mutations HC817–HC819.
+`explicit_retirement_releases_a_pending_publication_of_its_height`; mutations HC817–HC819 and
+HC822.
 
 ## 9. Captures to regenerate
 

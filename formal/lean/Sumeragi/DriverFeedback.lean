@@ -11,7 +11,9 @@ the first poll and worker dispatch. Later arrivals include local outputs of the
 previous handler and intervening completions in arrival order. An opaque item
 denotes any other local event. Normal returns, the observed deadlines and the
 effects of unrelated handlers are inputs. The observation ends at dispatch,
-before Core checks the header or changes its configuration window. -/
+before Core checks the header or changes its configuration window. An `Executed`
+verdict first passes the §7.4 body hold (`DriverBodyHold.executed`), which may hold
+or drop it; this projection follows the events it passes on. -/
 namespace Sumeragi.DriverFeedback
 
 open CommitApply (Head appliedEvent)
@@ -321,6 +323,14 @@ def rustRules : List (String × String) := [
           iroha_logger::error!(?exceeded, "sumeragi configuration outgrows the transport");
           self.out.push_back(Op::Report(Report::FrameLimit(exceeded)));
         }
+      }
+      if let Event::Executed { block_hash, .. } = &event
+          && !cfg!(all(test, sumeragi_core_mutation = "HC819")) {
+        if self.body_writes.values().any(|(pending, _)| pending == block_hash) {
+          self.awaiting_body.entry(*block_hash).or_default().push(event);
+          continue;
+        }
+        if self.unstored.contains_key(block_hash) { continue; }
       }
       self.local.push_back(event);
     }

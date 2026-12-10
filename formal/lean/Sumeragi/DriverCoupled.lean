@@ -118,9 +118,9 @@ inductive Trace (c : Config α ε σ) (stored : Entry → Prop) (origin : Nat)
   | ok {s d} (past : Trace c stored origin before request s d) (seq : Nat)
       (auth : ∀ e, accepted d.writes seq = some e → stored e) :
       Trace c stored origin before request s (DriverPipeline.completeOk d seq).1
-  | err {s d} (past : Trace c stored origin before request s d) (seq : Nat) (w : Write) (now : Time)
+  | err {s d} (past : Trace c stored origin before request s d) (seq : Nat) (w : Write) (full : Bool) (now : Time)
       (returned : ReturnedWrite d.writes seq w) :
-      Trace c stored origin before request s (DriverPipeline.completeErr d seq w now)
+      Trace c stored origin before request s (DriverPipeline.completeErr d seq w full now)
   | restore {s d} (past : Trace c stored origin before request s d) (n contents : Nat)
       (answer : Nat → SignFields Nat ε → Option σ)
       (file : lastFile c.owner d.receipts = some ⟨n, .record c.owner contents⟩)
@@ -226,7 +226,7 @@ private theorem safe {c : Config α ε σ} {stored origin before request s d}
   | offer _ a _ _ ih => exact {ih with path := .offer ih.path a}
   | poll _ now ih => exact {ih with path := .poll ih.path now}
   | ok _ seq auth ih => exact {ih with path := .ok ih.path seq auth}
-  | err _ seq w now ret ih => exact {ih with path := .err ih.path seq w now ret}
+  | err _ seq w full now ret ih => exact {ih with path := .err ih.path seq w full now ret}
   | restore _ _ _ _ _ intact ih =>
     exact ⟨ih.path, rfl, by simpa [recoverTimeout, restored, intact] using ih.current, ih.signed⟩
 

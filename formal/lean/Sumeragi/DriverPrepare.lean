@@ -85,9 +85,9 @@ inductive Trace (c : Config α σ) (stored : Entry → Prop) (origin : Nat) (bef
   | ok {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (seq : Nat)
       (auth : ∀ e, accepted d.writes seq = some e → stored e) :
       Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeOk d seq).1
-  | err {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (seq : Nat) (w : Write) (now : Time)
+  | err {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (seq : Nat) (w : Write) (full : Bool) (now : Time)
       (returned : ReturnedWrite d.writes seq w) :
-      Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeErr d seq w now)
+      Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeErr d seq w full now)
 
 private def Protected (old : Vote) (issued : σ) (snap : Snapshot σ) :=
   Compatible old snap.reservation ∧ (old.view = snap.reservation.view → snap.signature = some issued)
@@ -210,7 +210,7 @@ private theorem safe {c : Config α σ} {stored origin before b i r sig dst s d}
   | offer _ a _ _ ih => exact ⟨{ih.1 with path := .offer ih.1.path a},ih.2⟩
   | poll _ now ih => exact ⟨{ih.1 with path := .poll ih.1.path now},ih.2⟩
   | ok _ seq auth ih => exact ⟨{ih.1 with path := .ok ih.1.path seq auth},ih.2⟩
-  | err _ seq w now ret ih => exact ⟨{ih.1 with path := .err ih.1.path seq w now ret},ih.2⟩
+  | err _ seq w full now ret ih => exact ⟨{ih.1 with path := .err ih.1.path seq w full now ret},ih.2⟩
 
 theorem Trace.selected {c : Config α σ} {stored origin before b i r sig dst s d}
     (path : Trace c stored origin before b i r sig dst s d) : network c r i.candidate sig = some dst :=

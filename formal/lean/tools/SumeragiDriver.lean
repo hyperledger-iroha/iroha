@@ -17,6 +17,7 @@ import Sumeragi.DriverFeedback
 import Sumeragi.TipWindow
 import Sumeragi.HeightResume
 import Sumeragi.DriverPipeline
+import Sumeragi.DriverBodyHold
 import Sumeragi.DriverTimeoutReservation
 import Sumeragi.DriverPrepareSigning
 import Sumeragi.DriverTick
@@ -62,6 +63,6 @@ def main : IO Unit := do
     TipWindow.rustRules ++ HeightResume.rustRules ++ VotePreimage.rustRules ++
     VoteIngress.rustRules ++ ReceiveVote.rustRules ++ VotePool.rustRules ++
     DriverVoteFrame.rustRules ++ DriverTransport.rustRules ++ DriverVoteRoute.rustRules ++
-    DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverTick.rustRules ++
+    DriverBarrier.rustRules ++ DriverPersistence.rustRules ++ DriverBodyHold.rustRules ++ DriverTick.rustRules ++
     DriverPrepare.prepareRules ++ DriverTimeoutReservation.restoreRules ++ routing).map
     (fun (key, text) => (key, Lean.Json.str text)))).compress

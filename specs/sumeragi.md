@@ -2345,7 +2345,13 @@ refused (`StorageFull` with the store's own `BodyCapacityRefusal` marker):
 A filesystem `ENOSPC` is not this refusal: like any I/O error it fails the write, which is retried
 and never skipped (§12.5), so a disk that fills and recovers loses nothing.
 
-A body write that fails while a `Prune` of its height is queued or done is dropped. This limitation
+A body write that fails while a `Prune` of its height is queued or done is dropped: a `Prune` of its
+height takes its place at the head of the queue, under its sequence number. The store may still hold
+the failed body as its single pending publication, which refuses every other body, and only a
+success, a capacity refusal or a prune releases it; without the replacement a body of the next
+height queued in front of the `Prune` waits for ever (re-review finding N1). The replacement
+touches only an applied height and keeps the sequence order, so the barrier, which releases
+effects through the highest durable sequence number, is unaffected. This limitation
 never authorizes an empty block. Before this rule (reviewer finding F1), the refused write went back
 to the head of the queue and was retried for ever. It held every later record, every send and the
 `CommitBlock` whose apply would prune the store, so the member stopped permanently, even with every
@@ -5318,6 +5324,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC819 | Let a refused body be signed for | `no_vote_or_proposal_of_a_refused_body_leaves` | The core never receives the refused block's `Executed` verdict. No Prepare vote for that block leaves, before or after the refusal is known, while other effects leave. A stored body's verdict waits for its write (§7.4 body durability). |
 | HC820 | Read the front of the pending order for the load-attestation predicate | `the_attestation_window_is_the_next_build_window` | After a build moved the sampling cursor past the front, the predicate reads the window the next build reads, not the front; peeking moves nothing, and both wrap to the front together (§2.1, F6). |
 | HC821 | Let an arrival during a work read in flight ask for no other read | `an_arrival_during_a_work_read_is_read_again` | A read that took the queue before an arrival and answers that nothing is held is followed by a second read at once, not at the next apply, also while work is reported (§2.1, F10). |
+| HC822 | Drop a failed body at a pruned height and leave its pending publication in the store | `a_failed_body_at_a_pruned_height_is_dropped`, `a_transient_fault_of_a_pruned_body_releases_the_file_store` | A body that fails in flight with a transient fault while the `Prune` of its height waits behind a body of the next height is replaced, under its own sequence number, by a `Prune` of its height. That releases the file store's pending publication, so the next body is stored and the queued `Prune` runs (§7.4, re-review N1). |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
 | HC418 | Read-only lane source discards post-open NotFound | `read_only_post_open_not_found_retains_original_source` | A genuine signed frame is opened and decoded before its original authority returns actual native NotFound. Retry must retain its original funded source and schedule rather than reopen identical bytes from a replacement inode. Original disk identity is restored and all temporary custody refunded before the assertion. |
 | HC416 | Lane startup splits transfer from cancellation ownership | `cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes` | The actual original joiner observes Ready, then the coordinator cancels and transfers that same four-worker owner. The original joiner must accept and physically join every handle; cancellation cannot close its receiver after ownership transfer. The real held executor and joiner are released before the exact causal assertion. |

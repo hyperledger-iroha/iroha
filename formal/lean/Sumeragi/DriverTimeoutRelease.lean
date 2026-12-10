@@ -40,21 +40,15 @@ private theorem acknowledged {q : Queue} {rs p} (before : Accounted p q rs) (seq
     simpa [live,flight, or_assoc, or_comm, or_left_comm] using h
 
 private theorem rejected {q : Queue} {rs p} (before : Accounted p q rs)
-    (seq : Nat) (w : Write) (now : Time) (ret : ReturnedWrite q seq w) :
-    Accounted p (failed q seq w now).1 rs := by
-  cases a : accepted q seq with
-  | none => simpa [failed,a] using before
-  | some e =>
-    obtain ⟨flight,rfl⟩ := (accepted_iff ..).mp a
-    have eq := ret e a
-    subst w
-    intro x h
-    apply before
-    rcases h with l | r
-    · left
-      simp only [failed, a] at l
-      split at l <;> simp_all [live]
-    · exact Or.inr r
+    (prunes : ∀ n h, p ⟨n, .prune h⟩)
+    (seq : Nat) (w : Write) (full : Bool) (now : Time) (ret : ReturnedWrite q seq w) :
+    Accounted p (failed q seq w full now).1 rs := by
+  intro x h
+  rcases h with l | r
+  · rcases failed_live_source ret l with old | ⟨h, _, _, rfl⟩
+    · exact before x (.inl old)
+    · exact prunes seq h
+  · exact before x (.inr r)
 
 private theorem sources {stored k origin marked admits s} (path : After stored k origin marked admits s) :
     Accounted (Sourced origin admits) s.writes s.receipts := by
@@ -78,7 +72,7 @@ private theorem sources {stored k origin marked admits s} (path : After stored k
     apply ih
     simpa only [poll, (next_shape s.writes now).1] using h
   | ok _ seq _ ih => exact acknowledged ih seq
-  | err _ seq w now ret ih => exact rejected ih seq w now ret
+  | err _ seq w full now ret ih => exact rejected ih (fun _ _ _ => True.intro) seq w full now ret
 
 open DriverTimeoutReservation in
 /-- The producer-side interface applies at enqueue. Each same-key input is the

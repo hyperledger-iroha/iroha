@@ -176,6 +176,10 @@ _RULES = {
     "queueNext": (PERSIST, "PersistQueue", "pub fn next("),
     "queueDone": (PERSIST, "PersistQueue", "pub fn done("),
     "queueFailed": (PERSIST, "PersistQueue", "pub fn failed("),
+    "queueBackoff": (PERSIST, "PersistQueue", "fn backoff_after_failure("),
+    "bodyResolved": (DRIVER, "Kernel", "fn body_resolved("),
+    "bodiesApplied": (DRIVER, "Kernel", "fn bodies_applied("),
+    "signsUnstored": (DRIVER, "Kernel", "fn signs_unstored("),
     "backoffDelay": (PERSIST, "Backoff", "pub fn delay("),
 }
 
@@ -394,6 +398,7 @@ _ARMS = {
     "applyUnmatched": ("applyDoneMethod", "(running, done) => {"),
     "routeRecord": ("route", "Action::PersistSafety(record) => {"),
     "routeHeld": ("route", "gated => {"),
+    "routeStoreBody": ("route", "Action::StoreBody { block } => {"),
     "completeAck": ("complete", "Ok(()) => {"),
     "completeFailure": ("complete", "Err(failed) => match self.persist.failed(seq, failed, now) {"),
 }
@@ -686,7 +691,8 @@ def lean_rules() -> dict[str, str]:
                     "Sumeragi.KuraAppend", "Sumeragi.KuraReopen", "Sumeragi.ExecutorPublication",
                     "Sumeragi.ExecutorPrepare", "Sumeragi.DelayedApply", "Sumeragi.DriverFeedback",
                     "Sumeragi.TipWindow", "Sumeragi.HeightResume", "Sumeragi.CrashApplication", "Sumeragi.RouteInstall",
-                    "Sumeragi.AvailabilityCompletionQueue", "Sumeragi.CertificateBitmap"], cwd=lean, check=True)
+                    "Sumeragi.AvailabilityCompletionQueue", "Sumeragi.CertificateBitmap",
+                    "Sumeragi.DriverBodyHold"], cwd=lean, check=True)
     output = subprocess.check_output(["lake", "env", "lean", "--run", "tools/SumeragiDriver.lean"], cwd=lean, text=True)
     return json.loads(output)
 

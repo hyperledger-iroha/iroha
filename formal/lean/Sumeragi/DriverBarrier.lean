@@ -138,6 +138,10 @@ theorem later_ge (old new seq : Nat) : seq ≤ later old new seq := by
 theorem supersededWait (old new seq : Nat) (affected : old ≤ seq) : new ≤ later old new seq := by
   simp [later, remapOrder, Comparison.test, affected, Nat.le_max_right]
 
+theorem later_cases (old new seq : Nat) : later old new seq = seq ∨ later old new seq = new := by
+  simp only [later, remapOrder, Comparison.test]
+  split <;> omega
+
 theorem later_mono (old new : Nat) {a b : Nat} (h : a ≤ b) :
     later old new a ≤ later old new b := by
   simp only [later, remapOrder, Comparison.test, decide_eq_true_eq]

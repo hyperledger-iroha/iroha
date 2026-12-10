@@ -26,9 +26,9 @@ inductive After (stored : DriverPersistence.Entry → Prop) (k : DriverPersisten
   | ok {s} (past : After stored k origin marked admits s) (seq)
       (auth : ∀ e, DriverPersistence.accepted s.writes seq = some e → stored e) :
       After stored k origin marked admits (completeOk s seq).1
-  | err {s} (past : After stored k origin marked admits s) (seq write now)
+  | err {s} (past : After stored k origin marked admits s) (seq write full now)
       (ret : DriverPersistence.ReturnedWrite s.writes seq write) :
-      After stored k origin marked admits (completeErr s seq write now)
+      After stored k origin marked admits (completeErr s seq write full now)
 
 private def limit (s : State) := s.barrier.pending.getD s.writes.durable
 
@@ -129,13 +129,13 @@ private theorem preservedOk {k origin marked s} (ord : DriverPersistence.Ordered
     exact DriverPersistence.coverDone (inv.held e (sub.subset he) marked') seq
 
 private theorem preservedErr {k origin marked s} (ord : DriverPersistence.Ordered s.writes)
-    (inv : Safe k origin marked s) (seq write now)
+    (inv : Safe k origin marked s) (seq write full now)
     (ret : DriverPersistence.ReturnedWrite s.writes seq write) :
-    Safe k origin marked (completeErr s seq write now) := by
-  let pair := (DriverPersistence.failed s.writes seq write now).2
+    Safe k origin marked (completeErr s seq write full now) := by
+  let pair := (DriverPersistence.failed s.writes seq write full now).2.pair
   have carry {n} (oldCover : Cover k origin n s) :
-      Cover k origin (tag n pair) (completeErr s seq write now) := by
-    apply DriverPersistence.coverFailed ord oldCover seq write now ret _ (tag_ge ..)
+      Cover k origin (tag n pair) (completeErr s seq write full now) := by
+    apply DriverPersistence.coverFailed ord oldCover seq write full now ret _ (tag_ge ..)
     intro old newer hp affects
     change pair = some (old,newer) at hp
     rw [hp]
@@ -151,7 +151,7 @@ private theorem preservedErr {k origin marked s} (ord : DriverPersistence.Ordere
       have atWater : Cover k origin s.writes.durable s := by simpa [limit,hp] using inv.current
       obtain ⟨n,c,lo,hi,mem⟩ := DriverPersistence.coverDurable ord atWater (Nat.le_refl _)
       refine ⟨n,c,lo,?_,Or.inr mem⟩
-      change n ≤ (redirect s.barrier pair).pending.getD (DriverPersistence.failed _ _ _ _).1.durable
+      change n ≤ (redirect s.barrier pair).pending.getD (DriverPersistence.failed _ _ _ _ _).1.durable
       simpa [redirect_pending,hp,DriverPersistence.failed_watermark] using hi
   · intro e member selected
     change e ∈ (redirect s.barrier pair).held at member
@@ -184,8 +184,9 @@ private theorem preserved {stored k origin marked admits s} (path : After stored
     rw [(DriverPersistence.next_shape prev.writes now).2.1]
     exact curr
   | ok _ seq auth ih => exact ⟨.ok ih.1 seq auth, preservedOk (DriverPersistence.valid (writesTrace ih.1)).ordered ih.2 seq⟩
-  | err _ seq w now ret ih =>
-    exact ⟨.err ih.1 seq w now ret, preservedErr (DriverPersistence.valid (writesTrace ih.1)).ordered ih.2 seq w now ret⟩
+  | err _ seq w full now ret ih =>
+    exact ⟨.err ih.1 seq w full now ret,
+      preservedErr (DriverPersistence.valid (writesTrace ih.1)).ordered ih.2 seq w full now ret⟩
 
 /-- Forget the selected record and retain the underlying kernel history. -/
 theorem After.reached {stored k origin marked admits s} (path : After stored k origin marked admits s) :

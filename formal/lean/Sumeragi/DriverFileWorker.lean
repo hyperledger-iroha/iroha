@@ -75,25 +75,30 @@ store, whose return value is an input to this projection. The worker owns the
 entry until it reports the result, including when it must return it for retry. -/
 inductive Completion where
   | record (w : Invocation)
-  | body (seq height contents : Nat) (ok : Bool)
+  | body (seq height contents : Nat) (ok full : Bool)
   | prune (seq height : Nat) (ok : Bool)
 
 def Completion.entry : Completion → Entry
   | .record w => owned w
-  | .body seq h v _ => ⟨seq,.body h v⟩
+  | .body seq h v _ _ => ⟨seq,.body h v⟩
   | .prune seq h _ => ⟨seq,.prune h⟩
 
 def Completion.ok (encode : Encode) : Completion → Bool
   | .record w => (run encode w).2
-  | .body _ _ _ ok | .prune _ _ ok => ok
+  | .body _ _ _ ok _ | .prune _ _ ok => ok
 
 def Completion.observed (log : List Invocation) : Completion → Prop
   | .record w => w ∈ log
   | .body .. | .prune .. => True
 
+/-- The store refused the body for capacity (only a body store refuses so). -/
+def Completion.full : Completion → Bool
+  | .body _ _ _ _ full => full
+  | .record _ | .prune .. => false
+
 def Completion.finish (job : Completion) (encode : Encode) (s : DriverPipeline.State) (now : Time) :=
   if job.ok encode then completeOk s job.entry.seq
-  else (completeErr s job.entry.seq job.entry.write now,[])
+  else (completeErr s job.entry.seq job.entry.write job.full now,[])
 
 /-- Service the record-store branch using its computed file result. -/
 def complete (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now : Time) :=
@@ -101,7 +106,7 @@ def complete (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now 
 
 private theorem complete_record (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now : Time) :
     complete encode s w now = if (run encode w).2 then completeOk s w.seq
-      else (completeErr s w.seq (owned w).write now,[]) := rfl
+      else (completeErr s w.seq (owned w).write false now,[]) := rfl
 
 /-- An actual release identifies a successful completion of the dispatched job.
 A body or prune completion can drain effects already covered by a record. -/

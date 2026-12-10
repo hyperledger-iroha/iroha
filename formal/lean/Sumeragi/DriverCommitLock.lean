@@ -88,8 +88,8 @@ inductive Trace {C : Committee} (h : History C) (p : Projection) (stored : Entry
   | ok {q s} (past : Trace h p stored old origin a q s) (seq : Nat)
       (write : ∀ e, accepted s.writes seq = some e → stored e) :
       Trace h p stored old origin a q (completeOk s seq).1
-  | err {q s} (past : Trace h p stored old origin a q s) (seq : Nat) (w : Write) (now : Time)
-      (back : ReturnedWrite s.writes seq w) : Trace h p stored old origin a q (completeErr s seq w now)
+  | err {q s} (past : Trace h p stored old origin a q s) (seq : Nat) (w : Write) (full : Bool) (now : Time)
+      (back : ReturnedWrite s.writes seq w) : Trace h p stored old origin a q (completeErr s seq w full now)
 
 private def Source {C : Committee} (h : History C) (p : Projection) (old : Cert) (k : Key) (v : Nat) :=
   k = p.key → ∃ next, p.decode v = some next ∧ Certified h next ∧ Extends old next
@@ -113,7 +113,7 @@ private theorem sources {C : Committee} {h : History C} {p stored old origin a q
   | offer _ a ih => exact ⟨.offer ih.1 a,ih.2⟩
   | poll _ now ih => exact ⟨.poll ih.1 now,ih.2⟩
   | ok _ seq write ih => exact ⟨.ok ih.1 seq write,ih.2⟩
-  | err _ seq w now back ih => exact ⟨.err ih.1 seq w now back,ih.2⟩
+  | err _ seq w full now back ih => exact ⟨.err ih.1 seq w full now back,ih.2⟩
 
 /-- For a released occurrence, the newest same-key receipt has a certified
 lock at the Commit cast view or higher. At an equal view it retains the

@@ -6,7 +6,10 @@ import Sumeragi.SigningRefinement
 follows persistence work to its completion and the consequent Kernel::effect calls.
 An effect admitted to that call can still be suppressed by terminal recovery,
 recipient filtering or the transport. Successful worker results refer to the
-specific in-flight write. File operations below interpret the successful OS calls. -/
+specific in-flight write. File operations below interpret the successful OS calls.
+The body bookkeeping of both completion arms (`body_resolved`, `unstored` and the
+`BodyStoreFull` report) touches neither the queue nor the barrier: it decides which
+Core inputs wait for a body and which sends the kernel filters, outside this projection. -/
 namespace Sumeragi.DriverPipeline
 
 
@@ -51,9 +54,10 @@ def completeOk (s : State) (seq : Nat) : State × List DriverBarrier.Action :=
   let (b, effects) := DriverBarrier.release s.barrier (releaseThrough.read q seq)
   (⟨q, b, (DriverPersistence.accepted s.writes seq).toList ++ s.receipts⟩, effects)
 
-def completeErr (s : State) (seq : Nat) (write : DriverPersistence.Write) (now : DriverPersistence.Time) : State :=
-  let (q, pair) := DriverPersistence.failed s.writes seq write now
-  {s with writes := q, barrier := redirect s.barrier pair}
+def completeErr (s : State) (seq : Nat) (write : DriverPersistence.Write) (full : Bool)
+    (now : DriverPersistence.Time) : State :=
+  let (q, failure) := DriverPersistence.failed s.writes seq write full now
+  {s with writes := q, barrier := redirect s.barrier failure.pair}
 
 def routeRecordRust := "Action::PersistSafety(record) => {
   let (seq, superseded) = self.persist.push_record(record);
@@ -63,10 +67,18 @@ def routeRecordRust := "Action::PersistSafety(record) => {
 def routeHeldRust := "gated => { if let Some(effect) = self.barrier.admit(gated) { self.effect(effect); } }"
 
 def completeOkRust := "Ok(()) => { let durable = self.persist.done(seq);
+  if let Some((block_hash, _)) = self.body_resolved(seq, true) { self.unstored.remove(&block_hash); }
   for effect in self.barrier.release(" ++ releaseThrough.rust ++ ") { self.effect(effect); } }"
 
-def completeErrRust := "Err(write) => {
-  if let Some((old, newer)) = self.persist.failed(seq, write, now) { self.barrier.superseded(old, newer); } }"
+def completeErrRust := "Err(failed) => match self.persist.failed(seq, failed, now) {
+  Failure::Superseded { old, newer } => self.barrier.superseded(old, newer),
+  Failure::Pruned => { self.body_resolved(seq, false); }
+  Failure::Refused(_) => {
+    if let Some((block_hash, height)) = self.body_resolved(seq, false) {
+      self.unstored.insert(block_hash, height);
+      self.out.push_back(Op::Report(Report::Fault(LocalFault::BodyStoreFull { height, block_hash },)));
+    } }
+  Failure::Retried | Failure::Unknown => {} }"
 
 /-- Stages after opening the staging file and splitting the exact record bytes. -/
 inductive Stage where | head | tail | syncFile | rename | syncDir
@@ -137,8 +149,9 @@ inductive Reached (stored : DriverPersistence.Entry → Prop) : State → Prop w
   | poll {s} (path : Reached stored s) (now) : Reached stored (DriverPipeline.poll s now).1
   | ok {s} (path : Reached stored s) (seq)
       (auth : ∀ e, DriverPersistence.accepted s.writes seq = some e → stored e) : Reached stored (completeOk s seq).1
-  | err {s} (path : Reached stored s) (seq write now) (returned : DriverPersistence.ReturnedWrite s.writes seq write) :
-      Reached stored (completeErr s seq write now)
+  | err {s} (path : Reached stored s) (seq write full now)
+      (returned : DriverPersistence.ReturnedWrite s.writes seq write) :
+      Reached stored (completeErr s seq write full now)
 
 theorem writesTrace {stored s} (path : Reached stored s) : DriverPersistence.Trace stored s.writes s.receipts := by
   induction path with
@@ -149,6 +162,6 @@ theorem writesTrace {stored s} (path : Reached stored s) : DriverPersistence.Tra
   | offer _ _ ih => exact ih
   | poll _ now ih => exact .poll ih now
   | ok _ seq auth ih => exact .acknowledged ih seq auth
-  | err _ seq write now returned ih => exact .rejected ih seq write now returned
+  | err _ seq write full now returned ih => exact .rejected ih seq write full now returned
 
 end Sumeragi.DriverPipeline

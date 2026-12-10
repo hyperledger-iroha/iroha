@@ -31,6 +31,29 @@ use super::{
     hash,
     kernel::start_kernel,
 };
+use crate::sumeragi::{
+    bodies::{BodyLimits, FileBodyStore},
+    records::{Faults, FsStep},
+};
+
+/// Fails the next file write step with `EIO` once armed (a transient disk fault).
+#[derive(Default)]
+struct FailOnce {
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Faults for FailOnce {
+    fn before(&self, step: FsStep, _path: &std::path::Path) -> std::io::Result<()> {
+        let write = matches!(
+            step,
+            FsStep::CreateTemp | FsStep::WriteTempRest | FsStep::SyncFile | FsStep::Rename
+        );
+        if write && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
+}
 
 const INSTANCE: Hash32 = Hash32([5; 32]);
 const G: Hash32 = Hash32([0xa0; 32]);
@@ -78,6 +101,8 @@ fn request(height: u64) -> WireMessage {
 struct Host {
     records: FakeRecords,
     bodies: FakeBodies,
+    /// A file body store that the persistence worker uses instead of `bodies` when set.
+    file: Option<FileBodyStore>,
     exec: FakeExecutor,
     blocks: FakeBlocks,
     sent: Vec<WireMessage>,
@@ -92,6 +117,7 @@ impl Host {
         Self {
             records: FakeRecords::default(),
             bodies: FakeBodies::default(),
+            file: None,
             exec: FakeExecutor::new(G, RG, config()),
             blocks: FakeBlocks::default(),
             sent: Vec::new(),
@@ -110,6 +136,14 @@ impl Host {
             .collect()
     }
 
+    /// Perform one write on the stores.
+    fn perform(&self, crypto: &dyn Crypto, write: Write) -> Result<(), Failed> {
+        match &self.file {
+            Some(file) => persist::perform(&self.records, file, crypto, write),
+            None => persist::perform(&self.records, &self.bodies, crypto, write),
+        }
+    }
+
     /// Perform every operation the kernel starts for `rounds` polls, `step` apart (so backoffs
     /// end). The core is not driven: only the actions routed by the test enter the kernel.
     fn pump(&mut self, kernel: &mut Kernel, crypto: &dyn Crypto, rounds: usize) {
@@ -117,7 +151,7 @@ impl Host {
             for op in kernel.poll(self.now) {
                 match op {
                     Op::Persist { seq, write } => {
-                        let result = persist::perform(&self.records, &self.bodies, crypto, write);
+                        let result = self.perform(crypto, write);
                         kernel.complete(self.now, Completion::Persisted { seq, result });
                     }
                     Op::Exec(ExecOp::PendingWork { .. }) => {
@@ -263,6 +297,88 @@ fn a_body_failing_in_flight_behind_the_prune_of_its_height_is_dropped() {
     host.pump(&mut kernel, &crypto, 20);
     assert_eq!(host.bodies.len(), 0, "the prune ran");
     assert_eq!(kernel.backlog().writes, 0, "the failing body is gone");
+}
+
+/// N1 (re-review of F1): a body that fails in flight with a transient fault while the `Prune`
+/// of its height is queued behind a body of the next height. The file store still holds the
+/// failed body as its one pending publication, which refuses every other body. The failed body
+/// is replaced by a `Prune` of its height under its own sequence number, which releases that
+/// publication, so the next body is stored and the queued `Prune` runs. Before the fix the
+/// failed body was dropped with its publication held: the next body was refused as
+/// `WouldBlock` and retried at the head forever, and nothing behind it ran.
+#[test]
+fn a_transient_fault_of_a_pruned_body_releases_the_file_store() {
+    let (mut kernel, vals) = start_kernel(0);
+    let dir = tempfile::tempdir().unwrap();
+    let faults = std::sync::Arc::new(FailOnce::default());
+    let mut host = Host::new();
+    host.file = Some(
+        FileBodyStore::open_with_faults(
+            dir.path(),
+            &INSTANCE,
+            std::sync::Arc::new(iroha_sumeragi::testing::FakeCrypto::new()),
+            BodyLimits::default(),
+            super::test_budget(),
+            faults.clone(),
+        )
+        .unwrap(),
+    );
+    let crypto = vals.crypto.clone();
+    host.pump(&mut kernel, &crypto, 10);
+    let committed = body(0);
+    let next = block(
+        2,
+        hash(&committed),
+        result_of(&committed),
+        &encode_tx(7, false, 4),
+    );
+    kernel.route(vec![Action::StoreBody {
+        block: committed.clone(),
+    }]);
+    let (in_flight, write) = kernel
+        .poll(host.now)
+        .into_iter()
+        .find_map(|op| match op {
+            Op::Persist {
+                seq,
+                write: write @ Write::Body(_),
+            } => Some((seq, write)),
+            _ => None,
+        })
+        .expect("the body of height 1 is in flight");
+    kernel.route(vec![
+        Action::CommitBlock {
+            block: committed.clone(),
+            commit_qc: commit_qc(&committed, result_of(&committed)),
+        },
+        Action::StoreBody {
+            block: next.clone(),
+        },
+    ]);
+    host.pump(&mut kernel, &crypto, 10);
+    assert_eq!(kernel.exec().applied(), 1, "height 1 is applied");
+    // The write in flight fails once; the store keeps it as its pending publication.
+    faults
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = host.perform(&crypto, write);
+    assert!(result.is_err(), "the injected fault");
+    kernel.complete(
+        host.now,
+        Completion::Persisted {
+            seq: in_flight,
+            result,
+        },
+    );
+    host.pump(&mut kernel, &crypto, 30);
+    let file = host.file.as_ref().unwrap();
+    assert_eq!(kernel.backlog().writes, 0, "every write ran");
+    assert_eq!(
+        file.heights().unwrap(),
+        vec![2],
+        "height 1 pruned, height 2 stored"
+    );
+    assert!(file.body_path(2, &hash(&next)).is_file());
 }
 
 /// F1 (b): the core is never told that a block whose body the store refused executed, so it
