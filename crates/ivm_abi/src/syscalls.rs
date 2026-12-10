@@ -234,7 +234,8 @@ pub const SYSCALL_POINTER_TO_NORITO: u32 = 0x5D;
 /// original pointer-ABI TLV. Expects the payload to begin with the canonical TLV header
 /// `(type_id, version, len, payload…)`. Numeric frames must be canonical and
 /// within their nominal V1 domains. Expected numeric types require a matching
-/// envelope and reject null input.
+/// envelope and reject null input. The expected type must be zero (wildcard) or
+/// a registered u16 type id even for null. Unknown and out-of-range ids trap.
 ///
 /// Args: r10 = &NoritoBytes, r11 = expected pointer type id (u16)
 /// Ret:  r10 = `&PointerType::<T>`

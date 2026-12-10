@@ -277,14 +277,17 @@ cargo iroha-fast -- run -p iroha --example makoto_block_workload -- submit /path
 The Rust oracle signs the last genesis-epoch block at height 3, then replaces every
 BLS key. Three independent histories cover four seats staying at four, growing from
 four to seven and shrinking from seven to four. A fourth history follows both size
-changes in sequence from a single genesis through height 7. The native Makoto
-observer compares both digests at every height, then replays the same height 4
-subject signed by the previous committee and a modified result at each boundary.
+changes in sequence from a single genesis through height 7. A fifth retains the
+four incumbent keys and checks that their height 4 signature matches the certified
+response. The native Makoto observer compares both digests at every height for
+both archived sync messages and executed block wires. It rejects a truncated final
+wire, a height 4 vote from a replaced committee, and a modified result at each
+boundary, including retention.
 A checkpoint with an operator-supplied second committee must fail before replay.
 The Rust fixture uses synthetic execution data and genuine quorum signatures.
 
 ```sh
-cargo iroha-fast -- build -p iroha_data_model --features test-fixtures --example makoto_epoch_boundary
+cargo build --locked -p iroha_data_model --features test-fixtures,transparent_api --example makoto_epoch_boundary
 kamotsu --package ../iroha-makoto/bins/iroha3_peer build
 python3 -B tests/interop/makoto/check_epoch_boundary.py
 ```
@@ -297,7 +300,7 @@ For a captured bundle at another height, pass `--height HEIGHT` and provide
 bytes in `boundary.result`.
 
 ```sh
-cargo iroha-fast -- run -p iroha_data_model --features test-fixtures --example makoto_epoch_boundary -- /tmp/makoto-retained-epoch retain
+cargo run --locked -p iroha_data_model --features test-fixtures,transparent_api --example makoto_epoch_boundary -- /tmp/makoto-retained-epoch retain
 python3 -B tests/interop/makoto/check_boundary_bundle.py /tmp/makoto-retained-epoch
 ```
 

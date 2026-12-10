@@ -71,11 +71,32 @@ fn algorithm_if_disallowed(
         Some(algorithm)
     }
 }
+/// Check the controller of an implicitly created `destination` against the committed
+/// crypto admission policy. A single-key ID names its algorithm; any other ID's controller
+/// is read from the record.
 fn ensure_controller_allowed_for_implicit_admission(
-    controller: &AccountController,
+    world: &impl WorldReadOnly,
+    destination: &AccountId,
     policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
 ) -> Result<(), AccountAdmissionError> {
-    if let Some(disallowed) = first_disallowed_algorithm(controller, policy.allowed_algorithms())? {
+    let disallowed = match destination.single_key_algorithm() {
+        Ok(algorithm) => algorithm_if_disallowed(algorithm, policy.allowed_algorithms()),
+        // TODO(account-id cutover): implicit receive decides these without a record
+        // (`specs/account_id_commitment.md` section 7.3): a multisig destination is refused
+        // with `MultisigRegistrationRequired`, a protocol one with `ProtocolAccountNotCreated`
+        // and an unassigned curve with `UnassignedCurve`. Until then a multisig ID, or a
+        // single-key ID whose key was wiped, is checked through its controller, which keeps
+        // the malformed-key error.
+        Err(_) => {
+            let controller = world.account_controller(destination).ok_or_else(|| {
+                AccountAdmissionError::InvalidPolicy(AccountAdmissionInvalidPolicy {
+                    reason: "account controller is not recorded".to_owned(),
+                })
+            })?;
+            first_disallowed_algorithm(controller, policy.allowed_algorithms())?
+        }
+    };
+    if let Some(disallowed) = disallowed {
         return Err(AccountAdmissionError::AlgorithmNotAllowed(disallowed));
     }
     Ok(())
@@ -303,7 +324,8 @@ pub(super) fn ensure_receiving_account(
         })?;
     }
     ensure_controller_allowed_for_implicit_admission(
-        destination.controller(),
+        &state_transaction.world,
+        destination,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -406,16 +428,37 @@ mod tests {
                 Algorithm::Ed25519,
             ])
             .unwrap();
+        let world = World::default();
+        let view = world.view();
         ensure_controller_allowed_for_implicit_admission(
-            &AccountController::Single(ed25519.public_key().clone()),
+            &view,
+            &AccountId::new(ed25519.public_key().clone()),
             &allowed,
         )
         .expect("Ed25519 controller should be allowed");
         let err = ensure_controller_allowed_for_implicit_admission(
-            &AccountController::Single(secp256k1.public_key().clone()),
+            &view,
+            &AccountId::new(secp256k1.public_key().clone()),
             &allowed,
         )
         .expect_err("Secp256k1 controller should be rejected by committed policy");
+        assert!(matches!(
+            err,
+            AccountAdmissionError::AlgorithmNotAllowed(Algorithm::Secp256k1)
+        ));
+        // A multisig ID's controller comes from the record lookup, member by member.
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(ed25519.public_key().clone(), 1).unwrap(),
+                    MultisigMember::new(secp256k1.public_key().clone(), 1).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        let err = ensure_controller_allowed_for_implicit_admission(&view, &multisig, &allowed)
+            .expect_err("a Secp256k1 multisig member should be rejected by committed policy");
         assert!(matches!(
             err,
             AccountAdmissionError::AlgorithmNotAllowed(Algorithm::Secp256k1)

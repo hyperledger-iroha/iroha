@@ -824,6 +824,31 @@ pub fn link_record_for_test<T: Pload>(
     Ok(plaintext)
 }
 
+/// Encode an origin-authenticated receive-credit record for conformance with other implementations.
+///
+/// The original signer and the ingress verifier share the production relay commitment.
+/// The caller supplies its test key and passes the resulting bytes to a local evidence reader.
+///
+/// # Errors
+/// Returns the production signer, verifier or receive-credit encoder error.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn signed_link_record_for_test<T: Pload>(
+    origin: &KeyPair,
+    target: Option<PeerId>,
+    payload: T,
+) -> Result<Vec<u8>, Error> {
+    let relay = RelayMessage::try_new(
+        origin,
+        target.map_or(RelayTarget::Broadcast, RelayTarget::Direct),
+        1,
+        payload,
+    )?;
+    relay.verify_origin_signature()?;
+    let mut plaintext = Vec::new();
+    crate::peer::receive_credit_encode(&relay, &mut plaintext)?;
+    Ok(plaintext)
+}
+
 /// Decode a genuinely signed relay under its production inbound payload limits.
 ///
 /// This exercises the owned relay and payload graph without starting a peer.

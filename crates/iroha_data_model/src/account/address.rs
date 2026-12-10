@@ -49,12 +49,12 @@ const I105_SENTINEL_SORA: &str = "sora";
 const I105_SENTINEL_TEST: &str = "test";
 const I105_SENTINEL_DEV: &str = "dev";
 const I105_SENTINEL_FALLBACK_PREFIX: &str = "n";
-const I105_CHECKSUM_LEN: usize = 6;
+pub(super) const I105_CHECKSUM_LEN: usize = 6;
 const I105_BASE_U8: u8 = 105;
-const I105_BASE: u32 = I105_BASE_U8 as u32;
-const CHAIN_DISCRIMINANT_SORA: u16 = 0x02F1;
-const CHAIN_DISCRIMINANT_TEST: u16 = 0x0171;
-const CHAIN_DISCRIMINANT_DEV: u16 = 0x0000;
+pub(super) const I105_BASE: u32 = I105_BASE_U8 as u32;
+pub(super) const CHAIN_DISCRIMINANT_SORA: u16 = 0x02F1;
+pub(super) const CHAIN_DISCRIMINANT_TEST: u16 = 0x0171;
+pub(super) const CHAIN_DISCRIMINANT_DEV: u16 = 0x0000;
 const DEFAULT_CHAIN_DISCRIMINANT: u16 = CHAIN_DISCRIMINANT_SORA;
 static CHAIN_DISCRIMINANT: AtomicU16 = AtomicU16::new(DEFAULT_CHAIN_DISCRIMINANT);
 thread_local! {
@@ -1385,7 +1385,7 @@ fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     decode::decode_i105_payload(payload, &decode::Ordinary).map(|work| work.values)
 }
 
-fn lookup_i105_digit(symbol: char) -> Option<u8> {
+pub(super) fn lookup_i105_digit(symbol: char) -> Option<u8> {
     I105_DIGITS_BY_SYMBOL
         .binary_search_by_key(&symbol, |entry| entry.0)
         .ok()

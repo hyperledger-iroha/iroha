@@ -68,6 +68,7 @@ Notes
 
 Durable state helpers and ABI surface
 - The V1 ABI hash covers the durable State helper syscalls, canonical JSON/SCHEMA operations, and generic `POINTER_TO_NORITO`/`POINTER_FROM_NORITO` transport. Kotodama `int` uses canonical signed-512 `IntValueV1` frames.
+- `POINTER_FROM_NORITO` checks the entire unsigned selector in `r11`. Zero accepts any registered inner type. Otherwise it must equal a registered type ID. A null input returns null only for zero or a nullable type. The exact numeric types `Int`, `Decimal` and `Quantity` reject null. An invalid selector traps with `NoritoInvalid`, including on null input.
 - CoreHost wires STATE_{GET,SET,DEL} to WSV-backed durable smart-contract state; dev/test hosts may use overlays or local persistence but must preserve the same observable behavior.
 
 Validation

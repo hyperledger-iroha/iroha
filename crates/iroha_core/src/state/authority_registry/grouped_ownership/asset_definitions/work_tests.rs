@@ -9,7 +9,7 @@ use iroha_data_model::{
     },
     prelude::Registrable,
 };
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
 use mv::storage::Storage;
 
 fn check(world: &World, work: u64) -> Result<(), GroupedOwnershipError> {
@@ -179,8 +179,8 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -237,7 +237,7 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
 }
 #[test]
 fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let owner = AccountId::new(key);
     let mut value = reference::definition(1, &owner, false, None); // embedded id differs from stored key

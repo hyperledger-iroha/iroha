@@ -15633,6 +15633,21 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     pub fn world(&self) -> &WorldTransaction<'block, 'state> {
         &self.world
     }
+    /// The controller of `authority` as this transaction knows it, or `None`
+    /// when none is known (`specs/account_id_commitment.md` section 7.1).
+    ///
+    /// TODO(account-id cutover): when `authority` is the executing
+    /// transaction's authority, return the controller of its bound witness,
+    /// held in a transient field set where `current_tx_hash` is set; otherwise
+    /// read the record through [`WorldReadOnly::account_controller`]. Until
+    /// then the record lookup returns the controller the identifier embeds,
+    /// which is the bound witness's controller too.
+    pub fn authority_controller<'a>(
+        &'a self,
+        authority: &'a AccountId,
+    ) -> Option<&'a AccountController> {
+        self.world.account_controller(authority)
+    }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Returns a mutable handle to the world view; available only in test builds.
     #[inline]
@@ -17621,14 +17636,14 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &active_validator,
-                PeerId::from(active_validator.expect_single_signatory().clone()),
+                PeerId::from(active_kp.public_key().clone()),
                 1_000_u32,
             ),
         );
         let mut exited_record = lane_validator_record(
             LaneId::SINGLE,
             &exited_validator,
-            PeerId::from(exited_validator.expect_single_signatory().clone()),
+            PeerId::from(exited_kp.public_key().clone()),
             10_000_u32,
             PublicLaneValidatorStatus::Exited,
         );
@@ -17725,7 +17740,7 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &present_validator,
-                PeerId::from(present_validator.expect_single_signatory().clone()),
+                PeerId::from(present_kp.public_key().clone()),
                 1_000_u32,
             ),
         );
@@ -17734,7 +17749,7 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &missing_validator,
-                PeerId::from(missing_validator.expect_single_signatory().clone()),
+                PeerId::from(missing_kp.public_key().clone()),
                 2_000_u32,
             ),
         );
@@ -23618,6 +23633,18 @@ pub trait WorldReadOnly {
             .map(|value| AccountEntry::new(id, value))
             .ok_or_else(|| FindError::Account(id.clone()))
     }
+    /// The controller recorded for `id` (`specs/account_id_commitment.md`
+    /// section 7.1), or `None` when none is recorded.
+    ///
+    /// It does not check that the account exists; callers that need a
+    /// registered account keep their own check. Each caller maps `None` to its
+    /// own typed error.
+    ///
+    /// TODO(account-id cutover): read `world.account_controllers`. Until then
+    /// the identifier embeds its controller, which is returned for every ID.
+    fn account_controller<'a>(&'a self, id: &'a AccountId) -> Option<&'a AccountController> {
+        Some(id.controller())
+    }
     /// Get `Account` and pass it to closure.
     ///
     /// # Errors
@@ -26968,28 +26995,28 @@ impl WorldTransaction<'_, '_> {
     ///
     /// Return a Boolean value indicating whether or not the  [`Account`] already had this permission.
     pub fn add_account_permission(&mut self, account: &AccountId, token: Permission) -> bool {
-        // `match` here instead of `map_or_else` to avoid cloning token into each closure
         match self.account_permissions.get_mut(account) {
+            Some(permissions) => !permissions.insert(token),
             None => {
                 self.account_permissions
                     .insert(account.clone(), BTreeSet::from([token]));
-                true
-            }
-            Some(permissions) => {
-                if permissions.contains(&token) {
-                    return true;
-                }
-                permissions.insert(token);
                 false
             }
         }
     }
-    /// Remove a [`permission`](Permission) from the [`Account`] if the account has this permission.
-    /// Return a Boolean value indicating whether the [`Account`] had this permission.
+    /// Remove a direct permission and its storage row when the set becomes empty.
+    /// Returns whether the account held the permission before this call.
     pub fn remove_account_permission(&mut self, account: &AccountId, token: &Permission) -> bool {
-        self.account_permissions
-            .get_mut(account)
-            .is_some_and(|permissions| permissions.remove(token))
+        let Some(permissions) = self.account_permissions.get_mut(account) else {
+            return false;
+        };
+        if !permissions.remove(token) {
+            return false;
+        }
+        if permissions.is_empty() {
+            self.account_permissions.remove(account.clone());
+        }
+        true
     }
     /// Remove all [`Role`]s from the [`Account`]
     pub fn remove_account_roles(&mut self, account: &AccountId) {
@@ -40800,7 +40827,7 @@ impl<'state> StateBlock<'state> {
     }
     /// Explicit bounded E owner for direct component fixtures, before borrowing State.
     /// This does not authenticate an actual Network input or grant publication authority.
-    #[cfg(any(test, feature = "iroha-core-tests"))]
+    #[cfg(any(test, feature = "iroha-core-tests", feature = "dev-tools"))]
     pub(crate) fn admit_fastpq_source_for_testing(&mut self, hash: Hash) {
         assert!(
             self.execution_output_plan.is_none(),
@@ -40811,7 +40838,7 @@ impl<'state> StateBlock<'state> {
     }
     /// Explicit bounded invocation owner for direct source component fixtures.
     /// Production execution must obtain its owner from the canonical producer.
-    #[cfg(any(test, feature = "iroha-core-tests"))]
+    #[cfg(any(test, feature = "iroha-core-tests", feature = "dev-tools"))]
     pub fn transaction_for_fastpq_testing(&mut self, hash: Hash) -> StateTransaction<'_, 'state> {
         self.admit_fastpq_source_for_testing(hash);
         let mut transaction = self.transaction();

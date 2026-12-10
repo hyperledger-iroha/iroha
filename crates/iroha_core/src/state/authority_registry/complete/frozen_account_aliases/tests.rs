@@ -21,7 +21,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::block::BlockHeader;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::{
     BlockRetirement as _,
     storage::{Storage, StorageReadOnly},
@@ -623,8 +623,8 @@ fn equal_alias_spellings_keep_distinct_domains_dataspaces_and_utf8_primary_label
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),

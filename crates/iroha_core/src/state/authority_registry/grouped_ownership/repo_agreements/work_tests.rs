@@ -2,7 +2,7 @@
 use super::test_support::*;
 use super::*;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
 fn other_id() -> RepoAgreementId {
@@ -26,8 +26,8 @@ fn multisig() -> AccountId {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -304,7 +304,7 @@ fn masked_repo_current_rows_and_every_absent_preimage_are_prepaid() {
 #[test]
 fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
     let wide = multisig();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let discarded = AccountId::new(key);
     for (left, right, exact, truth) in [
@@ -518,7 +518,7 @@ fn all_repo_original_results_preserve_first_actual_native_refusal() {
 fn repo_grouping_does_not_add_economic_reference_or_record_id_authority() {
     let mut world = fixture(false);
     let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     record.initiator = AccountId::new(key);
     record.id = other_id();

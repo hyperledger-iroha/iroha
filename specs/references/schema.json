@@ -16311,7 +16311,7 @@
     "Struct": [
       {
         "name": "value",
-        "type": "u32"
+        "type": "NonZero<u32>"
       }
     ]
   },

@@ -6,8 +6,11 @@
 //! messages across validators.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-use crate::{account::AccountId, nexus::UniversalAccountId};
-use iroha_crypto::{Hash, HashOf, SignatureOf};
+use crate::{
+    account::{AccountId, SignerKeyError},
+    nexus::UniversalAccountId,
+};
+use iroha_crypto::{Hash, HashOf, PublicKey, SignatureOf};
 use iroha_model_base::{error::ParseError, name::Name};
 use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
@@ -1330,6 +1333,26 @@ impl Observation {
     #[must_use]
     pub fn hash(&self) -> HashOf<ObservationBody> {
         self.body.hash()
+    }
+    /// The provider's key, once it is bound to `body.provider_id`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// A verifier maps the error before it verifies the signature and never
+    /// slashes for it: Core's oracle signature error, with "oracle provider key
+    /// does not match the provider" for a mismatch, and the fee-evidence
+    /// verifiers' "reference provider key does not match the provider".
+    ///
+    /// TODO(account-id cutover): checks the carried `provider_key` field with
+    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
+    /// the provider ID, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol provider,
+    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
+    /// not the provider's.
+    pub fn provider_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.body.provider_id.embedded_signer_key()
     }
     /// Gossip key scoped to `(feed_id, feed_config_version, slot)`.
     #[must_use]
@@ -4033,6 +4056,40 @@ mod tests {
         assert_eq!(
             proposal.current_stage().map(|stage| stage.stage),
             Some(OracleChangeStage::RulesCommittee)
+        );
+    }
+    #[test]
+    fn observation_provider_key_is_the_single_key_of_the_provider() {
+        let keypair = KeyPair::from_seed(vec![0x0B; 32], Algorithm::Ed25519);
+        let mut observation = sample_observation();
+        observation.body.provider_id = AccountId::new(keypair.public_key().clone());
+        assert_eq!(observation.provider_key(), Ok(keypair.public_key()));
+        assert_eq!(
+            observation
+                .body
+                .provider_id
+                .bind_signer_key(observation.provider_key().unwrap()),
+            Ok(keypair.public_key())
+        );
+        // The digest covers only the body, so the accessor reads nothing it
+        // would change.
+        assert_eq!(observation.hash(), observation.body.hash());
+
+        let other = KeyPair::from_seed(vec![0x0C; 32], Algorithm::Ed25519);
+        let policy = crate::account::MultisigPolicy::new(
+            2,
+            vec![
+                crate::account::MultisigMember::new(keypair.public_key().clone(), 1).unwrap(),
+                crate::account::MultisigMember::new(other.public_key().clone(), 1).unwrap(),
+            ],
+        )
+        .unwrap();
+        observation.body.provider_id = AccountId::new_multisig(policy);
+        assert_eq!(
+            observation.provider_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
         );
     }
 }

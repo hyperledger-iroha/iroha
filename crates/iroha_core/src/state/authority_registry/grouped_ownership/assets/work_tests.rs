@@ -6,7 +6,7 @@ use iroha_data_model::{
     prelude::Registrable,
 };
 use iroha_model_base::topology::DataSpaceId;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 #[test]
 fn independent_balance_reference_and_original_fixture_boundaries_are_exact() {
@@ -201,8 +201,8 @@ fn complete_asset_account_domain_scope_geometry_preserves_refusal() {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -352,7 +352,7 @@ fn asset_group_reference_and_image_phases_keep_original_failure_precedence() {
 }
 #[test]
 fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let account = AccountId::new(key);
     let asset = AssetId::new(definition("coin"), account.clone());

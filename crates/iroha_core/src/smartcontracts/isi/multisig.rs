@@ -25,7 +25,7 @@ use crate::{
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId, ValidationFail,
-    account::{AccountId, MultisigMember, MultisigPolicy},
+    account::{AccountClass, AccountController, AccountId, MultisigMember, MultisigPolicy},
     isi::{
         AddSignatory, InstructionBox, RemoveSignatory, SetAccountQuorum,
         error::{InstructionExecutionError, InvalidParameterError},
@@ -458,10 +458,10 @@ fn rekey_multisig_account(
     spec: &MultisigSpec,
 ) -> Result<AccountId, InstructionExecutionError> {
     ensure_signatories_are_single(spec).map_err(map_validation_fail)?;
-    let policy = multisig_policy_from_spec(spec)?;
-    let updated_account = AccountId::new_multisig(policy);
+    let controller = AccountController::multisig(multisig_policy_from_spec(spec)?);
+    let updated_account = controller.account_id();
     ensure_controller_policy(
-        updated_account.controller(),
+        &controller,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -1076,16 +1076,9 @@ pub(crate) fn replace_account_controller(
     // this same atomic instruction batch (as regulated recovery also does).
     require_no_outstanding_proposals(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    let new_account = match new_controller {
-        iroha_data_model::account::AccountController::Single(signatory) => {
-            AccountId::new(signatory)
-        }
-        iroha_data_model::account::AccountController::Multisig(policy) => {
-            AccountId::new_multisig(policy)
-        }
-    };
+    let new_account = new_controller.account_id();
     ensure_controller_policy(
-        new_account.controller(),
+        &new_controller,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -1108,7 +1101,7 @@ pub(crate) fn replace_account_controller(
     }
     let previous_state = load_multisig_account_state_optional(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    if old_account.multisig_policy().is_some() && previous_state.is_none() {
+    if old_account.class() == AccountClass::Multisig && previous_state.is_none() {
         return Err(InstructionExecutionError::InvariantViolation(
             format!(
                 "multisig account `{old_account}` is missing its canonical native account state"
@@ -1131,7 +1124,7 @@ pub(crate) fn replace_account_controller(
             .smart_contract_state
             .remove(multisig_account_state_key(old_account));
     }
-    let next_state = if let Some(policy) = new_account.multisig_policy() {
+    let next_state = if let AccountController::Multisig(policy) = &new_controller {
         Some(
             multisig_state_from_policy(
                 state_transaction,
@@ -2255,7 +2248,7 @@ fn ensure_quorum_reachable(spec: &MultisigSpec) -> Result<(), ValidationFail> {
 }
 fn ensure_signatories_are_single(spec: &MultisigSpec) -> Result<(), ValidationFail> {
     for account in spec.signatories.keys() {
-        if account.controller().single_signatory().is_none() {
+        if account.class() != AccountClass::SingleKey {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig signatory `{account}` must be a single-key account"
             )));
@@ -3992,7 +3985,7 @@ mod tests {
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let account = tx
@@ -5226,7 +5219,8 @@ mod tests {
         use iroha_data_model::asset::{Asset, AssetBalanceScope};
         use iroha_model_base::topology::LaneId;
 
-        let old = new_account_id(&checked_keypair());
+        let old_key = checked_keypair();
+        let old = new_account_id(&old_key);
         let new_key = checked_keypair();
         let new = new_account_id(&new_key);
         let other = new_account_id(&checked_keypair());
@@ -5303,7 +5297,7 @@ mod tests {
             &old,
             &mut tx,
             &old,
-            AccountController::Single(old.expect_single_signatory().clone()),
+            AccountController::Single(old_key.public_key().clone()),
         )
         .unwrap_err();
         assert!(matches!(
@@ -5479,9 +5473,7 @@ mod tests {
             iroha_data_model::nexus::PublicLaneValidatorRecord {
                 lane_id: valid_lane,
                 validator: old_account.clone(),
-                peer_id: iroha_model_base::peer::PeerId::from(
-                    old_account.expect_single_signatory().clone(),
-                ),
+                peer_id: iroha_model_base::peer::PeerId::from(old_key.public_key().clone()),
                 stake_account: old_account.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_u32),
                 self_stake: iroha_primitives::numeric::Quantity::from(1_u32),
@@ -5497,9 +5489,7 @@ mod tests {
             iroha_data_model::nexus::PublicLaneValidatorRecord {
                 lane_id: malformed_lane,
                 validator: old_account.clone(),
-                peer_id: iroha_model_base::peer::PeerId::from(
-                    old_account.expect_single_signatory().clone(),
-                ),
+                peer_id: iroha_model_base::peer::PeerId::from(old_key.public_key().clone()),
                 stake_account: old_account.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(2_u32),
                 self_stake: iroha_primitives::numeric::Quantity::from(2_u32),
@@ -5912,7 +5902,7 @@ mod tests {
             .next()
             .expect("signatory exists");
         assert_eq!(register.home_domain.as_ref(), Some(&source_domain));
-        assert_eq!(signer_in_spec.controller(), signer.controller());
+        assert_eq!(signer_in_spec, &signer);
     }
     #[test]
     fn multisig_register_uaid_rekeys_index_and_rejects_identity_changes_or_adoption() {
@@ -6185,7 +6175,7 @@ mod tests {
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         assert_eq!(
@@ -6577,7 +6567,7 @@ mod tests {
         let multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let (program, manifest) =
@@ -7332,7 +7322,7 @@ seiyaku TriggerDispatch { permission Admin;
         let registered_multisig_id = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let stored_spec = multisig_spec(&tx, &registered_multisig_id).expect("stored spec");
@@ -7438,7 +7428,7 @@ seiyaku TriggerDispatch { permission Admin;
         let multisig_account = tx
             .world
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| account.id().class() == AccountClass::Multisig)
             .map(|account| account.id().clone())
             .expect("registered multisig account");
         let instructions: Vec<InstructionBox> = Vec::new();

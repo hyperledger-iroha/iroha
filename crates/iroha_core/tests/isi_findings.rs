@@ -155,9 +155,9 @@ fn domain_retirement_retains_asset_definition_aliases() {
 }
 
 // formal/lean/findings/registry.md — First direct permission insertion reports pre-existing membership.
-// The grant instruction discards this return value. Only a direct call can observe the discrepancy.
+// Check both the boxed instruction and the storage helper used to update the sparse direct set.
 #[test]
-fn first_direct_permission_insertion_reports_pre_existing_membership() {
+fn direct_permission_insertion_reports_prior_membership_and_last_revoke_reclaims_the_row() {
     use iroha_data_model::isi::error::InstructionExecutionError;
 
     let state = state();
@@ -187,16 +187,26 @@ fn first_direct_permission_insertion_reports_pre_existing_membership() {
         vec![&token]
     );
 
+    let other: Permission =
+        iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+            account: holder.clone(),
+        }
+        .into();
     assert!(tx.world.account_permissions().get(&holder).is_none());
-    assert!(tx.world.add_account_permission(&holder, token.clone()));
+    assert!(!tx.world.remove_account_permission(&holder, &token));
+    assert!(!tx.world.add_account_permission(&holder, token.clone()));
+    assert!(!tx.world.add_account_permission(&holder, other.clone()));
     assert!(tx.world.remove_account_permission(&holder, &token));
     assert!(
         tx.world
             .account_permissions()
             .get(&holder)
             .unwrap()
-            .is_empty()
+            .contains(&other)
     );
+    assert!(tx.world.remove_account_permission(&holder, &other));
+    assert!(tx.world.account_permissions().get(&holder).is_none());
+    assert!(!tx.world.remove_account_permission(&holder, &other));
     assert!(!tx.world.add_account_permission(&holder, token.clone()));
     assert!(tx.world.add_account_permission(&holder, token.clone()));
     assert_eq!(

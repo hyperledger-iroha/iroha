@@ -135,6 +135,9 @@ fn blob_envelope(bytes: &[u8], pool: Option<&AllocationBudget>) -> Result<Scratc
 /// Rejects private/malformed values and protocol bounds before publishing output;
 /// local allocation refusals retain their original pool and do not become traps.
 pub fn execute(number: u32, vm: &mut IVM) -> Result<u64, VMError> {
+    // A failed header lookup already costs BASE_GAS. Admit that debit before
+    // inspecting operands so a malformed pointer cannot exceed the reservation.
+    preflight(vm, BASE_GAS)?;
     let mut gas = BASE_GAS;
     let result = match number {
         syscalls::SYSCALL_BLOB_CONCAT => concat(vm, &mut gas),

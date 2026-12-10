@@ -690,8 +690,24 @@ functionality that stays live (7.4).
 
 ## 13. Adopting a running network
 
-Taira does not reset. A running network adopts the foundation once, at a checkpoint of its own
-chain that becomes its trust anchor. Accounts, assets, contracts and block history survive.
+A running network adopts the foundation once, at a checkpoint of its own chain that becomes its
+trust anchor. Accounts, assets, contracts and block history survive. Taira did so and does not
+reset, with one exception the owner approved on 2026-12-09: the
+[account ID commitment](account_id_commitment.md) cutover changes `AccountId`, which almost every
+definition in Taira's live selection contains, so Taira takes a fresh genesis for it and enters the
+foundation directly by genesis (`account_id_commitment.md` §9.2). Its adoption record, checkpoint
+and history then become an obsolete history kept as evidence. Until that genesis, the rest of this
+section describes Taira.
+
+Minamoto has not adopted. On 2026-12-09 the owner decided that its one-time adoption import re-keys
+its State to commitment account IDs (`account_id_commitment.md` §9.3), which amends the import
+described below for Minamoto. The proof of the predecessor World is unchanged. Each predecessor
+field still maps onto one baseline storage definition, but its account values pass through the
+published re-keying function. The import also writes a controller record for every mapped account
+and recomputes every key and digest derived from account bytes. It refuses adoption when a value
+cannot be carried. The adoption record's imported-State root commits to the re-keyed State. On
+Minamoto, accounts and assets therefore survive under new IDs and contracts are redeployed; its
+blocks up to the checkpoint remain predecessor history.
 
 Taira adopted it at its upgrade checkpoint `H` with iroha a660d601da. That release's one-time import
 read the predecessor's (iroha f31b64d8c5) State at `H` and proved the World against block `H`'s
@@ -902,7 +918,8 @@ not a date: it happens once everything its first selection needs is implemented 
    the gates of steps 2 to 6 passed. What those steps still lack reaches Taira through later
    releases and, where it changes execution, governed change sets. The keyed commitment reaches
    it through the two certified change sets of `specs/runtime/taira_keyed_state_v1.md`. Then the
-   acceptance journey (1.3).
+   acceptance journey (1.3). The account ID commitment cutover replaces this chain with a fresh
+   genesis (section 13).
 8. **Later governed upgrades** on the running network, each using only extension contracts that
    already exist: the keyed commitment profile of `sumeragi.md` §16 (G.3), new rebinding
    implementations, specific migrations, the IVM instruction adapter (section 10), and independently
@@ -917,7 +934,12 @@ registry holds every closure. The deferred-consent addition must account
 explicitly for the triggers and pending proposals registered before it activates, which carry no
 capture; it never infers earlier consent from the current selection.
 
-Minamoto adopts the foundation only after every gate passes on Taira.
+Minamoto adopts the foundation only after every gate passes on Taira, and only after the
+[account ID commitment](account_id_commitment.md) cutover and Taira's fresh genesis for it: once
+Minamoto's selection contains `AccountId`, its layout cannot change on that network. Its adoption
+import re-keys its State. Before adoption, the re-keying table, the consumed SORA 2 burn claims and
+the resolution of version 1 burn remarks are published and checked, and Polkaswap ships version 2
+remarks (`account_id_commitment.md` §9.3).
 
 ## 15. Gates, costs and decisions
 

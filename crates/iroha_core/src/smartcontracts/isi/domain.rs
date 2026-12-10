@@ -1063,6 +1063,46 @@ mod tests {
         ));
     }
     #[test]
+    fn account_controller_policy_reads_single_key_ids_and_looks_up_other_controllers() {
+        let allowed =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+            ])
+            .unwrap();
+        let ed25519 = fixture_keypair(0x54, Algorithm::Ed25519);
+        let secp256k1 = fixture_keypair(0x55, Algorithm::Secp256k1);
+        let world = World::default();
+        let view = world.view();
+        super::isi::ensure_account_controller_policy(
+            &view,
+            &AccountId::new(ed25519.public_key().clone()),
+            &allowed,
+        )
+        .expect("an Ed25519 single-key ID should be accepted");
+        // Each class gives the message `ensure_controller_policy` gives for its controller.
+        let single = AccountId::new(secp256k1.public_key().clone());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                    MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        for account in [single, multisig] {
+            let err = super::isi::ensure_account_controller_policy(&view, &account, &allowed)
+                .expect_err("a Secp256k1 key should be rejected");
+            let expected = super::isi::ensure_controller_policy(
+                view.account_controller(&account).expect("embedded controller"),
+                &allowed,
+            )
+            .expect_err("the controller check rejects it too");
+            assert_eq!(err.to_string(), expected.to_string());
+        }
+    }
+    #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {
         assert_eq!(
             fixture_keypair(0x53, Algorithm::Ed25519).algorithm(),

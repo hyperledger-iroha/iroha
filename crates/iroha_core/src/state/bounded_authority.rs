@@ -4,7 +4,10 @@ use super::{
 };
 use crate::governance::manifest::{LANE_MANIFEST_MAX_VALIDATORS_V1, ManifestValidatorBinding};
 use iroha_config::parameters::actual::LaneValidatorMode;
-use iroha_data_model::{account::AccountId, consensus::MAX_LANE_CONSENSUS_VALIDATORS};
+use iroha_data_model::{
+    account::{AccountId, AuthorityWitnessRef},
+    consensus::MAX_LANE_CONSENSUS_VALIDATORS,
+};
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_primitives::numeric::Quantity;
@@ -112,10 +115,22 @@ pub(super) fn live_manifest_validator_account_peers(
     let mut live: Vec<_> = validators
         .iter()
         .filter_map(|validator| {
-            let peer = PeerId::new(validator.try_signatory()?.clone());
-            (world.peers().iter().any(|present| present == &peer)
-                && peer_has_live_consensus_key_for_lane(world, &peer, block_height, lane_id))
-            .then(|| (validator.clone(), peer))
+            // A validator account is the single-key account of a present peer's key; the
+            // binding is checked over the borrowed key bytes, without copying a key.
+            let peer = world
+                .peers()
+                .iter()
+                .find(|present| {
+                    present
+                        .public_key()
+                        .borrowed_parts()
+                        .is_ok_and(|(algorithm, key)| {
+                            AuthorityWitnessRef::Single { algorithm, key }.binds(validator)
+                        })
+                })?
+                .clone();
+            peer_has_live_consensus_key_for_lane(world, &peer, block_height, lane_id)
+                .then(|| (validator.clone(), peer))
         })
         .collect();
     live.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));

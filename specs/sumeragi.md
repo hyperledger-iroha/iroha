@@ -199,11 +199,26 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    (`Init.demotion_window`; it is not a chain parameter and never changes, so every node uses the
    same window). The core holds every header of `J_h` when it enters `h`: entry requires
    `applied ≥ h − 2`, `BlockApplied` events arrive in height order and carry the applied header
-   (§6.13), and `Init` carries the last `W + 2` headers. A member `m ∈ C_h` is a *candidate*
-   if `m ∈ skipped_leaders_j` (§3.2: the leaders of views of height `j` that ended without a
-   commit) for some `j ∈ J_h`; `last(m)` = the highest such `j`. `D_h` = the candidates sorted by
-   (`last` descending, canonical index ascending), truncated to the first `f_h`. Only headers up
-   to `h − 2` are used because a node enters `h` before it necessarily holds block `h − 1` (§6.8).
+   (§6.13), and `Init` carries the last `W + 2` headers. The header of `j ∈ J_h` is *evidence*
+   if `skipped_leaders_j` has at most `f_h` entries (`skip_is_evidence`). A member `m ∈ C_h` is a
+   *candidate* if `m ∈ skipped_leaders_j` (§3.2: the leaders of views of height `j` that ended
+   without a commit) for some evidence header `j ∈ J_h`; `last(m)` = the highest such `j`. `D_h` =
+   the candidates sorted by (`last` descending, canonical index ascending), truncated to the first
+   `f_h`. Only headers up to `h − 2` are used because a node enters `h` before it necessarily holds
+   block `h − 1` (§6.8).
+   *Why the evidence test.* An idle chain proposes nothing (§6.10), so its views end in TCs and
+   the first block after it names the leaders of those views although none of them failed;
+   counting them would demote the `f` lowest canonical indices among responsive members, let
+   whoever times the first transaction choose them, and displace a crashed member from `D_h`
+   (`machine::tests::idle_demotion`). At most `f` members are faulty, so a header naming more than
+   `f` distinct members skipped an honest one, and the committed data cannot tell which: it is
+   evidence against none of them. A header naming at most `f` could come from crashed or
+   withholding leaders alone and is kept, so in executions where only faulty leaders fail `D_h` is
+   unchanged; no rule over the header alone keeps all such headers and drops more
+   (`Sumeragi.Demotion.evidence_iff`). Work arriving within the first `f` views of an idle height
+   commits the same header as a crash of those views' leaders, so they are still demoted
+   (`idle_arrival_within_f_views_matches_a_crash`, §15 Q9). The key count includes keys outside
+   `C_h`; within one committee it is the number of distinct members.
    Nothing else demotes a member: silent or slow set-A members and proxy tails are handled by the
    stage ladder alone (§5.2).
 3. **Non-demoted list.** `nd_h` = the members of `C_h \ D_h` in `perm_C` order;
@@ -1180,7 +1195,7 @@ Failure coverage:
 - silent, invalid or equivocating leader → no quorum in the view → view timer (or at once, on a
   signed defect or proven equivocation, §6.6) → TC → next leader
   (a different non-demoted member); the failed leader is recorded in `skipped_leaders` and demoted
-  for `W` heights. A crashed member is therefore demoted at its first turn as leader, after at most
+  for `W` heights when the committed header names at most `f` skipped leaders (§2.1). A crashed member is therefore demoted at its first turn as leader, after at most
   one proxy-tail turn (stage 2) and the set-A turns in between (stage 1; after the first, the hint
   removes the `t_retx` wait). Exception: a re-proposal keeps its original header, whose
   `skipped_leaders` lists only views before its `origin_view` (§3.2), so a leader that fails in a
@@ -1542,7 +1557,9 @@ On `t` (height `h`, from the wire):
   given up on `w*`, so joining can never be forced by `f` Byzantine nodes alone.
 
 On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or formed locally):
-1. Verify (§3.4) unless formed locally or cached. Failure → drop.
+1. Verify (§3.4) unless formed locally or cached. Failure → drop. If `tc.view = u64::MAX` → drop
+   whole: no view follows it, and rules 2–3 alone would leave the lock above `view`. Only `q`
+   timeouts of view `u64::MAX` can form it, which needs `2^64 − 1` view changes of the height.
 2. If `high_tc` is `None` or `tc.view > high_tc.view`: `high_tc = tc`.
 3. If `tc.high_pqc = Some(Q)`: run §6.5 steps 2a and 2c on `Q` (lock and want only, §6.5).
 4. If `tc.view ≥ view`: `advance_to(tc.view + 1)`; then, if `L(h, tc.view + 1) ≠ me` and `tc`
@@ -2417,8 +2434,11 @@ measured `t_retx`, because a Byzantine proxy tail can inflate the measured value
 - **P4** Crashed member: per `W` consecutive heights, at most one gap up to
   `P(0) + T(start) + G_norm`, plus `2·t̂ + Δ` when `a_h = q` (then the crashed member is view 1's
   proxy tail, §2.1) — its view-0 leader turn; it is demoted two heights later — plus one more
-  such gap for every honest leader recorded in `skipped_leaders` inside the window (an honest
-  skip, e.g. through a poison transaction, can displace it from `D_h` because `|D_h| ≤ f`); at most
+  such gap for every honest leader recorded in an evidence header (§2.1, at most `f` skipped
+  leaders) inside the window (an honest skip, e.g. through a poison transaction or work arriving
+  within the first `f` views of an idle height, can displace it from `D_h` because `|D_h| ≤ f`; an
+  idle run of more than `f` views cannot); a height whose header names more than `f` members,
+  including the crashed one, does not record it either, so it is demoted at its next such turn; at most
   two P3 gaps (its proxy-tail turn before that, and, when `a_h = q`, the height right after it)
   and at most one P2 gap (its first set-A height with the hint off); every other gap meets P1. A
   failed view followed by a re-proposal does not record its leader (§5.2); scenarios that check
@@ -3884,7 +3904,7 @@ correspondence remain assumptions.
 | O-CERT | Certificate integrity: every QC/TC an honest core accepts is ground-truth valid: exactly `q_h` distinct members of `C_h`, every signature genuinely produced for exactly that preimage and instance, TC `high_pqc` equal to the true maximum. |
 | O-LIVE | After heal time `t_g` (partitions healed, loss at the scenario's post-heal level, `≥ q` honest running, where a node with an unanchored key counts as faulty until it anchors and a node whose key abstains at a height counts as faulty at that height, §7.4 R2, R6), every honest running node commits a new height by `t_g + B_live` (§8.2) and again within every later window of `B_live`. |
 | O-PERF | The scenario's performance bounds P1–P6 (§8.2) hold after `t_g`; F35 checks the leader-turn bound of sparse local work (E62). |
-| O-CQ | Chain quality: in scenarios without crashes, over every window of `4n` committed heights that starts at least `W` heights after both `t_g` and the last height whose `skipped_leaders` names an honest member (honest demotions pass slots to successors, which may be Byzantine), the share of blocks proposed by honest members is ≥ `(n − f)/n − 0.05`. |
+| O-CQ | Chain quality: in scenarios without crashes, over every window of `4n` committed heights that starts at least `W` heights after both `t_g` and the last height whose evidence header (§2.1) names an honest member in `skipped_leaders` (honest demotions pass slots to successors, which may be Byzantine), the share of blocks proposed by honest members is ≥ `(n − f)/n − 0.05`. |
 | O-TXP | Transaction progress: with a poison transaction present, every non-poison transaction submitted after `t_g` commits within `B_live`. |
 | O-MEM | Bounded memory and storage: after every event, `status().footprint` of each core and each fake body store is within the §8.4 bounds computed from `n` and the config; for a host that owns its scheduling (§13.5), its queues (`Host::backlog`: held effects, queued records and bodies, executor operations other than `Execute`s, serving requests) are within bounds that do not grow with time. |
 | O-HALT | No honest halt, except at a node where the scenario injected record corruption or a divergent executor. |
@@ -4133,6 +4153,7 @@ and MS30.
 | ML5b | `on_vote` step 2 (PrepareQC answer) deleted | `det_l5_lost_vote_retransmitted` (b): P holds PQC(v); a retransmitted Prepare of v arrives → P sends the PQC to that voter | F9 5 % at n=22 | O-PERF P1 |
 | ML6 | §9.2 decay branch deleted | `det_l6_level_decays`: after `decay_after` fast commits the start level drops by one | F15 transient | O-PERF P1 |
 | ML7 | `demoted_set` returns ∅ | `det_l7_demotion_golden`: leader of (h,0) silent, commit at view 1 → from h + 2 it is in `D`, its slot's view-0 leader is its successor, other heights' leaders unchanged | F1 | O-PERF P4 |
+| ML7b | `demoted_set_by` — `skip_is_evidence` deleted (headers naming more than `f` skipped leaders demote) | `det_l7b_idle_heights_are_not_evidence`: n = 7, a header naming `f + 1` members demotes nobody and one naming every member after a crash keeps the crashed member alone in `D`, while `f` names would displace it; `det_l7b_idle_views_are_not_evidence`: n = 4, views 0 and 1 end in TCs, the block commits at view 2 → `D` stays empty for `2n` heights; `idle_period_never_demotes_a_responsive_leader`: n = 4 cluster idle until view 5, then work → `D_3 = D_4 = ∅` | — (deterministic) | O-PERF P4, O-CQ |
 | ML8 | `timeout_insert` — join rule deleted | `det_l8_join_f_plus_1`: `f + 1` other members' timeouts at w ≥ view → X signs a timeout at w | F11 | O-LIVE |
 | ML9 | `persist` — `high_tc` not copied | `det_l9_restart_after_tc_entry`: n=4, D silent, X alone forms TC(6), enters 7, times out, restarts → all reach 7 and commit | F13 + F11 | O-LIVE |
 | ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc`: PQC(B) locked everywhere, no CQC, whole-cluster restart → B is re-proposed and commits | F32 | O-LIVE |
@@ -5133,6 +5154,17 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    holder-forwarding strategy or larger-committee parity tuning. The recommended `d = 4, p = 2`
    describes erasure geometry; it alone is not a validator-fault bandwidth guarantee.
 8. **Epoch length** of AMX-participating instances (handoff cadence for light clients, §11.7).
+9. **Idle leaders within the first `f` views.** A header naming at most `f` skipped leaders is
+   demotion evidence (§2.1), so work that first arrives within the first `f` views of an idle
+   height still demotes those views' honest leaders, and whoever times that work chooses them
+   (at `n = 4` with the defaults, work arriving about 7.2–10.2 s into an idle height demotes `L(h, 0)`). Committed data
+   cannot separate this from a crash of the same leaders under load. Separating them needs a
+   signed load statement: each timeout would sign `load = the first view since whose check
+   point the signer continuously held includable work` (a §3.3 preimage change, TC entries
+   grouped by `(hq, load)`), and a fresh header would record only the views at or after the
+   `(f + 1)`-th smallest `load` of its justifying TC, nothing when fewer than `f + 1` entries
+   carry one. Every TC holds at least `f + 1` honest entries, so faulty signers can neither
+   exempt a loaded view nor implicate an idle one. Adopt?
 
 ## 16. Keyed State commitment (application layer)
 
@@ -5628,7 +5660,7 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E50 | Driver queues and apply sequencing in the simulator (§13.5) | O-MEM also bounds the queues of a host that owns its scheduling (`Host::backlog`, `sim::host::BacklogBound`: 4 096 held effects and 64 MiB of their payload, one queued record per key, queued bodies only at unapplied heights and within the §8.4 per-height payload, 128 executor operations other than `Execute`s, two serving requests per peer plus eight). The world keeps the post-state a `Prepare` made ready (`sim::driver::Executor::prepared`) as a single live overlay: any other executor operation drops it and a `Commit` without it fails the run, so a driver that interleaves work between prepare and commit is caught. The `iroha_core` conformance adds a replica whose writes all fail for 20 s. | `sim::host::{Backlog, BacklogBound}`, `sim::oracle::observe_core`, `sim::world::perform_op` |
 | E59 | Toy AMX application (F31, O-AMX, §11) | Instance 0 is `G`, every other instance a dataspace. The application runs inside each block's execution over the parent's application state (memoised by `(instance, R)`), and an AMX world certifies `R = H(TAG ‖ R_base ‖ H(records))` with `R_base` the plain simulator result, so a record proof is the header, the `CommitQC` and `(R_base, records)`; worlds without the application keep `R = R_base`. The last block of each epoch (a committee-schedule entry) records the next epoch's context, which is the handoff proof; trackers are anchored at each instance's genesis context. Inputs are workload-format transactions naming an entry of an input registry (proofs are not serialized). Relayers run on chosen machines, resubmit every second until the effect is committed at their own replica of the target, lose their jobs when down or crashed and rebuild them from the committed chain, and delay each prepare relay by up to 4 s and each settlement relay by up to 6 s (per transaction, from its id: `G` sometimes decides before a participant prepares, which then holds the decision, and a participant sometimes verifies `G` blocks above `d` while its `Yes` escrow still waits for the decision); a forging relayer also submits every vote and decision with the record flipped. O-AMX runs every 100 virtual ms over the reference chains and once at the end. | `sim::amx`, `sim::scenarios::f31` |
 | E61 | Host frames (§13.5, §12.8) | A host that owns its scheduling sends opaque frames (`sim::host::Op::Frame` with a `HostFrame`, received through `Host::receive_frame`); the world carries them like messages of their class (NIC bandwidth, delay, loss, duplication, partitions) without reading them, and the network adversary does not rewrite them. The production kernel's availability frames travel so in the §13.5 conformance runs; the fake driver sends none. | `sim::host::{Op, HostFrame}`, `sim::world` |
-| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
+| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. A height whose first holder turn is beyond view `f` names more than `f` workless leaders and demotes nobody (§2.1); one within the first `f` views demotes its workless leaders. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
 | E63 | F4 slow executors (§9.1, E32) | The 1000-seed sweep failed F4 seeds 163, 455, 675 and 799 (all `n = 22`, 6–7 heights in 40 s against 8): the fake builder prices a payload at its own machine's execution cost, so F4's slow executor (`exec_base` 1.5 s, above `exec_budget` = 750 ms at `n = 22` and 500 ms at `n ≤ 7`) fitted no transaction and, since leaders propose only nonempty work (§6.10), led like a silent member besides F4's silent ones (seed 163: views 0 and 1 of height 6, 12.9 s, led by its two slow executors). `exec_budget` is a calibrated estimate (§9.1) and E32 models F4's slow members as delaying only their Prepare, so their builders no longer price that slowness into payloads (`exec_per_kib: 0`, as for F15's and F34's slow executors). | `sim::scenarios::f04` |
 
 ### Native control-witness qualification boundary

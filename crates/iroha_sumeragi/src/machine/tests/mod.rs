@@ -9,6 +9,7 @@ mod control;
 mod epochs;
 mod fuzz;
 mod handlers;
+mod idle_demotion;
 mod lean_trace;
 mod liveness;
 mod recovery;

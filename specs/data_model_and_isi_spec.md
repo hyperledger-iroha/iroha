@@ -135,11 +135,11 @@ Types: `Mint<O, D: Identifiable>` and `Burn<O, D: Identifiable>`, boxed as `Mint
 - Asset (Quantity) mint/burn: adjusts balances and definition’s `total_quantity`.
   - Preconditions: `Quantity` value must satisfy `AssetDefinition.spec()`; mint allowed by `mintable`:
     - `Infinitely`: always allowed.
-    - `Once`: allowed exactly once; the first mint flips `mintable` to `Not` and emits `AssetDefinitionEvent::MintabilityChanged`, plus a detailed `AssetDefinitionEvent::MintabilityChangedDetailed { asset_definition, minted_amount, authority }` for auditability.
-    - `Limited(n)`: allows `n` additional mint operations. Each successful mint decrements the counter; when it reaches zero the definition flips to `Not` and emits the same `MintabilityChanged` events as above.
+    - `Once` allows one mint.
+    - `Limited(n)` requires a positive 32-bit unsigned count on every input path, including Norito and JSON. Each successful mint consumes one operation regardless of quantity. Rolling back a transaction restores the count. Burning units preserves the count.
     - `Not`: error `MintabilityError::MintUnmintable`.
   - State changes: creates asset if missing on mint; removes asset entry if balance becomes zero on burn.
-  - Events: `AssetEvent::Added`/`AssetEvent::Removed`, `AssetDefinitionEvent::MintabilityChanged` (when `Once` or `Limited(n)` exhausts its allowance).
+  - An ordinary mint emits `TotalQuantityChanged` followed by `AssetEvent::Added`. The final permitted mint changes the policy to `Not` and appends `AssetDefinitionEvent::MintabilityChangedDetailed` with the definition, minted quantity and authority. A burn emits the supply change and `AssetEvent::Removed`.
   - Errors: `TypeError::AssetNumericSpec(Mismatch)`, `MathError::Overflow`/`NotEnoughQuantity`. Code: `core/.../isi/asset.rs`.
 
 - Trigger repetitions mint/burn: changes `action.repeats` count for a trigger.
@@ -237,6 +237,13 @@ it or any content bundle published after genesis remains. A root that has not
 activated it treats the name as the frozen baseline treats any unknown
 permission.
 
+The direct permission table is sparse. An account with no direct grants has no
+`world.account_permissions` row. A first grant creates its row. Revoking its last
+grant deletes the row, so a grant followed by its revocation restores the original
+permission commitment. Fees, events and transaction history retain their own
+commitments. The storage operations report whether the account held the exact
+permission before the operation.
+
 - Grant Permission to Account: adds `Permission` unless already inherent. Events: `AccountEvent::PermissionAdded`. Errors: `Repetition(Grant, Permission)` if duplicate. Code: `core/.../isi/account.rs`.
 - Revoke Permission from Account: removes if present. Events: `AccountEvent::PermissionRemoved`. Errors: `FindError::Permission` if absent. Code: `core/.../isi/account.rs`.
 - Grant Role to Account: inserts `(account, role)` mapping if absent. Events: `AccountEvent::RoleGranted`. Errors: `Repetition(Grant, RoleId)`. Code: `core/.../isi/account.rs`.
@@ -251,7 +258,7 @@ Type: `ExecuteTrigger { trigger: TriggerId, args: Json }`.
 
 ### Upgrade and Log
 - `Upgrade { executor }`: migrates the executor using provided `Executor` bytecode, updates executor and its data model, emits `ExecutorEvent::Upgraded`. Errors: wrapped as `InvalidParameterError::SmartContract` on migration failure. Code: `core/.../isi/world.rs`.
-- `Log { level, msg }`: emits a node log with the given level; no state changes. Code: `core/.../isi/world.rs`.
+- An ordinary `Log { level, msg }` emits a node log at the requested level and preserves ledger state. The reserved retail-fee assessment marker has a transaction-local effect. It must be a canonical TRACE marker matching the pending assessment in authenticated deferred multisig execution. Acceptance consumes the pending marker before emitting the log. A malformed marker, an unmatched assessment, or a second consumption fails the instruction. [Execution rule](../crates/iroha_core/src/retail_fee.rs) and [Lean model](../formal/lean/Iroha/Isi/Kernel.lean).
 
 ### Error Model
 Common envelope: `InstructionExecutionError` with variants for evaluation errors, query failures, conversions, entity not found, repetition, mintability, math, invalid parameter, and invariant violation. Enumerations and helpers are in `crates/iroha_data_model/src/isi/mod.rs` under `pub mod error`.

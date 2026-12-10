@@ -84,6 +84,22 @@ fn main() -> Result<()> {
     let config = bootstrap::load(Path::new(&config))?;
     let genesis = bootstrap::read_genesis(Path::new(&genesis), &config.genesis)?;
     let (source, _, caps) = bootstrap::prepare(&config, &genesis, source.parse()?)?;
+    export(
+        &config,
+        &source,
+        caps,
+        Path::new(&profile),
+        Path::new(&secret),
+    )
+}
+
+pub(crate) fn export(
+    config: &iroha_config::parameters::actual::Root,
+    source: &iroha_model_base::peer::Peer,
+    caps: HandshakeCapabilities,
+    profile: &Path,
+    secret: &Path,
+) -> Result<()> {
     let net = &config.network;
     let policy = &net.soranet_handshake;
     if policy.descriptor_commit.value() != &handshake::DEFAULT_DESCRIPTOR_COMMIT
@@ -161,7 +177,7 @@ fn main() -> Result<()> {
     if algorithm != Algorithm::BlsNormal || raw.len() != 32 {
         return Err("expected dedicated BLS-normal observer private key".into());
     }
-    export_files(Path::new(&profile), Path::new(&secret), &out, &raw)?;
+    export_files(profile, secret, &out, &raw)?;
     Ok(())
 }
 

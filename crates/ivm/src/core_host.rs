@@ -1749,17 +1749,7 @@ impl IVMHost for CoreHost {
             }
             syscalls::SYSCALL_POINTER_FROM_NORITO => {
                 if vm.public_register(10)? == 0 {
-                    let type_id = vm.public_register(11)?;
-                    if [
-                        PointerType::Int,
-                        PointerType::Decimal,
-                        PointerType::Quantity,
-                    ]
-                    .into_iter()
-                    .any(|kind| type_id == u64::from(kind as u16))
-                    {
-                        return Err(VMError::Trap(VmTrap::NoritoInvalid));
-                    }
+                    crate::host::validate_null_pointer_selector(vm.public_register(11)?)?;
                     vm.write_register(10, 0)?;
                     return Ok(Self::pointer_gas(0));
                 }
@@ -4702,6 +4692,46 @@ mod tests {
         vm.set_register(11, 0);
         vm.run().expect("run");
         assert_eq!(vm.register(10), 0);
+    }
+    #[test]
+    fn pointer_from_norito_checks_the_whole_selector_even_for_null() {
+        let program = assemble_program(&[
+            encoding::wide::encode_scall(syscalls::SYSCALL_POINTER_FROM_NORITO),
+            encoding::wide::encode_halt(),
+        ]);
+        for core in [false, true] {
+            for (selector, valid) in [
+                (0, true),
+                (u64::from(PointerType::Name as u16), true),
+                (u64::from(PointerType::Int as u16), false),
+                (u64::from(PointerType::Decimal as u16), false),
+                (u64::from(PointerType::Quantity as u16), false),
+                (0x000c, false),
+                (0xffff, false),
+                (0x1_0000, false),
+                (0x1_0000 | u64::from(PointerType::Int as u16), false),
+                (u64::MAX, false),
+            ] {
+                let mut vm = IVM::new(u64::MAX);
+                if core {
+                    vm.set_host(CoreHost::new());
+                }
+                vm.load_program(&program).expect("load pointer decoder");
+                vm.set_register(10, 0);
+                vm.set_register(11, selector);
+                let result = vm.run();
+                if valid {
+                    result.expect("nullable selector");
+                } else {
+                    assert!(
+                        matches!(result, Err(VMError::Trap(VmTrap::NoritoInvalid))),
+                        "core={core}, selector={selector}, result={result:?}"
+                    );
+                }
+                assert_eq!(vm.register(10), 0);
+                assert_eq!(vm.register(11), selector);
+            }
+        }
     }
     #[test]
     fn input_publish_tlv_null_pointer_is_noop() {

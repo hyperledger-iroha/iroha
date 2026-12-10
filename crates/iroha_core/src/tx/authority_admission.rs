@@ -82,9 +82,7 @@ pub fn allows_unregistered_authority_with_selection(
 ) -> bool {
     executable_self_registers_authority(executable, authority)
         || (crate::smartcontracts::isi::sccp::keepalive::is_standalone(executable)
-            && authority
-                .try_signatory()
-                .is_some_and(|key| key.algorithm() == iroha_crypto::Algorithm::Ed25519))
+            && authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519))
         || matches!(
             executable,
             Executable::Instructions(instructions)

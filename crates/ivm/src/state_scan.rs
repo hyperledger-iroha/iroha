@@ -494,6 +494,53 @@ mod tests {
     }
 
     #[test]
+    fn deployed_wsv_scan_uses_ledger_namespace_for_cursor_and_gas() {
+        use crate::mock_wsv::{AccountId, MockWorldStateView, WsvHost, contract_state_path};
+
+        let address = "irohac1qyqqqqqqqqqqqqz5cvzv4jl3rz9y8j5gwgjmh27p79c0djgpsceut"
+            .parse()
+            .unwrap();
+        let caller = AccountId::new(
+            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .unwrap(),
+        );
+        let relative = key(0);
+        let physical = contract_state_path(&address, &relative).unwrap();
+        let namespace = physical.as_ref().strip_suffix(relative.as_ref()).unwrap();
+        let mut world = MockWorldStateView::new();
+        world.sc_set(physical.as_ref(), vec![1]).unwrap();
+        let mut host = WsvHost::new_with_subject(world, caller.clone());
+        host.bind_contract_runtime_context(caller, address, "main".into())
+            .unwrap();
+
+        // The ledger passes its physical scope to the common request decoder.
+        let mut ledger = vm(u64::MAX);
+        arguments(&mut ledger, "orders", None, 1);
+        let request = StateScanRequest::decode(&ledger, namespace).unwrap();
+        let mut page = StateScanPage::new(request);
+        assert!(
+            page.examine(&ledger, relative.as_ref(), physical.as_ref().len(), true)
+                .unwrap()
+                .is_break()
+        );
+        let expected = page.publish(&mut ledger).unwrap();
+        let mut diagnostic = vm(u64::MAX);
+        arguments(&mut diagnostic, "orders", None, 1);
+        let actual = host
+            .syscall(syscalls::SYSCALL_STATE_SCAN, &mut diagnostic)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(result(&diagnostic), result(&ledger));
+
+        let cursor = result(&ledger).1.unwrap();
+        arguments(&mut diagnostic, "orders", Some(&cursor), 1);
+        host.syscall(syscalls::SYSCALL_STATE_SCAN, &mut diagnostic)
+            .unwrap();
+        assert_eq!(result(&diagnostic), (Vec::new(), None, 0));
+    }
+
+    #[test]
     fn live_pages_cover_large_maps_without_counting_or_extra_lookahead() {
         let mut vm = vm(u64::MAX);
         let mut host = CoreHost::new();

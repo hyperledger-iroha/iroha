@@ -10,7 +10,7 @@ use iroha_data_model::{
     prelude::Registrable,
 };
 use iroha_model_base::topology::DataSpaceId;
-use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID};
 use mv::storage::Storage;
 fn check_work(world: &World, work: u64) -> Result<(), GroupedOwnershipError> {
     let mut result = None;
@@ -214,8 +214,8 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -249,7 +249,7 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(equal(&alias, &other, &mut RekeyWork(28)), Ok(false));
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let account = AccountId::new(key);
     assert_eq!(account.units(), 2);

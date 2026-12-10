@@ -13,7 +13,7 @@ use iroha_primitives::json::Json;
 use mv::storage::StorageReadOnly;
 
 use crate::{
-    smartcontracts::isi::domain::isi::ensure_controller_policy,
+    smartcontracts::isi::domain::isi::ensure_account_controller_policy,
     state::{StateTransaction, WorldReadOnly},
 };
 
@@ -99,8 +99,11 @@ pub fn ensure_custody_account(
     custody: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<bool, InstructionExecutionError> {
-    ensure_controller_policy(
-        custody.controller(),
+    // TODO(account-id cutover): the custody account is a protocol account, which has no
+    // controller to check; delete this check.
+    ensure_account_controller_policy(
+        &state_transaction.world,
+        custody,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
