@@ -72,7 +72,10 @@ pub use source_set::{
     discover_declared_test_names_source_set_with_sources_v1,
     run_tests_structured_source_set_with_modules_v1,
 };
-const DEFAULT_CALLER: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+/// Public key of the default test caller: the published sample key `ALICE`
+/// (`iroha_test_samples::ALICE_KEYPAIR`).
+const DEFAULT_CALLER_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 const TEST_SYSCALL_ACTOR_ACCOUNT: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT;
 const TEST_SYSCALL_ACTOR_PUBLIC_KEY: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY;
 const TEST_SYSCALL_ACTOR_SIGN: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN;
@@ -5113,9 +5116,14 @@ fn parse_account_literal(raw: &str) -> Result<AccountId, String> {
         .or_else(|_| raw.parse::<iroha_crypto::PublicKey>().map(AccountId::new))
         .map_err(|_| format!("invalid account id `{raw}`"))
 }
+/// The default test caller: the single-key account of
+/// [`DEFAULT_CALLER_PUBLIC_KEY`], built from the key so that it takes the
+/// account ID layout of the build.
 fn default_caller_account() -> Result<AccountId, String> {
-    let _chain_discriminant = ChainDiscriminantGuard::enter(753);
-    parse_account_literal(DEFAULT_CALLER)
+    DEFAULT_CALLER_PUBLIC_KEY
+        .parse::<iroha_crypto::PublicKey>()
+        .map(AccountId::new)
+        .map_err(|_| format!("invalid account id `{DEFAULT_CALLER_PUBLIC_KEY}`"))
 }
 fn parse_domain_literal(raw: &str) -> Result<DomainId, String> {
     if raw.contains('.') {
