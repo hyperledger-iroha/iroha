@@ -10,7 +10,7 @@ use iroha::client::Client;
 use iroha_crypto::{KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigPolicy},
+    account::{AccountController, AccountId, MultisigPolicy, SignerKeyError, SignerPolicyError},
     musubi::{
         ArchiveId, MUSUBI_MAX_ARCHIVE_LOCATIONS_V1, MUSUBI_MAX_BUNDLE_PAYLOAD_BYTES_V1,
         MUSUBI_MAX_CAR_BYTES_V1, MUSUBI_MAX_CHUNKS_V1, MUSUBI_MAX_FILES_V1,
@@ -252,6 +252,26 @@ pub struct MusubiPublicationRuntimeAuthorizationV1 {
     pub approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
 }
 impl MusubiPublicationRuntimeAuthorizationV1 {
+    /// The publisher's multisig policy, bound to the publisher: `None` for a
+    /// single-key publisher, the policy for a multisig one
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): return the carried `signer_policy` field
+    /// checked with `AccountId::bind_signer_policy`, so a protocol publisher,
+    /// a policy present for a single-key publisher or absent for a multisig
+    /// one, and a policy that does not bind the publisher are refused. Until
+    /// then the policy is the one embedded in the publisher's ID and this never
+    /// fails.
+    ///
+    /// # Errors
+    ///
+    /// None until the cutover; then the [`SignerPolicyError`] of the binding.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        Ok(match self.payload.publisher.controller() {
+            AccountController::Single(_) => None,
+            AccountController::Multisig(policy) => Some(policy),
+        })
+    }
     /// Verify the exact operation, request digest, validity window, and account controller.
     ///
     /// # Errors
@@ -318,20 +338,30 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                 "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
             ));
         }
-        if !controller_fits_publication_approval_bound(&self.payload.publisher) {
+        let signer_policy = self.signer_policy().map_err(|_| {
+            MusubiPublicationRuntimeTransportErrorV1::permanent(
+                "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH",
+            )
+        })?;
+        if !policy_fits_publication_approval_bound(&self.payload.publisher, signer_policy) {
             return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED",
             ));
         }
         let signing_hash = iroha_crypto::HashOf::new(&self.payload);
-        match self.payload.publisher.controller() {
-            AccountController::Single(expected_key) => {
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                         "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
                     ));
                 };
-                if expected_key != &approval.public_key {
+                if self
+                    .payload
+                    .publisher
+                    .bind_signer_key(&approval.public_key)
+                    .is_err()
+                {
                     return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                         "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH",
                     ));
@@ -345,7 +375,7 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                         )
                     })
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy
@@ -1578,11 +1608,33 @@ impl MusubiPublicationServiceJournalBindingV1 {
         Ok(())
     }
 }
+/// Whether `account`'s embedded policy fits one bounded publication approval
+/// set (see [`policy_fits_publication_approval_bound`]).
+///
+/// TODO(account-id cutover): an ID no longer embeds its policy. The publisher
+/// check in `validate_configuration` reads the policy its authorization
+/// signing provider attaches, and the ingress broker's service configuration
+/// and journal binding carry the broker's policy, bound with
+/// `AccountId::bind_signer_policy`; this function is then deleted.
 fn controller_fits_publication_approval_bound(account: &AccountId) -> bool {
+    let policy = match account.controller() {
+        AccountController::Single(_) => None,
+        AccountController::Multisig(policy) => Some(policy),
+    };
+    policy_fits_publication_approval_bound(account, policy)
+}
+/// Whether `account` has a bounded canonical encoding and `policy`, the
+/// account's bound multisig policy (`None` for a single-key account), is
+/// structurally valid and can reach its threshold within one bounded
+/// publication approval set.
+fn policy_fits_publication_approval_bound(
+    account: &AccountId,
+    policy: Option<&MultisigPolicy>,
+) -> bool {
     if validate_musubi_account_id_v1(account).is_err() {
         return false;
     }
-    let AccountController::Multisig(policy) = account.controller() else {
+    let Some(policy) = policy else {
         return true;
     };
     // `AccountId`'s generic Norito decode reconstructs its controller directly. Re-run the
@@ -3684,15 +3736,18 @@ impl SoftwareMusubiPublicationRuntimeAuthorizationSignerV1 {
         publisher: AccountId,
         key_pair: KeyPair,
     ) -> Result<Self, MusubiPublicationRuntimeTransportErrorV1> {
-        let AccountController::Single(expected_key) = publisher.controller() else {
-            return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
-                "MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED",
-            ));
-        };
-        if expected_key != key_pair.public_key() {
-            return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
-                "MUSUBI_RUNTIME_SIGNER_MISMATCH",
-            ));
+        match publisher.bind_signer_key(key_pair.public_key()) {
+            Ok(_) => {}
+            Err(SignerKeyError::NotSingleKey(_)) => {
+                return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
+                    "MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED",
+                ));
+            }
+            Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+                return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
+                    "MUSUBI_RUNTIME_SIGNER_MISMATCH",
+                ));
+            }
         }
         Ok(Self {
             publisher,
