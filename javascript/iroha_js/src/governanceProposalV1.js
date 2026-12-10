@@ -3,6 +3,7 @@
 import { Buffer } from "buffer";
 
 import { AccountAddress } from "./address.js";
+import { readAccountController } from "./accountId.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import { NetworkId } from "./networkId.js";
 import {
@@ -1509,14 +1510,9 @@ function canonicalAccountId(value, context) {
   if (canonical !== literal) {
     throw new TypeError(`${context} must use the canonical account literal`);
   }
-  const canonicalBytes = AccountAddress.parseEncoded(literal).address.canonicalBytes();
-  const isSingleKey = canonicalBytes[1] === 0;
-  const keyLength = canonicalBytes[3];
-  if (
-    isSingleKey &&
-    canonicalBytes.length === 4 + keyLength &&
-    canonicalBytes.slice(4).every((byte) => byte === 0)
-  ) {
+  // TODO(account-id flip): the ID carries no key after the flip; this check goes.
+  const controller = readAccountController(AccountAddress.parseEncoded(literal).address.canonicalBytes());
+  if (controller.kind === "single" && controller.publicKey.every((byte) => byte === 0)) {
     throw new TypeError(`${context} must not contain a Rust-invalid all-zero public key`);
   }
   return literal;
