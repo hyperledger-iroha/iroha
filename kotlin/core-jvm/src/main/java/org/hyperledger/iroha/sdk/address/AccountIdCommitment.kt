@@ -7,9 +7,9 @@ import org.hyperledger.iroha.sdk.crypto.Blake2b
 // 50 bytes `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
 //
 // TODO(account-id cutover): nothing in the SDK uses these types yet. `AccountAddress` still
-// encodes the embedded-controller layout; the coordinated cutover (native bridge ABI 34) moves
-// account IDs to [AccountIdBytes] and replaces the text decoder with the section 2.3 rules
-// (resource bound, numeric sentinel readings).
+// encodes the embedded-controller layout, with its greedy numeric sentinel and no resource bound;
+// the coordinated cutover (native bridge ABI 34) moves account IDs to [AccountIdBytes] and folds
+// this file's section 2.4 text decoder into the single SDK codec.
 
 private const val HEADER_SINGLE_KEY = 0x04
 private const val HEADER_MULTISIG = 0x0C
@@ -22,6 +22,14 @@ private const val MULTISIG_TAG = 0x01
 private const val MAX_KEY_LENGTH = 0xFFFF
 private const val MAX_U16 = 0xFFFF
 private const val HEX_DIGITS = "0123456789abcdef"
+private const val I105_BASE = 105
+private const val I105_CHECKSUM_SYMBOLS = 6
+private const val NUMERIC_SENTINEL_PREFIX = "n"
+private const val MAX_NUMERIC_SENTINEL_DIGITS = 5
+
+// The longest payload of an ID literal: 60 digits of a protocol ID and the checksum.
+private const val LONGEST_ID_PAYLOAD_SYMBOLS = 60 + I105_CHECKSUM_SYMBOLS
+private val NAMED_SENTINELS = listOf("sora" to 0x02F1, "test" to 0x0171, "dev" to 0x0000)
 
 /** The class an account ID header names (spec section 2.2). */
 enum class AccountIdClass(
@@ -99,6 +107,12 @@ object AccountIdCommitment {
 
     /** Version of the multisig policy payload. */
     const val MULTISIG_POLICY_VERSION = 1
+
+    /**
+     * The most symbols (Unicode code points) an I105 payload, the text after its sentinel, may
+     * have (section 2.4).
+     */
+    const val MAX_I105_PAYLOAD_SYMBOLS = 16_384
 
     private val personalization = "iroha:acct:id:v1".toByteArray(Charsets.US_ASCII)
 
@@ -372,28 +386,40 @@ class AccountIdBytes private constructor(private val id: ByteArray) : Comparable
         }
 
         /**
-         * Parses an I105 literal with the SDK's existing I105 decoder, then the bytes (section
-         * 2.3), and requires the literal to be the canonical spelling of the ID. With
-         * [expectedDiscriminant], a literal of another chain is refused with
-         * `ERR_UNEXPECTED_NETWORK_PREFIX`. Text errors carry the existing decoder's codes.
+         * Parses an I105 literal under the chain sentinel it carries (section 2.4) and returns the
+         * chain discriminant and the ID. A numeric sentinel (`n<decimal>`) is read with each
+         * canonical sentinel of one to five digits. Every reading whose payload is no longer than
+         * an ID literal's (66 symbols) is converted to bytes; of the longer readings only the
+         * first that passes the alphabet and length checks is. Two readings that both give an ID
+         * are refused with `ERR_UNSUPPORTED_ADDRESS_FORMAT`. Symbols are Unicode code points.
+         *
+         * Errors: the text errors of section 2.4 (resource bound, alphabet, length, checksum,
+         * sentinel) or the parser's errors for the decoded bytes. For a numeric sentinel, the
+         * first parser error of a converted reading, else the first reading's text error.
          */
         @JvmStatic
         @Throws(AccountIdCommitmentException::class)
-        fun fromI105(literal: String, expectedDiscriminant: Int?): AccountIdBytes {
-            if (expectedDiscriminant != null) {
-                require(expectedDiscriminant in 0..MAX_U16) { "chain discriminant must be between 0 and 65,535" }
+        fun fromI105(literal: String): I105AccountId = AccountIdI105Text.decode(literal, null)
+
+        /**
+         * Parses an I105 literal that must carry the sentinel of [expectedDiscriminant]. As
+         * [fromI105], except that for a numeric sentinel the reading under [expectedDiscriminant],
+         * when the literal carries it, is the one long reading converted, and its text error is
+         * reported first. A valid literal of another chain is refused with
+         * `ERR_UNEXPECTED_NETWORK_PREFIX`; the prefix is compared only after the literal decodes.
+         */
+        @JvmStatic
+        @Throws(AccountIdCommitmentException::class)
+        fun fromI105ForDiscriminant(literal: String, expectedDiscriminant: Int): AccountIdBytes {
+            require(expectedDiscriminant in 0..MAX_U16) { "chain discriminant must be between 0 and 65,535" }
+            val decoded = AccountIdI105Text.decode(literal, expectedDiscriminant)
+            if (decoded.discriminant != expectedDiscriminant) {
+                throw refusal(
+                    "ERR_UNEXPECTED_NETWORK_PREFIX",
+                    "expected chain discriminant $expectedDiscriminant, found ${decoded.discriminant}",
+                )
             }
-            val decoded = try {
-                decodeI105(literal, expectedDiscriminant)
-            } catch (failure: AccountAddressException) {
-                throw AccountIdCommitmentException(failure.codeValue, failure.message ?: failure.codeValue)
-            }
-            val parsed = parse(decoded)
-            val discriminant = AccountAddress.detectI105Discriminant(literal)
-            if (discriminant == null || parsed.toI105(discriminant) != literal) {
-                throw refusal("ERR_UNSUPPORTED_ADDRESS_FORMAT", "account ID literals must use canonical I105 form")
-            }
-            return parsed
+            return decoded.id
         }
 
         private fun assemble(accountClass: AccountIdClass, curve: Int, preimage: ByteArray): AccountIdBytes {
@@ -428,4 +454,229 @@ class AccountIdBytes private constructor(private val id: ByteArray) : Comparable
 
         private fun refusal(code: String, message: String) = AccountIdCommitmentException(code, message)
     }
+}
+
+/** An account ID and the chain discriminant its I105 literal's sentinel names. */
+class I105AccountId internal constructor(
+    /** The chain discriminant, 0 to 65,535. */
+    @JvmField val discriminant: Int,
+    /** The ID. */
+    @JvmField val id: AccountIdBytes,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is I105AccountId && other.discriminant == discriminant && other.id == id
+
+    override fun hashCode(): Int = discriminant * 31 + id.hashCode()
+
+    override fun toString(): String = "I105AccountId($discriminant, $id)"
+}
+
+/** What one reading of a numeric-sentinel literal gives: its ID, or why none. */
+internal sealed class NumericReading {
+    /** The payload decodes and the parser accepts its bytes. */
+    class Id(val id: AccountIdBytes) : NumericReading()
+
+    /** The payload decodes, and the parser refuses its bytes. */
+    class Refused(val error: AccountIdCommitmentException) : NumericReading()
+
+    /** The payload does not decode. */
+    class Undecodable(val error: AccountIdCommitmentException) : NumericReading()
+
+    /** A payload longer than any ID literal's that was not converted. */
+    object Unread : NumericReading()
+}
+
+/** One reading of a numeric-sentinel literal: the sentinel's discriminant and what it gives. */
+internal class NumericCandidate(val discriminant: Int, val reading: NumericReading)
+
+/** The section 2.4 I105 text decoder of [AccountIdBytes], after the Rust reference. */
+internal object AccountIdI105Text {
+    private class Sentinel(val discriminant: Int, val payload: String)
+
+    private class PayloadCheck(val symbols: Int, val error: AccountIdCommitmentException?)
+
+    /** Decodes [literal]. For a numeric sentinel, [expected] selects the reading converted first. */
+    fun decode(literal: String, expected: Int?): I105AccountId {
+        for ((name, discriminant) in NAMED_SENTINELS) {
+            if (literal.startsWith(name)) {
+                return I105AccountId(discriminant, AccountIdBytes.parse(decodePayload(literal.substring(name.length))))
+            }
+        }
+        if (!literal.startsWith(NUMERIC_SENTINEL_PREFIX)) {
+            throw refusal("ERR_MISSING_I105_SENTINEL", "I105 literal has no sentinel")
+        }
+        return decodeNumeric(literal.substring(NUMERIC_SENTINEL_PREFIX.length), expected)
+    }
+
+    /**
+     * The checks that need no base conversion, in order: the resource bound, the alphabet and
+     * the minimum length. Returns the symbol count.
+     */
+    fun checkPayload(payload: String): Int {
+        val symbols = payload.codePointCount(0, payload.length)
+        if (symbols > AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS) {
+            throw refusal(
+                "ERR_DECODE_RESOURCE_LIMIT",
+                "I105 payload has $symbols symbols, more than ${AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS}",
+            )
+        }
+        forEachSymbol(payload) { symbol ->
+            if (lookupI105Digit(symbol) == null) throw refusal("ERR_INVALID_I105_CHAR", "invalid I105 symbol: $symbol")
+        }
+        if (symbols <= I105_CHECKSUM_SYMBOLS) throw refusal("ERR_I105_TOO_SHORT", "I105 literal is too short")
+        return symbols
+    }
+
+    /** Bytes of an I105 payload (digits, then checksum) whose checksum matches; not yet parsed. */
+    fun decodePayload(payload: String): ByteArray {
+        val symbols = checkPayload(payload)
+        val digits = IntArray(symbols)
+        var position = 0
+        forEachSymbol(payload) { symbol -> digits[position++] = checkNotNull(lookupI105Digit(symbol)) }
+        val body = symbols - I105_CHECKSUM_SYMBOLS
+        val bytes = bytesOfBase105(digits.copyOf(body))
+        val checksum = i105ChecksumDigits(bytes)
+        if (!checksum.contentEquals(digits.copyOfRange(body, symbols))) {
+            throw refusal("ERR_CHECKSUM_MISMATCH", "I105 checksum mismatch")
+        }
+        return bytes
+    }
+
+    /**
+     * Reads [rest], the text after `n`, under each canonical sentinel of one to five digits
+     * (shortest first, so longest payload first) and resolves the readings. The resource bound is
+     * checked on every reading before any conversion. Each payload no longer than an ID literal's
+     * is converted. Of the longer ones only one is: the reading under [expected] when there is
+     * one, otherwise the first that passes the alphabet and length checks.
+     */
+    private fun decodeNumeric(rest: String, expected: Int?): I105AccountId {
+        val candidates = (1..MAX_NUMERIC_SENTINEL_DIGITS).map { numericSentinel(rest, it) }
+        val checks = candidates.map { candidate ->
+            candidate?.let {
+                try {
+                    PayloadCheck(checkPayload(it.payload), null)
+                } catch (error: AccountIdCommitmentException) {
+                    PayloadCheck(0, error)
+                }
+            }
+        }
+        checks.forEach { check ->
+            val error = check?.error
+            if (error != null && error.code == "ERR_DECODE_RESOURCE_LIMIT") throw error
+        }
+        val long = { index: Int ->
+            val check = checks[index]
+            check != null && check.error == null && check.symbols > LONGEST_ID_PAYLOAD_SYMBOLS
+        }
+        val preferred = candidates.indices.firstOrNull { index ->
+            expected != null && candidates[index]?.discriminant == expected
+        }
+        val convertedLong = preferred?.takeIf(long) ?: candidates.indices.firstOrNull(long)
+        val readings = candidates.mapIndexed { index, candidate ->
+            if (candidate == null) return@mapIndexed null
+            val error = checkNotNull(checks[index]).error
+            val reading = when {
+                error != null -> NumericReading.Undecodable(error)
+                long(index) && index != convertedLong -> NumericReading.Unread
+                else -> read(candidate.payload)
+            }
+            NumericCandidate(candidate.discriminant, reading)
+        }
+        return resolveNumericReadings(readings, expected)
+    }
+
+    private fun read(payload: String): NumericReading {
+        val bytes = try {
+            decodePayload(payload)
+        } catch (error: AccountIdCommitmentException) {
+            return NumericReading.Undecodable(error)
+        }
+        return try {
+            NumericReading.Id(AccountIdBytes.parse(bytes))
+        } catch (error: AccountIdCommitmentException) {
+            NumericReading.Refused(error)
+        }
+    }
+
+    /**
+     * The result of a numeric-sentinel literal's readings, shortest sentinel first: its one ID;
+     * two IDs are ambiguous; otherwise the text error of the reading under [expected], the first
+     * parser error, the first text error.
+     */
+    fun resolveNumericReadings(readings: List<NumericCandidate?>, expected: Int?): I105AccountId {
+        val present = readings.filterNotNull()
+        var decoded: I105AccountId? = null
+        for (entry in present) {
+            val reading = entry.reading
+            if (reading is NumericReading.Id) {
+                if (decoded != null) {
+                    throw refusal("ERR_UNSUPPORTED_ADDRESS_FORMAT", "I105 literal reads as an ID under two sentinels")
+                }
+                decoded = I105AccountId(entry.discriminant, reading.id)
+            }
+        }
+        if (decoded != null) return decoded
+        val preferred = present.firstOrNull { expected != null && it.discriminant == expected }?.reading
+        if (preferred is NumericReading.Undecodable) throw preferred.error
+        present.firstNotNullOfOrNull { (it.reading as? NumericReading.Refused)?.error }?.let { throw it }
+        present.firstNotNullOfOrNull { (it.reading as? NumericReading.Undecodable)?.error }?.let { throw it }
+        throw refusal("ERR_MISSING_I105_SENTINEL", "I105 literal has no sentinel")
+    }
+
+    /**
+     * Bytes of base-105 [digits], with one zero byte per leading zero digit. The number is kept
+     * in little-endian 32-bit limbs, as the Rust reference keeps it; each digit adds at most 6.72
+     * bits, so a quarter of a limb per digit suffices.
+     */
+    fun bytesOfBase105(digits: IntArray): ByteArray {
+        var zeros = 0
+        while (zeros < digits.size && digits[zeros] == 0) zeros++
+        val limbs = IntArray((digits.size - zeros) / 4 + 1)
+        var used = 0
+        for (position in zeros until digits.size) {
+            var carry = digits[position].toLong()
+            for (limb in 0 until used) {
+                val value = (limbs[limb].toLong() and 0xFFFF_FFFFL) * I105_BASE + carry
+                limbs[limb] = value.toInt()
+                carry = value ushr 32
+            }
+            if (carry != 0L) limbs[used++] = carry.toInt()
+        }
+        val out = ByteArrayOutputStream(zeros + 4 * used)
+        repeat(zeros) { out.write(0) }
+        var leading = true
+        for (limb in used - 1 downTo 0) {
+            for (shift in intArrayOf(24, 16, 8, 0)) {
+                val byte = (limbs[limb] ushr shift) and 0xFF
+                if (leading && byte == 0) continue
+                leading = false
+                out.write(byte)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** A canonical numeric sentinel of [digits] decimal digits at the start of [rest]. */
+    private fun numericSentinel(rest: String, digits: Int): Sentinel? {
+        if (rest.length < digits || (0 until digits).any { rest[it] !in '0'..'9' }) return null
+        val text = rest.substring(0, digits)
+        val discriminant = text.toInt()
+        // A leading zero, or a named chain spelled as a number, is not canonical.
+        if (discriminant > MAX_U16 || sentinelOf(discriminant) != NUMERIC_SENTINEL_PREFIX + text) return null
+        return Sentinel(discriminant, rest.substring(digits))
+    }
+
+    private fun sentinelOf(discriminant: Int): String =
+        NAMED_SENTINELS.firstOrNull { it.second == discriminant }?.first ?: "$NUMERIC_SENTINEL_PREFIX$discriminant"
+
+    private inline fun forEachSymbol(payload: String, action: (String) -> Unit) {
+        var index = 0
+        while (index < payload.length) {
+            val codePoint = payload.codePointAt(index)
+            action(String(Character.toChars(codePoint)))
+            index += Character.charCount(codePoint)
+        }
+    }
+
+    private fun refusal(code: String, message: String) = AccountIdCommitmentException(code, message)
 }

@@ -35,7 +35,7 @@ private val IROHA_POEM_KANA_HALFWIDTH = arrayOf(
 private val I105_ALPHABET = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
 
 
-private fun lookupI105Digit(symbol: String): Int? {
+internal fun lookupI105Digit(symbol: String): Int? {
     val canonicalIndex = I105_ALPHABET.indexOf(symbol)
     if (canonicalIndex >= 0) {
         return canonicalIndex
@@ -718,7 +718,7 @@ internal fun encodeI105(prefix: Int, canonical: ByteArray): String {
 }
 
 @Throws(AccountAddressException::class)
-internal fun decodeI105(encoded: String, expectedDiscriminant: Int?): ByteArray {
+private fun decodeI105(encoded: String, expectedDiscriminant: Int?): ByteArray {
     val parsed = parseI105SentinelAndPayload(encoded)
         ?: throw AccountAddressException(
             AccountAddressErrorCode.MISSING_I105_SENTINEL,
@@ -816,7 +816,7 @@ private fun asciiDigit(character: Char): Char? = when (character) {
     else -> null
 }
 
-private fun i105ChecksumDigits(canonical: ByteArray): IntArray = bech32mChecksum(canonical)
+internal fun i105ChecksumDigits(canonical: ByteArray): IntArray = bech32mChecksum(canonical)
 
 private fun convertToBase32(data: ByteArray): IntArray {
     var acc = 0

@@ -99,8 +99,10 @@ class AccountIdCommitmentVectorsTest {
                 literal as String
                 val discriminant = (discriminants[sentinel] as Long).toInt()
                 assertEquals(literal, id.toI105(discriminant), "$caseId $sentinel")
-                assertEquals(id, AccountIdBytes.fromI105(literal, discriminant), "$caseId $sentinel")
-                assertEquals(id, AccountIdBytes.fromI105(literal, null), "$caseId $sentinel")
+                assertEquals(id, AccountIdBytes.fromI105ForDiscriminant(literal, discriminant), "$caseId $sentinel")
+                val decoded = AccountIdBytes.fromI105(literal)
+                assertEquals(discriminant, decoded.discriminant, "$caseId $sentinel")
+                assertEquals(id, decoded.id, "$caseId $sentinel")
                 assertEquals(case["i105_chars"], literal.codePointCount(0, literal.length).toLong(), caseId)
                 assertEquals(case["i105_utf8_bytes"], literal.toByteArray(Charsets.UTF_8).size.toLong(), caseId)
             }
@@ -140,28 +142,22 @@ class AccountIdCommitmentVectorsTest {
                         val expected = map(case["parsed"])
                         assertEquals(expected["class"], className(parsed.accountClass), caseId)
                         assertEquals((expected["curve_id"] as Long).toInt(), parsed.curveId, caseId)
-                        assertWitnessDoesNotBind(case["admission"] as Map<*, *>?, parsed)
                     } else {
+                        assertEquals("error", case["outcome"], caseId)
                         assertCode(case) { AccountIdBytes.parse(input) }
                     }
                     checked.add(caseId)
                 }
                 "i105" -> {
                     val discriminant = (case["chain_discriminant"] as Long).toInt()
-                    assertCode(case) { AccountIdBytes.fromI105(case["input"] as String, discriminant) }
+                    assertCode(case) { AccountIdBytes.fromI105ForDiscriminant(case["input"] as String, discriminant) }
                     checked.add(caseId)
                 }
                 "hex" -> {
                     assertCode(case) { AccountIdBytes.fromCanonicalHex(case["input"] as String) }
                     checked.add(caseId)
                 }
-                "admission" -> {
-                    // Admission steps (W1 to W4) belong to the node. The SDK's share is that the
-                    // ID it computes from a mismatching witness never equals the authority.
-                    if (case["expected_error"] == "AuthorityWitnessMismatch") {
-                        assertWitnessDoesNotBind(case, AccountIdBytes.parse(authorityBytes(case)))
-                    }
-                }
+                "admission" -> Unit
                 else -> error("unknown layer in $caseId")
             }
         }
@@ -195,20 +191,208 @@ class AccountIdCommitmentVectorsTest {
         assertEquals("ERR_INVALID_LENGTH", hexCode("0x0401"))
     }
 
+    /**
+     * Section 5.3 steps without a transaction, as the Rust vector test checks them: W1 (the
+     * authority's class), W2 (the witness class), W3 (the witness commitment) and W4 (the binding).
+     * W2b (N18, N19) is the node's multisig bundle check on a signed transaction; here only its
+     * precondition is checked, that the witness itself binds to the authority.
+     */
     @Test
-    fun `text decoder refuses another chain and non-canonical spellings`() {
-        val v1 = positives.single { it["case_id"] == "V1" }
-        val sora = map(v1["i105"])["sora"] as String
-        val test = (discriminants["test"] as Long).toInt()
+    fun `admission vectors refuse their witness binding`() {
+        val steps = mutableMapOf<String, String>()
+        for (case in negatives) {
+            val caseId = case["case_id"] as String
+            val admission = if (case["layer"] == "admission") case else case["admission"] as Map<*, *>? ?: continue
+            val authority = AccountIdBytes.parse(authorityBytes(admission))
+            val witness = map(admission["witness"])
+            val step = admission["expected_step"] as String
+            steps[caseId] = step
+            when (step) {
+                "W1" -> assertEquals(AccountIdClass.PROTOCOL, authority.accountClass, caseId)
+                "W2" -> assertNotEquals(witnessClass(witness), authority.accountClass, caseId)
+                "W3" -> {
+                    val failure = assertFailsWith<IllegalArgumentException>(caseId) { witnessId(witness) }
+                    assertEquals("multisig members are not in canonical order or repeat a key", failure.message, caseId)
+                    val forbidden = admission["forbidden_id_hex"] as String
+                    assertTrue(positives.none { it["id_hex"] == forbidden }, caseId)
+                }
+                "W4" -> {
+                    assertEquals(witnessClass(witness), authority.accountClass, caseId)
+                    assertNotEquals(authority, witnessId(witness), caseId)
+                }
+                "W2b" -> assertEquals(authority, witnessId(witness), caseId)
+                else -> error("unknown step in $caseId")
+            }
+        }
         assertEquals(
-            "ERR_UNEXPECTED_NETWORK_PREFIX",
-            assertFailsWith<AccountIdCommitmentException> { AccountIdBytes.fromI105(sora, test) }.code,
+            mapOf(
+                "N13" to "W4", "N14" to "W4", "N15" to "W3", "N16" to "W1", "N17" to "W2",
+                "N18" to "W2b", "N19" to "W2b", "N20" to "W4",
+            ),
+            steps,
         )
-        assertEquals(
-            "ERR_MISSING_I105_SENTINEL",
-            assertFailsWith<AccountIdCommitmentException> { AccountIdBytes.fromI105("x" + sora, null) }.code,
+    }
+
+    @Test
+    fun `sentinels round-trip and another chain is refused after decoding`() {
+        val id = AccountIdBytes.parse(hex(positive("V1")["id_hex"]))
+        val protocol = AccountIdBytes.parse(hex(positive("V7")["id_hex"]))
+        val sora = id.toI105(discriminant("sora"))
+        assertEquals("ERR_UNEXPECTED_NETWORK_PREFIX", code { AccountIdBytes.fromI105ForDiscriminant(sora, discriminant("test")) })
+        assertTrue(id.toI105(0).startsWith("devQ"))
+        assertEquals(I105AccountId(0, id), AccountIdBytes.fromI105(id.toI105(0)))
+        for (discriminant in listOf(42, 421, 7, 65_535)) {
+            for (account in listOf(id, protocol)) {
+                val literal = account.toI105(discriminant)
+                assertTrue(literal.startsWith("n$discriminant"), literal)
+                assertEquals(I105AccountId(discriminant, account), AccountIdBytes.fromI105(literal), literal)
+                assertEquals(account, AccountIdBytes.fromI105ForDiscriminant(literal, discriminant), literal)
+            }
+            // A protocol ID's first base-105 digit is 1, spelled "2": its payload starts with a
+            // digit, which a greedy reading of the sentinel would take as one more sentinel digit.
+            assertEquals('2', protocol.toI105(discriminant)["n$discriminant".length])
+        }
+        assertEquals("ERR_UNEXPECTED_NETWORK_PREFIX", code { AccountIdBytes.fromI105ForDiscriminant(id.toI105(421), 42) })
+        val test = map(positive("V1")["i105"])["test"] as String
+        val corrupted = test.dropLast(1) + (if (test.endsWith("2")) "3" else "2")
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105ForDiscriminant(corrupted, discriminant("sora")) })
+        assertFailsWith<IllegalArgumentException> { id.toI105(0x10000) }
+        assertFailsWith<IllegalArgumentException> { AccountIdBytes.fromI105ForDiscriminant(sora, 0x10000) }
+    }
+
+    @Test
+    fun `text errors follow section 2_4`() {
+        val sora = map(positive("V1")["i105"])["sora"] as String
+        fun decode(literal: String) = code { AccountIdBytes.fromI105(literal) }
+        assertEquals("ERR_MISSING_I105_SENTINEL", decode(sora.substring(4)))
+        assertEquals("ERR_MISSING_I105_SENTINEL", decode("x$sora"))
+        assertEquals("ERR_I105_TOO_SHORT", decode("sora"))
+        assertEquals("ERR_I105_TOO_SHORT", decode("soraQ"))
+        // A numeric spelling with a leading zero is no sentinel.
+        assertEquals("ERR_MISSING_I105_SENTINEL", decode(sora.replaceFirst("sora", "n0753")))
+        assertEquals("ERR_INVALID_I105_CHAR", decode(sora.dropLast(1) + "0"))
+        val bound = AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", decode("sora" + "2".repeat(bound + 1)))
+        // The bound is checked before the alphabet.
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", decode("sora" + "0".repeat(bound + 1)))
+    }
+
+    @Test
+    fun `the resource bound is inclusive and counted in code points`() {
+        val bound = AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS
+        assertEquals(16_384, bound)
+        fun decode(literal: String) = code { AccountIdBytes.fromI105(literal) }
+        assertEquals("ERR_CHECKSUM_MISMATCH", decode("sora" + "2".repeat(bound)))
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", decode("sora" + "2".repeat(bound + 1)))
+        // Code points, not UTF-8 bytes: 6,000 kana are 18,000 bytes.
+        assertEquals("ERR_CHECKSUM_MISMATCH", decode("sora" + "ｲ".repeat(6_000)))
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", decode("sora" + "ｲ".repeat(bound + 1)))
+        // Code points, not UTF-16 units: a symbol outside the basic multilingual plane is one.
+        assertEquals("ERR_INVALID_I105_CHAR", decode("sora" + "2".repeat(bound - 1) + "\uD83D\uDE00"))
+    }
+
+    @Test
+    fun `numeric sentinels meet the resource bound before any conversion`() {
+        // In "n42..." the reading n4 has the longest payload, one symbol more than n42.
+        val bound = AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS
+        val over = "n42" + "2".repeat(bound)
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", code { AccountIdBytes.fromI105ForDiscriminant(over, 42) })
+        assertEquals("ERR_DECODE_RESOURCE_LIMIT", code { AccountIdBytes.fromI105(over) })
+        val atBound = "n42" + "2".repeat(bound - 1)
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105(atBound) })
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105ForDiscriminant(atBound, 42) })
+    }
+
+    @Test
+    fun `one long reading is converted, the expected one, else the first`() {
+        // The payload after n42 is a valid checksum over 60 bytes with the retired header 0x02;
+        // the readings n4, n429 and n4294 fail their checksum. Every reading is long, so which
+        // one is converted decides the error.
+        val literal = "n4294YGqhuﾀｿybｹｴjTﾍｹﾒﾂﾀbﾒｾﾛRVｹｷｺ1VﾂNｱC2AEｻpgPRﾀﾗfYvｵ7oﾍｶxｺｹﾆｷWｻDYGKhNBﾙﾉkpPQ9SQW"
+        assertEquals(77, literal.codePointCount(0, literal.length) - 3)
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105(literal) })
+        assertEquals("ERR_INVALID_NORM_VERSION", code { AccountIdBytes.fromI105ForDiscriminant(literal, 42) })
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105ForDiscriminant(literal, 4) })
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105ForDiscriminant(literal, 7) })
+    }
+
+    @Test
+    fun `a numeric retired literal reports its normalization version`() {
+        // N7 under the sentinel n123: n1 and n12 fail their checksum, n123 decodes to the retired
+        // header byte. The expected reading's text error comes first, then parser errors.
+        val retired = negative("N7")["input"] as String
+        assertTrue(retired.startsWith("sora"))
+        val respelled = retired.replaceFirst("sora", "n123")
+        assertEquals("ERR_INVALID_NORM_VERSION", code { AccountIdBytes.fromI105(respelled) })
+        assertEquals("ERR_INVALID_NORM_VERSION", code { AccountIdBytes.fromI105ForDiscriminant(respelled, 123) })
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105ForDiscriminant(respelled, 1) })
+        // n753 spells the named chain sora as a number, so it is no reading.
+        assertEquals("ERR_CHECKSUM_MISMATCH", code { AccountIdBytes.fromI105(retired.replaceFirst("sora", "n753")) })
+    }
+
+    @Test
+    fun `two IDs under two sentinels are ambiguous`() {
+        val single = AccountIdBytes.parse(hex(positive("V1")["id_hex"]))
+        val protocol = AccountIdBytes.parse(hex(positive("V7")["id_hex"]))
+        val both = listOf(
+            NumericCandidate(4, NumericReading.Id(protocol)),
+            NumericCandidate(42, NumericReading.Id(single)),
+            null, null, null,
         )
-        assertFailsWith<IllegalArgumentException> { AccountIdBytes.parse(hex(v1["id_hex"])).toI105(0x10000) }
+        for (expected in listOf(null, 4, 42)) {
+            assertEquals("ERR_UNSUPPORTED_ADDRESS_FORMAT", code { AccountIdI105Text.resolveNumericReadings(both, expected) })
+        }
+        val one = listOf(
+            NumericCandidate(4, NumericReading.Undecodable(refusal("ERR_CHECKSUM_MISMATCH"))),
+            NumericCandidate(42, NumericReading.Id(single)),
+            null, null, null,
+        )
+        assertEquals(I105AccountId(42, single), AccountIdI105Text.resolveNumericReadings(one, 4))
+    }
+
+    @Test
+    fun `numeric errors prefer the expected reading, then parser errors`() {
+        val readings = listOf(
+            NumericCandidate(4, NumericReading.Undecodable(refusal("ERR_CHECKSUM_MISMATCH"))),
+            NumericCandidate(42, NumericReading.Refused(refusal("ERR_INVALID_NORM_VERSION"))),
+            NumericCandidate(422, NumericReading.Unread),
+            NumericCandidate(4222, NumericReading.Undecodable(refusal("ERR_INVALID_I105_CHAR"))),
+            null,
+        )
+        fun resolved(list: List<NumericCandidate?>, expected: Int?) =
+            code { AccountIdI105Text.resolveNumericReadings(list, expected) }
+        for (expected in listOf(null, 42, 422)) {
+            assertEquals("ERR_INVALID_NORM_VERSION", resolved(readings, expected))
+        }
+        assertEquals("ERR_INVALID_I105_CHAR", resolved(readings, 4222))
+        assertEquals("ERR_CHECKSUM_MISMATCH", resolved(listOf(readings[0], readings[3], null, null, null), null))
+        assertEquals("ERR_MISSING_I105_SENTINEL", resolved(listOf(null, null, null, null, null), null))
+    }
+
+    @Test
+    fun `no literal reads as an ID under two sentinels`() {
+        // The 66-symbol reading must be a protocol ID, whose first digit is 1; the 65-symbol
+        // reading is its other 59 digits, whose header byte is 0x02 or 0x03, which no class has.
+        for (digest in listOf(0x00, 0xFF)) {
+            val bytes = byteArrayOf(AccountIdClass.PROTOCOL.header.toByte(), 0) + ByteArray(48) { digest.toByte() }
+            val literal = AccountIdBytes.parse(bytes).toI105(42)
+            val digits = literal.substring(3).map { checkNotNull(lookupI105Digit(it.toString())) }.dropLast(6)
+            assertEquals(60, digits.size)
+            assertEquals(1, digits.first())
+            assertContentEquals(bytes, AccountIdI105Text.bytesOfBase105(digits.toIntArray()))
+            val rest = AccountIdI105Text.bytesOfBase105(digits.drop(1).toIntArray())
+            assertEquals(50, rest.size)
+            assertTrue(rest[0].toInt() == 0x02 || rest[0].toInt() == 0x03)
+            assertFailsWith<AccountIdCommitmentException> { AccountIdBytes.parse(rest) }
+        }
+    }
+
+    @Test
+    fun `base-105 conversion keeps leading zero bytes`() {
+        assertContentEquals(ByteArray(3), AccountIdI105Text.bytesOfBase105(IntArray(3)))
+        assertContentEquals(byteArrayOf(0, 0, 1), AccountIdI105Text.bytesOfBase105(intArrayOf(0, 0, 1)))
+        assertContentEquals(byteArrayOf(0, 0x69), AccountIdI105Text.bytesOfBase105(intArrayOf(0, 1, 0)))
+        assertContentEquals(ByteArray(0), AccountIdI105Text.bytesOfBase105(IntArray(0)))
     }
 
     @Test
@@ -224,25 +408,47 @@ class AccountIdCommitmentVectorsTest {
         assertContentEquals(hex(positives.first()["id_hex"]), id.bytes)
     }
 
-    private fun assertWitnessDoesNotBind(admission: Map<*, *>?, authority: AccountIdBytes) {
-        if (admission == null) return
-        val witness = map(admission["witness"])
-        val computed = when (witness["kind"]) {
-            "single" -> {
-                val (algorithm, key) = witness["key_from"]?.let { from ->
-                    val controller = map(positives.single { it["case_id"] == from }["controller"])
-                    controller["algorithm"] as String to hex(controller["public_key_hex"])
-                } ?: (witness["algorithm"] as String to hex(witness["public_key_hex"]))
-                AccountIdBytes.singleKey(algorithm, key)
+    /** The ID a witness commits to; throws the input error of a malformed witness. */
+    private fun witnessId(witness: Map<*, *>): AccountIdBytes = when (witness["kind"]) {
+        "single" -> {
+            val from = witness["key_from"] as String?
+            if (from != null) {
+                val controller = map(positive(from)["controller"])
+                AccountIdBytes.singleKey(controller["algorithm"] as String, hex(controller["public_key_hex"]))
+            } else {
+                AccountIdBytes.singleKey(witness["algorithm"] as String, hex(witness["public_key_hex"]))
             }
-            "multisig" -> {
-                val controller = map(positives.single { it["case_id"] == witness["members_from"] }["controller"])
-                AccountIdBytes.multisig(1, (controller["threshold"] as Long).toInt(), membersOf(controller))
-            }
-            else -> error("unknown witness kind")
         }
-        assertNotEquals(authority, computed, admission["case_id"] as String)
+        "multisig" -> {
+            val controller = map(positive(witness["members_from"] as String)["controller"])
+            val canonical = membersOf(controller)
+            val order = witness["member_order"]?.let { list<String>(it) }
+            val members = order?.map { name -> canonical.single { it.algorithm == name } } ?: canonical
+            AccountIdBytes.multisig(
+                (controller["version"] as Long).toInt(),
+                (controller["threshold"] as Long).toInt(),
+                members,
+            )
+        }
+        else -> error("unknown witness kind")
     }
+
+    private fun witnessClass(witness: Map<*, *>): AccountIdClass = when (witness["kind"]) {
+        "single" -> AccountIdClass.SINGLE_KEY
+        "multisig" -> AccountIdClass.MULTISIG
+        else -> error("unknown witness kind")
+    }
+
+    private fun positive(caseId: String): Map<*, *> = positives.single { it["case_id"] == caseId }
+
+    private fun negative(caseId: String): Map<*, *> = negatives.single { it["case_id"] == caseId }
+
+    private fun discriminant(sentinel: String): Int = (discriminants[sentinel] as Long).toInt()
+
+    /** The `ERR_*` code [block] throws. */
+    private fun code(block: () -> Unit): String = assertFailsWith<AccountIdCommitmentException> { block() }.code
+
+    private fun refusal(code: String) = AccountIdCommitmentException(code, code)
 
     private fun authorityBytes(case: Map<*, *>): ByteArray {
         val authority = case["authority"]
