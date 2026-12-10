@@ -181,20 +181,20 @@ mod tests {
         let s = Scalar::from(17_u8);
         let h = Scalar::from(23_u8);
         for n in [9_u8, 11, 9] {
-            let a = ED25519_BASEPOINT_POINT * Scalar::from(n);
-            let k = a.compress().to_bytes();
-            let r = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a, &s)
+            let point = ED25519_BASEPOINT_POINT * Scalar::from(n);
+            let key = point.compress().to_bytes();
+            let r_bytes = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-point, &s)
                 .compress()
                 .to_bytes();
             for _ in 0..WARMUP {
-                assert!(!matches(&k, &a, &h, &(s + Scalar::ONE), &r));
+                assert!(!matches(&key, &point, &h, &(s + Scalar::ONE), &r_bytes));
             }
-            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_none_or(|v| v.0 != k)));
+            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_none_or(|v| v.0 != key)));
             for _ in 0..WARMUP + 2 {
-                assert!(!matches(&k, &a, &h, &(s + Scalar::ONE), &r));
-                assert!(matches(&k, &a, &h, &s, &r));
+                assert!(!matches(&key, &point, &h, &(s + Scalar::ONE), &r_bytes));
+                assert!(matches(&key, &point, &h, &s, &r_bytes));
             }
-            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_some_and(|v| v.0 == k)));
+            REPEATED.with_borrow(|c| assert!(c.hot.as_ref().is_some_and(|v| v.0 == key)));
         }
     }
 }
