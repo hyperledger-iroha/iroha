@@ -75,6 +75,10 @@ pub mod aggregate_checkpoint;
 /// Opaque authenticated local DKG secret checkpoints; no public plaintext codec.
 pub mod checkpoint;
 
+#[cfg(feature = "pqc")]
+/// Beacon seat secrets derived from a custody root and the certified session.
+pub mod custody;
+
 mod proof_msm;
 
 /// Version of the fixed threshold-BLS transcript profile.
@@ -241,6 +245,9 @@ pub enum ThresholdBlsError {
     /// Repeated random bytes did not produce a nonzero field scalar.
     #[error("adaptive threshold-BLS CSPRNG returned inert scalar material")]
     InertRandomness,
+    /// A beacon custody root, session encoding or derived value was refused.
+    #[error("beacon custody derivation refused its input or produced inert material")]
+    CustodyDerivation,
 }
 
 /// Immutable bindings for one beacon or TLE threshold-BLS session.
@@ -937,6 +944,26 @@ impl<P: ThresholdBlsPurpose> DasRenDealerSecret<P> {
         coefficients: DasRenSecretCoefficientsV1,
         rng: &mut R,
     ) -> Result<(Self, ValidatedDealerCommitment<P>), ThresholdBlsError> {
+        Self::from_coefficients_with_nonce(parameters, dealer_index, coefficients, |_, _| {
+            random_nonzero_scalar_bytes(rng).map(Zeroizing::new)
+        })
+    }
+
+    /// Import coefficients with the constant-term proof nonce supplied by
+    /// `nonce`, which sees the published commitments and the secret constant.
+    /// Every check of [`Self::from_coefficients_with_rng`] applies unchanged.
+    fn from_coefficients_with_nonce<F>(
+        parameters: &AdaptiveThresholdBlsParameters<P>,
+        dealer_index: u16,
+        coefficients: DasRenSecretCoefficientsV1,
+        nonce: F,
+    ) -> Result<(Self, ValidatedDealerCommitment<P>), ThresholdBlsError>
+    where
+        F: FnOnce(
+            &[[u8; THRESHOLD_BLS_PUBLIC_KEY_BYTES]],
+            &[u8; 32],
+        ) -> Result<Zeroizing<[u8; 32]>, ThresholdBlsError>,
+    {
         validate_participant_index(parameters.session(), dealer_index)?;
         if coefficients.len() != usize::from(parameters.session().threshold()) {
             return Err(ThresholdBlsError::InvalidCoefficientCommitment);
@@ -968,8 +995,11 @@ impl<P: ThresholdBlsPurpose> DasRenDealerSecret<P> {
                 .try_push(point.to_affine().to_compressed())
                 .map_err(|_| ThresholdBlsError::InvalidCoefficientCommitment)?;
         }
-        let nonce_bytes = Zeroizing::new(random_nonzero_scalar_bytes(rng)?);
+        let nonce_bytes = nonce(commitment_bytes.as_slice(), &coefficients[0][0])?;
         let nonce = decode_scalar(&nonce_bytes)?;
+        if nonce == Scalar::from(0_u64) {
+            return Err(ThresholdBlsError::InertRandomness);
+        }
         let proof_commitment = (G2Projective::generator() * nonce)
             .to_affine()
             .to_compressed();

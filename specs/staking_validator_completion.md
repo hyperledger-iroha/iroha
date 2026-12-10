@@ -644,6 +644,60 @@ qualified. Exact incumbent-quorum
 transcript finalization, all-seat readiness and boundary activation still need
 their separate authenticated evidence; an all-edge receipt is not activation.
 
+#### Seat custody root
+
+A beacon seat holds one long-term secret besides its consensus key: a 32-byte
+custody root, generated and held by the same external custody and selected by
+that custody for the seat's current period. Every secret of a seat's DKG
+attempt is a function of the root, the 186-byte canonical session encoding `S`
+and the seat index, with
+`L = "iroha.global-threshold-beacon."` and `BEn(x)` the `n`-byte big-endian
+encoding of `x`:
+
+- D1, session key: `K = HKDF-SHA-256(salt L || "custody.v1", root,
+  L || "custody-session.v1" || 00 || S || BE2(seat), 32)`. An all-zero root,
+  another session length and seat zero are refused.
+- `WIDE(K, label, c)` is the first nonzero `Expand(K, label || 00 || c ||
+  BE1(k), 64) mod r` for `k = 0, 1, ...`, the 64 bytes read big-endian.
+- D2, polynomial: `a(i, j) = WIDE(K, L || "custody-coefficient.v1", BE1(i) ||
+  BE1(j))` for the `t` coefficient triples, with the blinders `a(0, 1)` and
+  `a(0, 2)` zero.
+- D3, proof nonce: `WIDE(K, L || "custody-pok-nonce.v1", SHA-256(T) ||
+  BE32(a(0, 0)))`, where `T` is every byte of the dealer proof challenge input
+  before the nonce commitment (domain, protocol version, parameter digest,
+  session bytes, dealer index, commitment count and commitments).
+- D4, receiver key: the X25519 secret is `Expand(K, L || "custody-x25519.v1" ||
+  00, 32)` and the ML-KEM-768 seed `d || z` is `Expand(K, L ||
+  "custody-mlkem768.v1" || 00, 64)`.
+- D5, envelopes: `E = Expand(K, L || "custody-envelope-key.v1" || 00, 32)`;
+  each envelope takes `M = Expand(E, L || "custody-envelope.v1" || 00 ||
+  SHA-256(AAD), 76)`: the ephemeral X25519 secret, the ML-KEM encapsulation
+  randomness and the 12-byte AEAD nonce, in that order. The same share,
+  recipient and associated data always give the same envelope; a later sharing
+  height gives a fresh encryption of the same share.
+
+`soranet_pq::custody` (feature `beacon-custody`, enabled by `iroha_crypto`'s
+`pqc`) holds the root and derives the two ML-KEM inputs internally; no public
+function takes caller-chosen ML-KEM coins. `iroha_crypto::threshold_bls::custody`
+derives D2, D3 and D5, and
+`PreparedLocalGlobalThresholdBeaconDkgSeatV1::generate_derived` generates a seat
+from a root. The known answers in `crates/soranet_pq/src/custody/custody_v1.txt`
+are computed by an independent program (the Makoto data model's
+`ceremony/runtime/vectors/custody_v1.py`, plain Python without either
+implementation's cryptography libraries).
+
+Because a seat generated again from the same root signs the same rows and seals
+the same envelopes, a seat restored from any disk image, including one taken
+before its certified commitment, completes the attempt; the rule that a seat
+never regenerates a polynomial for an attempt holds by construction rather than
+by journal custody. A restore whose root is lost needs a fresh root and aborts
+that attempt, and the next attempt proceeds normally.
+
+The derivation changes no verified byte, format or verdict: rows, envelopes,
+acceptances and transcripts have the same encodings, and no verifier can tell a
+derived secret from a random one. It is not consensus-visible and needs no
+activation height.
+
 The global committee remains exactly `3f + 1`, with `1 <= f <= 10` and exactly
 `q = n - f` equal validator votes. Observers and admitted candidates cannot pad
 quorum. Signed RS16 DA, canonical replay, source-bound evidence and the offline

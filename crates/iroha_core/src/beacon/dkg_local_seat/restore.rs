@@ -96,6 +96,7 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
             recipient_key: self.recipient.finish_restored(),
             dealer_commitment: self.dealer.finish_restored(),
             encryption,
+            envelope: None,
             dealer_secret: Some(dealer_secret),
             outputs: self.outputs,
             workspace: self.workspace,

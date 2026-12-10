@@ -16,6 +16,7 @@ use iroha_crypto::{
         checkpoint::{
             DkgCheckpointBindingV1, DkgCheckpointErrorV1, PreparedDkgSecretsCheckpointV1,
         },
+        custody::{DkgCustodyEnvelopeKeyV1, DkgCustodyRootV1, seal_das_ren_private_share_derived},
         open_das_ren_private_share, seal_das_ren_private_share,
     },
 };
@@ -265,21 +266,62 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
     /// # Errors
     /// Rejects a replaced signer or genuine crypto/entropy failure. No local admission remains.
     pub fn generate(
-        mut self,
+        self,
         signer: &KeyPair,
     ) -> Result<LocalGlobalThresholdBeaconDkgSeatV1, LocalGlobalThresholdBeaconDkgErrorV1> {
         if signer.public_key() != self.recipient.record().validator.public_key() {
             return Err(GlobalThresholdBeaconError::InvalidDkgSession.into());
         }
         let encryption = HybridKeyPair::generate(&mut rand::rngs::SysRng)?;
+        let parameters = adaptive_beacon_parameters(&self.session)?;
+        let (dealer_secret, validated) =
+            DasRenDealerSecret::generate(&parameters, self.seat_index)?;
+        self.sign_generated(signer, encryption, dealer_secret, &validated, None)
+    }
+
+    /// Produce this attempt's private state from the seat's custody root.
+    ///
+    /// The receiver key, the dealer polynomial and its proof nonce, and every
+    /// envelope's randomness are derived from `root`, the session's canonical
+    /// encoding and the seat by the Global beacon custody derivation (D1 to D5,
+    /// `iroha_crypto::threshold_bls::custody`). A process started again from the
+    /// same root and session, from any earlier disk image, therefore signs the
+    /// rows it already published and seals identical envelopes for identical
+    /// associated data. The rows have the formats and checks of [`Self::generate`]:
+    /// no byte another validator verifies and no consensus verdict changes.
+    ///
+    /// # Errors
+    /// Rejects a replaced signer, a session whose canonical encoding is not the
+    /// 186-byte V1 layout, or a refused derivation.
+    pub fn generate_derived(
+        self,
+        signer: &KeyPair,
+        root: &DkgCustodyRootV1,
+    ) -> Result<LocalGlobalThresholdBeaconDkgSeatV1, LocalGlobalThresholdBeaconDkgErrorV1> {
+        if signer.public_key() != self.recipient.record().validator.public_key() {
+            return Err(GlobalThresholdBeaconError::InvalidDkgSession.into());
+        }
+        let custody = root.session(&norito::codec::encode_adaptive(&self.session), self.seat_index)?;
+        let encryption = custody.receiver_key_pair()?;
+        let parameters = adaptive_beacon_parameters(&self.session)?;
+        let (dealer_secret, validated) = custody.dealer(&parameters)?;
+        let envelope = custody.envelope_key()?;
+        self.sign_generated(signer, encryption, dealer_secret, &validated, Some(envelope))
+    }
+
+    fn sign_generated(
+        mut self,
+        signer: &KeyPair,
+        encryption: HybridKeyPair,
+        dealer_secret: DasRenDealerSecret<BeaconPurpose>,
+        validated: &iroha_crypto::threshold_bls::ValidatedDealerCommitment<BeaconPurpose>,
+        envelope: Option<DkgCustodyEnvelopeKeyV1>,
+    ) -> Result<LocalGlobalThresholdBeaconDkgSeatV1, LocalGlobalThresholdBeaconDkgErrorV1> {
         self.recipient.fill_recipient(encryption.public());
         let recipient_key = self
             .recipient
             .sign(signer, &self.session, &mut self.workspace)?;
-        let parameters = adaptive_beacon_parameters(&self.session)?;
-        let (dealer_secret, validated) =
-            DasRenDealerSecret::generate(&parameters, self.seat_index)?;
-        self.dealer.fill_dealer(&validated);
+        self.dealer.fill_dealer(validated);
         let dealer_commitment = self
             .dealer
             .sign(signer, &self.session, &mut self.workspace)?;
@@ -289,6 +331,7 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
             recipient_key,
             dealer_commitment,
             encryption,
+            envelope,
             dealer_secret: Some(dealer_secret),
             outputs: self.outputs,
             workspace: self.workspace,
@@ -318,6 +361,10 @@ pub struct LocalGlobalThresholdBeaconDkgSeatV1 {
     recipient_key: RetainedPayload<GlobalThresholdBeaconDkgRecipientKeyV1>,
     dealer_commitment: RetainedPayload<GlobalThresholdBeaconDkgDealerCommitmentV1>,
     encryption: HybridKeyPair,
+    /// Present for a seat generated from its custody root: envelopes are then
+    /// sealed with derived randomness. A seat generated from the system RNG or
+    /// restored from a sealed checkpoint seals with fresh randomness.
+    envelope: Option<DkgCustodyEnvelopeKeyV1>,
     dealer_secret: Option<DasRenDealerSecret<BeaconPurpose>>,
     outputs: LocalOutputs,
     workspace: DkgMessageWorkspace,
@@ -418,7 +465,12 @@ impl LocalGlobalThresholdBeaconDkgSeatV1 {
                 &self.session,
                 pending.record(),
             ))?;
-            let (kem, encrypted) = seal_das_ren_private_share(&share, &recipient_crypto, aad)?;
+            let (kem, encrypted) = match &self.envelope {
+                Some(key) => {
+                    seal_das_ren_private_share_derived(&share, &recipient_crypto, aad, key)?
+                }
+                None => seal_das_ren_private_share(&share, &recipient_crypto, aad)?,
+            };
             pending.fill_edge(&kem, &encrypted);
             let edge = pending.sign(signer, &self.session, &mut self.workspace)?;
             self.outputs.outgoing.push_reserved(edge);

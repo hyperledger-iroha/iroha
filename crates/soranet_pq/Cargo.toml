@@ -14,6 +14,10 @@ crate-type = ["rlib"]
 [features]
 default = ["pqc", "simd"]
 pqc = ["dep:ml-dsa", "dep:ml-kem"]
+# The Global beacon custody root and its ML-KEM derivations (`custody`). No
+# function takes ML-KEM coins; derandomized keys and ciphertexts need a root.
+# Enabled by iroha_crypto's pqc feature alone.
+beacon-custody = ["pqc", "dep:sha2"]
 simd = ["dep:keccak"]
 
 [lints]
@@ -29,6 +33,7 @@ rand = { workspace = true, default-features = false, features = ["std_rng", "std
 rand_chacha = { version = "0.10.0", default-features = false, features = ["std"] }
 rand_core = { version = "0.10.1", default-features = false, features = [] }
 sha3 = { version = "0.12.0", default-features = false, features = ["zeroize", "alloc"] }
+sha2 = { version = "0.11.1", default-features = false, optional = true }
 thiserror = { workspace = true }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "derive"] }
 

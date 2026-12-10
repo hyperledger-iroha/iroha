@@ -51,7 +51,7 @@ rayon = ["dep:rayon"]
 # - Ed25519 uses ed25519-dalek's MSM-based batch verify with a deterministic transcript
 # - Secp256k1 remains per-signature (no secure MSM batch included); kept for symmetry
 ecc-batch = ["ed25519-dalek/batch", "dep:strobe-rs"]
-pqc = ["soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"]
+pqc = ["soranet_pq/pqc", "soranet_pq/beacon-custody", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"]
 
 [dependencies]
 iroha_aigis = { path = "../iroha_aigis", default-features = false }

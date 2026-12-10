@@ -336,6 +336,29 @@ impl HybridKeyPair {
         Self { secret }
     }
 
+    /// The beacon custody receiver key of one seat in one session: the X25519
+    /// private key (clamped when used) derived by the caller under its label,
+    /// and the ML-KEM-768 key pair that the session key derives inside
+    /// `soranet_pq::custody` (D4). The pair is a pure function of the root,
+    /// session and seat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridError`] for an all-zero X25519 secret or if the derived
+    /// ML-KEM key pair is refused.
+    pub(crate) fn from_custody(
+        x25519: &[u8; 32],
+        session: &soranet_pq::custody::DkgCustodySessionKeyV1,
+    ) -> Result<Self, HybridError> {
+        let mut kem_public = [0_u8; HYBRID_KEM_SUITE.public_key_len()];
+        let mut kem_secret = Zeroizing::new([0_u8; HYBRID_KEM_SUITE.secret_key_len()]);
+        session
+            .mlkem_keypair_into(HYBRID_KEM_SUITE, &mut kem_public, &mut kem_secret[..])
+            .map_err(|_| HybridError::InvalidKyberSecretKey)?;
+        let secret = HybridSecretKey::from_bytes(x25519, kem_secret.as_slice())?;
+        Ok(Self { secret })
+    }
+
     /// Fallibly generate a fresh key pair using the provided RNG.
     ///
     /// # Errors
@@ -538,12 +561,6 @@ where
                 "generating hybrid ephemeral x25519 secret",
                 ephemeral_bytes.as_mut(),
             )?;
-            let ephemeral_secret = StaticSecret::from(*ephemeral_bytes);
-            let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
-            let shared_ecdh = ephemeral_secret.diffie_hellman(recipient.x25519());
-            if shared_ecdh.as_bytes().iter().all(|&byte| byte == 0) {
-                return Err(HybridError::InvalidX25519SharedSecret);
-            }
             let mut kem_seed = Zeroizing::new([0_u8; 32]);
             fill_random(
                 rng,
@@ -554,33 +571,82 @@ where
                 HedgedRngSeed::from_entropy(*kem_seed),
                 b"iroha-crypto:hybrid:encapsulate",
             );
-            let mut kyber_shared = Zeroizing::new([0_u8; HYBRID_KEM_SUITE.shared_secret_len()]);
-            let mut kyber_ciphertext = [0_u8; HYBRID_KEM_SUITE.ciphertext_len()];
-            encapsulate_mlkem_into(
-                HYBRID_KEM_SUITE,
-                recipient.kyber_bytes(),
-                &mut kem_rng,
-                &mut kyber_shared[..],
-                &mut kyber_ciphertext,
-            )
-            .map_err(|_| HybridError::InvalidKyberPublicKey)?;
-            let recipient_x25519 = recipient.x25519_bytes();
-            let ephemeral_public_bytes = ephemeral_public.to_bytes();
-            let transcript = HybridTranscript {
-                recipient_x25519: &recipient_x25519,
-                recipient_kyber: recipient.kyber_bytes(),
-                ephemeral_x25519: &ephemeral_public_bytes,
-                kyber_ciphertext: &kyber_ciphertext,
-            };
-            let derived =
-                derive_material(suite, shared_ecdh.as_bytes(), &kyber_shared[..], transcript)?;
-            let ciphertext = HybridKemCiphertext {
-                ephemeral_public: ephemeral_public_bytes,
-                kyber_ciphertext,
-            };
-            Ok((ciphertext, derived))
+            encapsulate_with(suite, recipient, &ephemeral_bytes, |shared, ciphertext| {
+                encapsulate_mlkem_into(
+                    HYBRID_KEM_SUITE,
+                    recipient.kyber_bytes(),
+                    &mut kem_rng,
+                    shared,
+                    ciphertext,
+                )
+                .map_err(|_| HybridError::InvalidKyberPublicKey)
+            })
         }
     }
+}
+
+/// Encapsulate one beacon envelope from its custody envelope key (D5): the
+/// ephemeral X25519 key is `envelope.envelope_values(aad)`'s, which the caller
+/// passes in, and the ML-KEM-768 encapsulation derives its randomness from the
+/// same key and `aad` inside `soranet_pq::custody`. The bytes are those of
+/// [`encapsulate`] drawing the same two values.
+///
+/// # Errors
+///
+/// Returns [`HybridError`] for an all-zero ephemeral key, an all-zero X25519
+/// shared secret, or an encapsulation `soranet_pq` refuses.
+pub(crate) fn encapsulate_custody(
+    suite: HybridSuite,
+    recipient: &HybridPublicKey,
+    envelope: &soranet_pq::custody::DkgCustodyEnvelopeKeyV1,
+    aad: &[u8],
+    ephemeral: &[u8; 32],
+) -> Result<(HybridKemCiphertext, DerivedSecret), HybridError> {
+    if ephemeral.iter().all(|&byte| byte == 0) {
+        return Err(HybridError::RandomBytes {
+            operation: "deriving hybrid ephemeral x25519 secret",
+            message: "derived all-zero material".to_owned(),
+        });
+    }
+    encapsulate_with(suite, recipient, ephemeral, |shared, ciphertext| {
+        envelope
+            .mlkem_encapsulate_into(HYBRID_KEM_SUITE, recipient.kyber_bytes(), aad, shared, ciphertext)
+            .map_err(|_| HybridError::InvalidKyberPublicKey)
+    })
+}
+
+fn encapsulate_with<F>(
+    suite: HybridSuite,
+    recipient: &HybridPublicKey,
+    ephemeral: &[u8; 32],
+    kem: F,
+) -> Result<(HybridKemCiphertext, DerivedSecret), HybridError>
+where
+    F: FnOnce(&mut [u8], &mut [u8]) -> Result<(), HybridError>,
+{
+    let ephemeral_secret = StaticSecret::from(*ephemeral);
+    let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
+    let shared_ecdh = ephemeral_secret.diffie_hellman(recipient.x25519());
+    if shared_ecdh.as_bytes().iter().all(|&byte| byte == 0) {
+        return Err(HybridError::InvalidX25519SharedSecret);
+    }
+    let mut kyber_shared = Zeroizing::new([0_u8; HYBRID_KEM_SUITE.shared_secret_len()]);
+    let mut kyber_ciphertext = [0_u8; HYBRID_KEM_SUITE.ciphertext_len()];
+    kem(&mut kyber_shared[..], &mut kyber_ciphertext)?;
+    let recipient_x25519 = recipient.x25519_bytes();
+    let ephemeral_public_bytes = ephemeral_public.to_bytes();
+    let transcript = HybridTranscript {
+        recipient_x25519: &recipient_x25519,
+        recipient_kyber: recipient.kyber_bytes(),
+        ephemeral_x25519: &ephemeral_public_bytes,
+        kyber_ciphertext: &kyber_ciphertext,
+    };
+    let derived = derive_material(suite, shared_ecdh.as_bytes(), &kyber_shared[..], transcript)?;
+    let ciphertext = HybridKemCiphertext {
+        ephemeral_public: ephemeral_public_bytes,
+        kyber_ciphertext,
+    };
+    Ok((ciphertext, derived))
 }
 fn fill_random<R: TryCryptoRng>(
     rng: &mut R,

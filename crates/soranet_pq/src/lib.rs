@@ -8,6 +8,9 @@
 mod acvp_tests;
 #[cfg(feature = "pqc")]
 pub mod ffi;
+/// Global beacon custody root and the derivations that feed ML-KEM.
+#[cfg(feature = "beacon-custody")]
+pub mod custody;
 mod hkdf;
 #[cfg(feature = "pqc")]
 mod mldsa;

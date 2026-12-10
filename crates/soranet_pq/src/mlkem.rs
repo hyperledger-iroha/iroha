@@ -785,7 +785,7 @@ impl Drop for SecretOutput<'_> {
     }
 }
 
-fn generate_mlkem_keypair_from_coins_into(
+pub(crate) fn generate_mlkem_keypair_from_coins_into(
     suite: MlKemSuite,
     coins: &[u8; 64],
     public_key: &mut [u8],
@@ -915,7 +915,7 @@ pub fn encapsulate_mlkem_into(
     Ok(())
 }
 
-fn encapsulate_mlkem_from_coins_into(
+pub(crate) fn encapsulate_mlkem_from_coins_into(
     suite: MlKemSuite,
     public_key: &[u8],
     coins: &[u8; 32],
