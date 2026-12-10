@@ -816,6 +816,19 @@ borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
 binding checks pass; the verifier then decodes it with
 `AuthorityWitnessRef::single_public_key()`.
 
+The field is `pub(super)`, private to the `query` module.
+`SignedQuery::new(signature, payload, authority_key)` assembles the three fields
+unchecked, as a decoder does. `SignedQuery::authority_key()` is the only source
+of the key, and it yields the key only after the class, variant, structure and
+binding checks. `SignedQuery::carried_authority_key() ->
+CarriedAuthorityWitness<'_>` yields the field's canonical encoding (`encode()`)
+and its length (`encoded_len()`) only, for encoding, size limits (section 5.7)
+and diagnostics, and no key or algorithm, as
+`SignedTransaction::carried_authority_witness()` does (section 4).
+`SignedSealedTransactionCommitment` has the same two accessors (section 5.6).
+The reason is the forgery input of section 4: a key read from the field without
+the binding check verifies a query whose authority names another account.
+
 Signing attaches the key. `QueryRequestWithAuthority::try_sign` attaches the
 signing key pair's public key as the `Single` witness. It does not refuse a key
 that does not bind `payload.authority`, and its error type stays
@@ -1502,6 +1515,31 @@ object holds the key. Remaining SDK items:
    (`iroha_python/tx.py`) passes the key pair's. Kotlin builds no auth object
    itself; applications pass the key.
 
+**C# hand encoders.** The C# SDK writes these frames itself, without the native
+bridge (`csharp/src/Hyperledger.Iroha.Sdk/`):
+
+- `Queries/SignedQueryBuilder.cs` and `Queries/SignedIterableQueryBuilder.cs`
+  (`BuildSigned`) write the `signature` and `payload` fields of `SignedQuery`.
+  They add `authority_key` after `payload`: the `Single` witness (section 5.2)
+  of the seed's Ed25519 public key (`Ed25519Signer.GetPublicKey`).
+- `Queries/SignedQueryEnvelope.cs` (`ValidateSignedQueryFields`) reads
+  `signature` and `payload`, then requires the end of the frame. It reads
+  `authority_key` before the end.
+- `Transactions/TransactionWireCodec.cs` (`EncodeSignedTransaction`) writes the
+  signature, the payload and an absent multisig bundle. It adds the transaction
+  witness (section 5.2).
+- `Transactions/TransactionEncodingContext.cs`:
+  `EnsureAuthorityMatchesPrivateKey` compares the seed's key with the key it
+  reads from the authority (`AccountAddress.PublicKey`); it compares
+  `AccountAddress.FromPublicKey(key)` with the authority instead.
+  `ToWireController`, through which the encoder writes every account, rebuilds
+  the controller from the ID (`GetMultisigPolicy`, removed above); from the
+  flip it writes the 50 ID bytes (section 2.3).
+
+The query and transaction frames change at series step 6, with the other SDK
+changes. Until then the C# frames lack the witnesses; no series commit is
+deployable (section 9.4). The account encoding changes at the flip.
+
 Pre-existing defect fixed on the way: C# `CurveId`
 (`csharp/src/Hyperledger.Iroha.Sdk/Address/CurveId.cs`) lacks identifiers
 `0x10` (ML-DSA-87) and `0x11` (AIGIS-sig2-SM3). Python's multisig curve table
@@ -2102,6 +2140,15 @@ Whether `T`'s digest is named through the authorizing record or through a new
 - **Signed transactions** do not carry. Every transaction signed before
   adoption names a retired authority, so it is refused at decode. Queued
   transactions are dropped, and pre-signed envelopes must be signed again.
+- **Signed queries** under a retired ID read nothing: the ID is refused at
+  decode (section 2.1); every Torii signed-query path refuses a 50-byte ID
+  without an account row (Core query validation, `executor.rs`
+  `validate_builtin_native_query_permission`, repeated for a stored cursor on
+  every continuation, and the transaction-details read,
+  `lib_pipeline_handlers.rs` `pipeline_transaction_details_response`); and the
+  key of a retired single-key ID binds only that key's commitment, the
+  account's new ID (section 9.3.2), except for a derived account, whose key no
+  one can sign with.
 
 #### 9.3.2 Re-keying function and table
 
@@ -2574,7 +2621,8 @@ series commit is deployable. The cutover lands in four phases.
       source (sections 7.1 and 7.3);
    5. the IVM ABI change (section 6.6);
    6. the Torii header requirement, with Connect (section 6.4), the native
-      bridge ABI's one move to 34 and the SDKs (sections 6.3 and 6.7).
+      bridge ABI's one move to 34 and the SDKs, including the C# hand encoders
+      of `SignedQuery` and `SignedTransaction` (sections 6.3 and 6.7).
 
    Series step 1 is one commit. It spans the data model (the carried witness
    and `SignedTransaction::verify_signature`), Core's steps W1 to W4 on every
@@ -2922,6 +2970,11 @@ Decided during implementation (2026-12-10), for owner review:
   `AuthorityKeyMismatch` rather than `InvalidSignature` (section 5.5). Series
   step 2 deletes the crate-private `AccountId::embedded_signer_witness`
   (section 9.4).
+- The carried query key is private to the `query` module, and
+  `SignedQuery::new` assembles a query unchecked, as a decoder does.
+  `authority_key()` is the key's only source, and `carried_authority_key()`
+  yields only its encoding and length, on `SignedQuery` and
+  `SignedSealedTransactionCommitment` alike (section 5.5).
 - An export of the native bridge changes in the series step that needs it to
   compile (the committed-query finalize export in step 2), and every section
   6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
@@ -2931,6 +2984,9 @@ Decided during implementation (2026-12-10), for owner review:
   stays a signing callback. The key is optional until series step 6 and
   required for single-key requests after it, and every SDK classes
   `X-Iroha-Public-Key` as it classes `X-Iroha-Account` (section 6.7).
+- The C# SDK's hand encoders of `SignedQuery` and `SignedTransaction` gain the
+  witnesses at series step 6, and its account encoding changes at the flip
+  (sections 6.7 and 9.4).
 
 Still open:
 
@@ -3286,6 +3342,53 @@ Still open:
     SDK constant, so that an SDK and a node from opposite sides of the flip
     refuse each other. Decision needed: the bump, and whether the declared
     frame names of the changed types change as well.
+30. Owner question: which key signs a query for an account with an off-chain
+    signing key. Today, for such an account and for a multisig account:
+    - Signed queries take only the controller key, because the carried witness
+      must bind the authority (section 5.5; today `verify_signature` in
+      `query/mod.rs` verifies under the key the ID embeds). A registered
+      signing key never binds, and a multisig account cannot sign a query
+      (`AuthorityNotSingleKey`).
+    - Sealed commitments take only the controller key of a single-key account
+      (section 5.6). They commit a transaction.
+    - Torii canonical requests take only the registered signing key, over the
+      off-chain envelope. Controller signatures and witnesses are refused,
+      multisig accounts included (`app_auth.rs` `verify_account_signature`,
+      `verify_multisig_witness_authorization`). Without a signing key, a
+      single-key account signs with its controller and a multisig account
+      presents a member witness.
+    - MCP checks no key itself. It dispatches into Torii's router, so
+      `iroha.queries.submit` follows the signed-query rule and the
+      `canonical_auth` tools follow the canonical-request rule.
+    - Connect: the controller signs the approval, and a multisig account cannot
+      approve (section 6.4). The signing key signs `SignRequestRaw`, which the
+      dApp checks against committed State
+      (`connect_sdk::verify_raw_request_signature`). The transaction key signs
+      `SignRequestTx`. No Connect request asks for a query signature.
+
+    `account_signing_keys.md` opens with "An account's controller ... signs
+    only transactions". Its follow-up list says that signed queries and
+    Connect approvals stay with the controller. The query rule agrees with the
+    follow-up list and contradicts the opening sentence. Options:
+    - (a) Queries stay controller-only. The opening sentence of
+      `account_signing_keys.md` is corrected to match its follow-up list.
+    - (b) Queries also accept the registered signing key. The verifier then
+      reads the key and its generation from State before the signature check,
+      so the check is no longer stateless. Today Torii checks a query's
+      signature and consumes its nonce before any State access
+      (`signed_query_execution.rs` `verify_signed_query_request`). The signing
+      key signs only off-chain envelopes, so a query would need an envelope
+      purpose of its own, and its witness would not bind by commitment.
+
+    Option (a) matches the settled rule of section 5.5: a query carries a raw
+    single-key witness, bound to its authority before the key is decoded,
+    with no State read. Under either option a multisig account signs no
+    query. A key that a rekey replaced still binds its old ID statelessly.
+    Core refuses a query for that ID because the rekey removed its account
+    row (`isi/multisig.rs` `rekey_account_id`; section 9.3.1). If someone
+    re-creates the old ID by implicit receive (section 7.3), the old key reads
+    as that new, empty account. Decision needed: (a) or (b). The edit to
+    `account_signing_keys.md` is outside this record.
 
 ## Appendix A. Reference algorithm
 
