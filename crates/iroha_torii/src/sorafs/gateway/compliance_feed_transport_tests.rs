@@ -1,6 +1,7 @@
 //! Governed compliance-feed transport boundary tests.
 
-// The parent imports `Write` only off Windows; these tests need it everywhere.
+// The parent imports `Write` only off Windows, and these tests need it everywhere.
+#[cfg(windows)]
 use std::io::Write as _;
 
 use super::*;
