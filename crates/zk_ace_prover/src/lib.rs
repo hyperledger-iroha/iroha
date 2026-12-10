@@ -496,14 +496,17 @@ fn validate_signing_authority_v1(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), ZkAcePrivacyActionBuildErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority)?;
-    let derived = PublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch);
+    if authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+        return Err(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority);
     }
-    Ok(())
+    // The signing key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2).
+    let derived = PublicKey::from(private_key.clone());
+    authority
+        .bind_signer_key(&derived)
+        .map(|_| ())
+        .map_err(|_| ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
 }
 fn transaction_payload_v1(
     context: &ZkAcePrivacyActionTransactionContextV1,
@@ -1068,6 +1071,23 @@ mod tests {
                 &mut PanicEntropyRng,
             ),
             Err(ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        ));
+    }
+    #[test]
+    fn signing_key_must_be_the_single_key_of_the_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let signer = key_pair(1);
+        assert!(validate_signing_authority_v1(&account(1), signer.private_key()).is_ok());
+        assert!(matches!(
+            validate_signing_authority_v1(&account(2), signer.private_key()),
+            Err(ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        ));
+        let member = MultisigMember::new(signer.public_key().clone(), 1).expect("member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        assert!(matches!(
+            validate_signing_authority_v1(&multisig, signer.private_key()),
+            Err(ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority)
         ));
     }
     #[test]
