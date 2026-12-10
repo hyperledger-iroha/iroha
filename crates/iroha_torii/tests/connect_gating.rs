@@ -374,8 +374,11 @@ async fn wait_for_connect_relay_p2p_attachment(
     }
     false
 }
+/// Ed25519, because this key is also the streaming identity, which signs `KeyUpdate` frames
+/// and must be Ed25519 whatever the default signing algorithm is.
 fn checked_connect_key_fixture() -> iroha_crypto::KeyPair {
-    iroha_crypto::KeyPair::try_random().expect("generate checked connect fixture keypair")
+    iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("generate checked connect fixture keypair")
 }
 fn checked_connect_transport_key_fixture() -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_from_seed(

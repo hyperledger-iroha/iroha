@@ -16,13 +16,15 @@ fn checked_vk_post_authority_fixture() -> iroha_crypto::KeyPair {
         .expect("generate checked ZK VK POST authority fixture keypair")
 }
 #[test]
-fn vk_post_authority_fixture_uses_checked_ed25519_key_generation() {
+fn vk_post_authority_fixture_uses_checked_default_key_generation() {
+    // The authority only names the account of unsigned drafts and signs nothing on a chain,
+    // so it keeps the default algorithm.
     let key_pair = checked_vk_post_authority_fixture();
     let algorithm = key_pair
         .public_key()
         .try_algorithm()
         .expect("fixture VK POST public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 async fn vk_register_update_return_unsigned_local_signing_drafts() {

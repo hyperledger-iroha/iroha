@@ -298,12 +298,13 @@ fn space_directory_ed25519_fixture_uses_checked_key_generation() {
     assert_eq!(algorithm, Algorithm::Ed25519);
 }
 #[test]
-fn space_directory_account_fixture_uses_checked_ed25519_key_generation() {
+fn space_directory_account_fixture_uses_checked_default_key_generation() {
+    // The account is only seeded data and signs nothing, so it keeps the default algorithm.
     let account = checked_space_directory_account_fixture();
     let algorithm = account
         .single_key_algorithm()
         .expect("fixture space directory account is a single-key account");
-    assert_eq!(algorithm, Algorithm::Ed25519);
+    assert_eq!(algorithm, Algorithm::default());
 }
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
