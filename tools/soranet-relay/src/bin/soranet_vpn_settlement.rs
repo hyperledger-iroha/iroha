@@ -500,7 +500,10 @@ fn canonical_account_header_value(
             let parsed_account = address.to_account_id().map_err(|error| {
                 format!("failed to decode canonical account controller: {error}")
             })?;
-            if parsed_account.try_signatory() != Some(signing_public_key) {
+            // The signing key must be the single key of the account
+            // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+            // section 6.2).
+            if parsed_account.bind_signer_key(signing_public_key).is_err() {
                 return Err(
                     "canonical I105 account controller does not match the settlement signing key"
                         .into(),
@@ -963,6 +966,37 @@ mod tests {
             "nonce-key-mismatch",
         )
         .expect_err("foreign I105 controller must fail before signing");
+    }
+    #[test]
+    fn i105_account_header_requires_the_single_key_of_the_account() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        const MISMATCH: &str =
+            "canonical I105 account controller does not match the settlement signing key";
+        let key_pair = test_key_pair([0x31; 32]);
+        let account_i105 = account_i105_for_seed([0x31; 32]);
+        let header = canonical_account_header_value(&account_i105, key_pair.public_key())
+            .expect("the account's own key");
+        assert_eq!(
+            header,
+            AccountAddress::from_account_id(&AccountId::new(key_pair.public_key().clone()))
+                .expect("single-key account address")
+                .canonical_hex()
+                .expect("canonical account header")
+        );
+        let error =
+            canonical_account_header_value(&account_i105, test_key_pair([0x32; 32]).public_key())
+                .expect_err("a foreign key must fail");
+        assert_eq!(error.to_string(), MISMATCH);
+        let member = MultisigMember::new(key_pair.public_key().clone(), 1).expect("member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        let multisig_i105 = AccountAddress::from_account_id(&multisig)
+            .expect("multisig account address")
+            .to_i105()
+            .expect("canonical I105 account");
+        let error = canonical_account_header_value(&multisig_i105, key_pair.public_key())
+            .expect_err("a multisig account must fail even for its member key");
+        assert_eq!(error.to_string(), MISMATCH);
     }
     #[test]
     fn artifact_route_and_version_are_pinned() {
