@@ -332,6 +332,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=os.environ["IROHA_NETWORK_ID"],
     account_id=authority,
     signer=wallet.sign,
+    public_key=wallet.public_key,  # Canonical key bytes, sent in X-Iroha-Public-Key.
 )
 meta = client.upload_attachment(
     b"{}", content_type="application/json", canonical_auth=auth
@@ -340,6 +341,11 @@ items = client.list_attachments(canonical_auth=auth)
 payload, content_type = client.get_attachment(meta["id"], canonical_auth=auth)
 client.delete_attachment(meta["id"], canonical_auth=auth)
 ```
+
+The optional `public_key` is the signer's canonical public-key bytes without an
+algorithm tag; requests then also send it in `X-Iroha-Public-Key`, outside the
+signed message. Torii treats the header as optional until the account-ID
+cutover, after which single-key requests must carry it.
 
 Use a fresh nonce per call (the default). A human chain label, foreign genesis
 hash, unsigned call, redirect replay, or missing canonical auth is rejected.

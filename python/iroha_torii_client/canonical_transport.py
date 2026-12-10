@@ -20,6 +20,7 @@ OPERATOR_FORBIDDEN_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
         "x-iroha-iso-profile",
         "x-iroha-operator-public-key",
@@ -280,6 +281,7 @@ def send_request(
             body=body,
             timestamp_ms=auth.timestamp_ms,
             nonce=auth.nonce,
+            public_key=auth.public_key,
         )
     else:
         environment_settings = _merge_transport_settings(

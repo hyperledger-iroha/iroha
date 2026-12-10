@@ -1570,6 +1570,7 @@ class TransactionDraft:
                 network_id=self._config.network_id.literal,
                 account_id=authority,
                 signer=keypair.sign,
+                public_key=keypair.public_key,
             ),
         )
         quote = validate_fee_quote_response_for_draft(draft_payload, quote)

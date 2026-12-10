@@ -58,6 +58,7 @@ from .canonical_request_v1 import (
     CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
     CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
     CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+    CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1,
     CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
     CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
     canonical_query_string,
@@ -66,10 +67,16 @@ from .canonical_request_v1 import (
     account_header_value as _canonical_account_header_value,
 )
 from .canonical_request_v1 import (
+    public_key_header_value as canonical_request_public_key_header_value,
+)
+from .canonical_request_v1 import (
     require_account_literal as _require_canonical_account_literal,
 )
 from .canonical_request_v1 import (
     require_nonce as _require_canonical_nonce,
+)
+from .canonical_request_v1 import (
+    require_public_key_bytes as _require_canonical_public_key_bytes,
 )
 from .canonical_request_v1 import (
     require_signature_bytes as _require_canonical_signature_bytes,
@@ -813,6 +820,8 @@ __all__ = [
     "CANONICAL_REQUEST_MAX_METHOD_BYTES_V1",
     "CANONICAL_REQUEST_MAX_PATH_BYTES_V1",
     "CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1",
+    "canonical_request_public_key_header_value",
     "canonical_query_string",
     "canonical_request_message",
     "canonical_network_request_signature_message",
@@ -837,6 +846,8 @@ HEADER_ACCOUNT = "X-Iroha-Account"
 HEADER_SIGNATURE = "X-Iroha-Signature"
 HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
 HEADER_NONCE = "X-Iroha-Nonce"
+# Names a single-key signer; not part of the signed message (account_id_commitment.md 6.3).
+HEADER_PUBLIC_KEY = "X-Iroha-Public-Key"
 HEADER_OPERATOR_PUBLIC_KEY = "X-Iroha-Operator-Public-Key"
 HEADER_OPERATOR_TIMESTAMP_MS = "X-Iroha-Operator-Timestamp-Ms"
 HEADER_OPERATOR_NONCE = "X-Iroha-Operator-Nonce"
@@ -1187,13 +1198,22 @@ def canonical_network_request_signature_message(
 
 @dataclass(frozen=True)
 class ToriiCanonicalRequestAuth:
-    """Signer configuration for app-facing Torii endpoints."""
+    """Signer configuration for app-facing Torii endpoints.
+
+    ``signer`` only signs; it may be a remote or hardware signer that cannot name its
+    key. ``public_key`` is the signer's canonical public-key bytes without an algorithm
+    tag; when set, requests also send it in ``X-Iroha-Public-Key``. It is never read
+    from ``account_id``.
+    """
 
     network_id: str
     account_id: str
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
+    # TODO(account-id cutover): required for single-key requests once Torii requires
+    # X-Iroha-Public-Key (specs/account_id_commitment.md section 6.3).
+    public_key: Optional[bytes] = None
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -1212,6 +1232,15 @@ class ToriiCanonicalRequestAuth:
             _require_canonical_nonce(
                 self.nonce,
                 "ToriiCanonicalRequestAuth.nonce",
+            )
+        if self.public_key is not None:
+            object.__setattr__(
+                self,
+                "public_key",
+                _require_canonical_public_key_bytes(
+                    self.public_key,
+                    "ToriiCanonicalRequestAuth.public_key",
+                ),
             )
 
 
@@ -1320,12 +1349,22 @@ def build_canonical_request_headers(
     network_id: str,
     timestamp_ms: Optional[int] = None,
     nonce: Optional[str] = None,
+    public_key: Optional[Union[bytes, bytearray, memoryview]] = None,
 ) -> Dict[str, str]:
-    """Build exact-network headers for the target spelling Requests will send."""
+    """Build exact-network headers for the target spelling Requests will send.
+
+    With ``public_key`` (the signer's canonical key bytes) the headers also carry
+    ``X-Iroha-Public-Key``; the signed message is the same either way.
+    """
 
     account = _require_canonical_account_literal(account_id, "account_id")
     if not callable(signer):
         raise TypeError("signer must be callable")
+    public_key_header = (
+        canonical_request_public_key_header_value(public_key, "public_key")
+        if public_key is not None
+        else None
+    )
     effective_timestamp = _require_u64(
         timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
         "timestamp_ms",
@@ -1351,12 +1390,15 @@ def build_canonical_request_headers(
         nonce=effective_nonce,
     )
     signature = _require_canonical_signature_bytes(signer(message), "signer")
-    return {
+    headers = {
         HEADER_ACCOUNT: _canonical_account_header_value(account, _decode_canonical_i105_string),
         HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
         HEADER_TIMESTAMP_MS: str(effective_timestamp),
         HEADER_NONCE: effective_nonce,
     }
+    if public_key_header is not None:
+        headers[HEADER_PUBLIC_KEY] = public_key_header
+    return headers
 
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
