@@ -1102,7 +1102,10 @@ fn validate_plan(prepared: &PreparedContractCall, config: &Config) -> Result<()>
         || plan.chain_id != config.chain.to_string()
         || plan.chain_discriminant != config.account_chain_discriminant
         || plan.authority != config.account
-        || plan.authority.try_signatory() != Some(config.key_pair.public_key())
+        || plan
+            .authority
+            .bind_signer_key(config.key_pair.public_key())
+            .is_err()
         || plan.created_at_ns == 0
     {
         return Err(eyre!(

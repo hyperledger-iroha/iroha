@@ -291,6 +291,16 @@ fn expiry_certified_public_genesis_retains_inspects_and_blocks_old_resume() -> R
     let mut wrong = root.clone();
     wrong.pins.mode = "npos".into();
     assert!(wrong.authenticate(&record).is_err());
+    // The genesis signer pin must be the single key of the genesis authority.
+    let mut wrong = root.clone();
+    wrong.pins.genesis_public_key =
+        KeyPair::from_seed(vec![42; 32], iroha_crypto::Algorithm::Ed25519)
+            .public_key()
+            .clone();
+    assert_eq!(
+        wrong.authenticate(&record).unwrap_err().to_string(),
+        "public genesis scope, committee, mode or signer differs from independent pins"
+    );
     let temporary = tempfile::tempdir()?;
     let journal = Journal::persist_plan(&temporary.path().join("journal"), &record)?;
     journal.put_exact(
