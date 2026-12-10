@@ -5304,7 +5304,10 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    (d) agreement — `Demotion.skipped_eq_of_entries_eq`, `Demotion.valid_unique`,
    `Demotion.demoted_eq_of_headers_eq`: the header list is a function of the justifying TC's
    entries, two valid headers for one TC name the same members, `D_h` is a function of the
-   window's headers, proved;
+   window's headers, proved; these determinism theorems hold by definition of the Lean
+   functions (a function returns one value) and are not linked to the Rust code: no MIR
+   projection connects `skipped_leaders` or `demoted_set` to them (a reviewed source digest
+   names them), so they say nothing about the compiled rule beyond the differential tests;
    (e) safety — the load attestation enters no voting, locking or commit rule (it is read only
    by the header rule and `D_h`), `Demotion.honest_header_valid` (an honest proposer's header
    equals the validators' recomputation) and `Demotion.skipped_sub_failed` (a header names a

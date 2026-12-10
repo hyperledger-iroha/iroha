@@ -24,7 +24,11 @@ header rule and `D_h`:
 * (d) agreement: `skipped_eq_of_entries_eq` — the list is a function of the justifying TC's
   entries, so every validator recomputes the same list; `valid_unique` — two headers that pass
   validation against the same TC name the same members; `demoted_eq_of_headers_eq` — `D_h` is a
-  function of the window's committed headers.
+  function of the window's committed headers. These three hold by definition (a Lean function
+  returns one value for equal arguments) and are not linked to the Rust code: no MIR projection
+  connects `Topology::skipped_leaders` or `topology::demoted_set` to `skipped` or `demoted` (only
+  a reviewed source digest in `sumeragi_contract.py` names them), so agreement of the compiled
+  rule rests on the differential tests and vectors.
 * (e) liveness of the honest proposer: `honest_header_valid` — the header an honest proposer
   builds from the TC it attaches passes every validator's recomputation.
 * `demoted_of_unnamed`: a window whose headers name nobody (an idle period) demotes nobody, and
