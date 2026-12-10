@@ -104,7 +104,47 @@ pub const ADDITIONS: &[Addition] = &[
     CHILD_ADMIN,
     GENERIC_CARRIER_ARTIFACTS,
     MULTISIG_REGISTRATION,
+    // Independent of every addition before it: its dependencies are exactly the baseline.
+    PRIVATE_SWAP,
 ];
+
+/// Priced private settlement (`crate::private_swap`, `specs/private_swap.md`): payment
+/// versus payment between two currencies at the price of a swap pool, each currency staying in
+/// its issuer's private data space. Five instructions, each a new interface: pool registration
+/// and update by the liquidity provider, registration of a priced Prepare barrier by the intent
+/// sponsor, recording of one Commit certificate by any fee-paying account, and release of an
+/// expired registration by any fee-paying account. Four tables, installed empty: swap pools,
+/// priced bundles, the per-pool exclusion key of a live registration, and every pool
+/// transition.
+///
+/// It rebinds nothing: the three ordinary `AtomicPrivateSettlementV1` carriers keep their
+/// handlers and cannot act on a priced bundle. Priced and ordinary settlements share the
+/// baseline note tables (`world.private_settlement_*`), which the baseline already installs.
+/// Until a change set activates it the five instructions stay inactive, the four tables stay
+/// empty and out of snapshots, and restore validates the ordinary state exactly as before.
+///
+/// TODO: compose this addition with the selected service families (runtime lifecycle,
+/// deferred consent, native captures, child administration, generic carriers) so that a root
+/// that already selected one of them can activate it, and publish its own selected event
+/// definition for `PrivateSwapEventV1`; today the generic addition builder names the baseline
+/// event and a root activates the addition from the baseline family only.
+pub const PRIVATE_SWAP: Addition = Addition {
+    module: "iroha.private_swap.v1",
+    instructions: &[
+        "iroha.private_swap.register_pool.v1",
+        "iroha.private_swap.update_pool.v1",
+        "iroha.private_swap.register_priced_prepare.v1",
+        "iroha.private_swap.record_priced_commit.v1",
+        "iroha.private_swap.release_expired.v1",
+    ],
+    rebinds: &[],
+    storage: &[
+        StorageAddition::Table("world.private_swap_pools"),
+        StorageAddition::Table("world.priced_settlement_bundles"),
+        StorageAddition::Table("world.private_swap_head_locks"),
+        StorageAddition::Table("world.private_swap_transitions"),
+    ],
+};
 
 /// Multisig registration anchored at the identity its specification derives
 /// ([`crate::runtime::multisig_registration`]).

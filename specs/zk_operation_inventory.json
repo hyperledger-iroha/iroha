@@ -609,6 +609,42 @@
    "owner_tasks": ["P.20"]
   },
   {
+   "id": "settlement.priced_committee_certificates",
+   "family": "committee quorum signatures",
+   "status": "signature_only",
+   "guarantee": "Exact-quorum certificates of the registered lane committees over the purpose-separated priced Prepare and Commit bodies, which bind the swap-statement digest and the prepared-bundle digest. The priced instruction handlers check these certificates, not the leg proofs or the swap proof.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_phase_certificate_v1("},
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "certificate_verification_refuses_tampering_and_other_committees"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "an_ordinary_certificate_never_verifies_as_a_priced_one"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
+   "id": "settlement.priced_swap_statement",
+   "family": "native STARK (privacy substrate)",
+   "status": "implemented",
+   "guarantee": "Swap proof of a priced private settlement and the digest of its public statement: the APX1 STARK of `iroha_core_privacy::privacy_engines::private_swap`, linked through `Apx1PrivateSwapProofSystemV1`. `verify_private_swap_proof_v1` is the check a committee validator runs before it signs a priced Prepare vote: the wire has exactly the statement's bound length (2,529,520 bytes for every APX1 statement, under the 8 MiB ceiling) and verifies. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote, after the registration gates, both leg statements, the slot-zero roles and `P` matched, and before the APZ1 proof of the member's own leg; the phase signer stages the result before it signs. No Torii route reaches that check yet, and a priced leg's APZ1 proof has no linked verifier. The global ledger never sees the proof; it recomputes only the APX1 public-input digest of the statement resolved under the pool's authenticated configuration.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_private_swap_proof_v1<P: PrivateSwapProofSystemV1>("},
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/apx1_tests.rs",
+     "test": "a_genuine_apx1_wire_passes_the_committee_check_and_its_settlement_moves_the_head"
+    },
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "the_linked_apx1_adapter_refuses_a_probe_digest_and_a_probe_wire"},
+    {
+     "path": "crates/iroha_core/src/private_swap/committee_tests.rs",
+     "test": "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+     "reaches": [
+      {"path": "crates/iroha_core/src/private_swap/committee.rs", "symbol": "pub fn verify_priced_prepare_leg_v1<R, P, L>("}
+     ]
+    }
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
    "id": "soracloud.input_admission",
    "family": "native STARK (typed SoraCloud role)",
    "status": "unavailable",
@@ -1006,7 +1042,8 @@
    "escrow_control": {
     "scope": "out",
     "reason": "Transparent asset locks authenticated by the exact active contract runtime and numeric debit authority; no proof relation."
-   }
+   },
+   "private_swap": {"scope": "full", "reason": "Swap pools and priced private settlement (specs/private_swap.md)."}
   },
   "tripwire": {
    "what": "Nets for instructions outside the classed families: a type whose name has a family word, and a handler that calls a proof verifier, directly or through functions of its file `helper_depth` levels deep. Each hit is an operation or an exclusion with a reason. Handlers written for a macro variable have no literal type; their files are listed under `macro_generated` with the verifier calls of the whole file. Inside the classed families the same scan requires an operation whose handler calls a verifier to record a verification.",
@@ -3511,6 +3548,229 @@
    "note": "Applies the finalized receipt and its phase certificates.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/private_settlement.rs"]
+  },
+  {
+   "id": "private_swap::RegisterPrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::RegisterPrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.register_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_registration_v1",
+     "what": "The pool identifier is derived from the network, the signer and the creation nonce; a configuration that names another identifier is refused."
+    }
+   ],
+   "note": "Registers one single-provider swap pool with its immutable configuration and its initial book head. Both sides must name an active native route and a governed note pool with the configured asset binding. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::UpdatePrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::UpdatePrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.update_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct UpdatePrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for UpdatePrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_update_v1",
+     "what": "Only the recorded owner of the pool moves its book."
+    }
+   ],
+   "note": "Compare-and-set of the book head by the liquidity provider. It is refused while a priced registration holds the pool. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RegisterPricedSettlementPrepareV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RegisterPricedSettlementPrepareV1",
+    "wire_id": "iroha.private_swap.register_priced_prepare.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPricedSettlementPrepareV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+   "relations": ["settlement.priced_committee_certificates", "settlement.priced_swap_statement"],
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "fn plan_priced_registration_with_linked_proof_system_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_prepare_registration_v1("},
+    {
+     "path": "crates/iroha_core/src/private_swap/planner.rs",
+     "symbol": "pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProofSystemV1>("
+    },
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("}
+   ],
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_priced_prepare_registration_v1",
+     "what": "The signer must be the sponsor named by the barrier's ordinary material."
+    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority != &"}
+   ],
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "prepare_barrier_verification_checks_structure_and_both_certificates"},
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head"
+    }
+   ],
+   "test_evidence": "default",
+   "note": "Registers a complete priced all-Prepare barrier: both Prepare certificates are verified under the committed lane committees, the swap-pool head is compared and held, and the eighteen resource locks are taken. The global ledger never sees the swap proof; it recomputes the APX1 public-input digest of the swap statement through the linked `Apx1PrivateSwapProofSystemV1` and refuses a barrier whose certified digest differs. A genuine APX1 proof registers through the signed carrier in `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RecordPricedSettlementCommitV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RecordPricedSettlementCommitV1",
+    "wire_id": "iroha.private_swap.record_priced_commit.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RecordPricedSettlementCommitV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("}
+   ],
+   "relation": "settlement.priced_committee_certificates",
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. The Commit certificate of the registered committee authorizes the record.",
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_certificate_is_bound_to_the_registered_barrier"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_records_are_refused_unless_they_complete_the_live_registration"}
+   ],
+   "test_evidence": "default",
+   "note": "Records the Commit certificate of one leg against the live registration. The last of the two completes the settlement in one overlay: both note deltas, the book transition, the receipt and the release of exactly the registered locks. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::ReleaseExpiredPricedSettlementV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::ReleaseExpiredPricedSettlementV1",
+    "wire_id": "iroha.private_swap.release_expired.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct ReleaseExpiredPricedSettlementV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for ReleaseExpiredPricedSettlementV1"},
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. A height after the registration's expiry authorizes the release.",
+   "note": "Releases exactly the locks of one expired live registration and records the release. It carries no proof. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
   },
   {
    "id": "kaigi::CreateKaigi",
@@ -10542,6 +10802,8 @@
     "bridge::SubmitBridgeProof",
     "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
     "private_settlement::FinalizeAtomicPrivateSettlementV1",
+    "private_swap::RecordPricedSettlementCommitV1",
+    "private_swap::RegisterPricedSettlementPrepareV1",
     "ivm_proof.proved_invocation"
    ],
    "sites": [
@@ -10561,6 +10823,8 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "fn validate_program_receipt("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn validate_private_settlement_prepare_barrier_v1("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn verify_private_settlement_receipt_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("},
     {"path": "crates/iroha_core_timed_ovn/src/evidence.rs", "symbol": "pub fn finalize_release("},
     {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("},
     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("},
@@ -10571,7 +10835,7 @@
     }
    ],
    "completeness": "`entry_point_census` classes every call of a verifier entry point; registry.tripwire finds a handler that calls a proof verifier outside the classed families.",
-   "not_here": "Atomic private settlement: its instructions check committee certificates; the leg proofs are verified by committee validators off the instruction path (operation private_settlement.committee_leg_validation)."
+   "not_here": "Atomic private settlement: its instructions check committee certificates; the leg proofs are verified by committee validators off the instruction path (operation private_settlement.committee_leg_validation). Priced private settlement: its instructions check priced committee certificates and recompute the digest of the swap statement; the swap proof is for committee validators to verify before they sign, and the node links no swap proof system yet."
   },
   "genesis": {
    "what": "Genesis executes its instructions through the same handlers; there is no separate verifier. Genesis tooling derives the verifying-key set hash from the registration instructions, and a privacy proof needs a committed genesis block, so a genesis transaction cannot carry one.",
@@ -10596,7 +10860,7 @@
    ]
   },
   "restore": {
-   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
+   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
     {
@@ -10618,6 +10882,14 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_predecessor_v1("
     },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "proof_tag_index::rebuild(&mut world)?;"},
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "verifying_key_index::validate_verifying_key_index(&world)?;"},
@@ -10991,6 +11263,18 @@
      "what": "The atomic-settlement phase certificate verifier."
     },
     {
+     "id": "priced_settlement_certificate",
+     "needle": "verify_priced_phase_certificate_v1",
+     "pattern": "\\bverify_priced_phase_certificate_v1\\s*\\(",
+     "what": "The priced-settlement phase certificate verifier."
+    },
+    {
+     "id": "priced_settlement_swap_proof",
+     "needle": "verify_private_swap_proof_v1",
+     "pattern": "\\bverify_private_swap_proof_v1(?:<[^(]*>)?\\s*\\(",
+     "what": "The committee-side check of a priced-settlement swap proof: exact APX1 wire length, then verification. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote."
+    },
+    {
      "id": "ordinary_effects",
      "needle": "verify_quantity_ordinary_artifact",
      "pattern": "\\bverify_quantity_ordinary_artifact\\s*\\(",
@@ -11211,6 +11495,20 @@
     {"token": "preverification", "path": "crates/iroha_core/src/executor.rs", "count": 1, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "preverification"},
+    {
+     "token": "priced_settlement_certificate",
+     "path": "crates/iroha_core/src/private_swap/protocol.rs",
+     "count": 4,
+     "route": "direct_protocol_instructions"
+    },
+    {
+     "token": "priced_settlement_swap_proof",
+     "path": "crates/iroha_core/src/private_swap/committee.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The priced committee check (`verify_priced_prepare_leg_v1`), called only by the priced Prepare signer `PrivateSettlementPhaseSignerV1::priced_prepare_vote`. No Torii route or other production caller reaches the signer yet (design step 5), so it admits nothing today; it becomes a Torii-class route with the priced committee routes."
+    },
+    {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/protocol.rs", "count": 1, "route": "definition"},
     {"token": "proof_status_rebuild", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "proof_tag_rebuild",
@@ -11357,6 +11655,20 @@
     {
      "token": "restore_validator",
      "name": "validate_privacy_world_storage_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_predecessor_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_world_v1",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
      "route": "restore"

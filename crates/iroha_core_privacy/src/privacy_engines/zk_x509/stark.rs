@@ -361,6 +361,7 @@ const _: () = assert!(ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1 == 1);
 const AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: PROOF_MAGIC_V1,
+        quotient_mask_domain: None,
         proof_version: ZK_X509_PROOF_VERSION_V1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: SECURITY_LANES,

@@ -1,9 +1,10 @@
 # Private priced settlement (swap relation) — design record
 
-Status: design, not implemented in consensus. The exact arithmetic of this document is implemented
-and tested in `crates/iroha_private_swap_math` (`LadderV1`). Nothing here changes
-`AtomicPrivateSettlementV1`; the swap ships as successor types with new wire identifiers
-(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`).
+`crates/iroha_private_swap_math` implements `LadderV1`. The standalone APX1 prover and
+verifier live in `iroha_core_privacy::privacy_engines::private_swap`. Priced settlement ships as
+governed successor types with new wire identifiers, the `iroha.private_swap.v1` addition
+(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`), inactive
+until a governed change set activates it; `AtomicPrivateSettlementV1` is unchanged.
 
 ## 1. Purpose
 
@@ -119,8 +120,8 @@ bounds remain the same. A verifier must derive these public operands from the co
 **Public statement** (its digest is the proof's public input and is certified by both committees):
 protocol and profile identifiers, chain id, `pool_id`, `config_digest`, direction, the old head
 `(epoch, active_rank, root)`, the new `(active_rank', root')`, the slot-0 `(commitment, memo)`
-pair of the paying leg and of the delivering leg, `order_cm`, and the settlement intent digest.
-The number of visits `v = |active_rank' - active_rank| + 1 <= K` is public.
+pair of the paying leg and of the delivering leg, `order_cm`, the settlement intent digest, and
+the expiry height. The number of visits `v = |active_rank' - active_rank| + 1 <= K` is public.
 
 The standalone APX1 profile represents the chain by its 32-byte genesis network identity.
 The public config supplied to verification must validate and reproduce `config_digest`.
@@ -131,7 +132,7 @@ space id, u32 lane id, 32-byte lane incarnation, 32-byte note pool id and 32-byt
 All multi-byte integers in these frames are big-endian. The order hashes ASCII
 `iroha:private-swap:order:v1` followed by the seven fields in constraint 2, with a 32-byte pool
 id, one direction byte (1 for base input, 0 for quote input), two u128 amounts, a 32-byte
-authority, a u64 expiry and a 32-byte blind. Interior node levels use one byte, zero at the
+authority, a u64 expiry height and a 32-byte blind. Interior node levels use one byte, zero at the
 parent of a leaf. Digests retain all 256 SHA-256 bits.
 
 **Witness** (LP): both slot-0 note openings `(value, authority, rho, blinding)`; the order
@@ -144,8 +145,9 @@ the quotients and remainders of every division.
    leg's opens to `y` with its public memo. The frame is the note commitment's
    (`ivm-private-note:commitment:v1`, 276 bytes).
 2. `order_cm` opens to `(pool_id, direction, amount_in, min_out, payee authority, expiry, blind)`
-   with `amount_in = x`, `y >= min_out`, and the delivering note's authority equal to the payee
-   authority.
+   with `amount_in = x`, `y >= min_out`, the delivering note's authority equal to the payee
+   authority, and the eight big-endian expiry bytes of the opening equal to the public
+   `expiry_height`. These are the bytes the order commitment hashes.
 3. For visit `k < v` at rank `active_rank -/+ k`: the old leaf is in the current root; the visit
    arithmetic of §4 holds, each division as `a = q*c + rem`, `0 <= rem < c`, with every digit
    range-checked and tied to the note and leaf bytes; the new leaf, with the same path, gives the
@@ -160,6 +162,59 @@ proofs (or the honest party's known opening), not bare existence.
 **What the proof does not establish:** that the LP funds leg B from a particular vault, the LP's
 solvency, or anything about the legs' other outputs. The payer's total debit (change and
 reimbursement) is governed by leg A, which the payer builds.
+
+**Expiry.** The order's expiry is public: the statement carries `expiry_height` and the proof
+constrains the committed expiry bytes to equal it, in the native relation and in the AIR. An order
+committed with expiry `e` proves only under public expiry `e`, and a proof verifies under no other
+value. The ledger derives `expiry_height` from the bundle (it equals the intent's expiry) and
+refuses settlement after it; the relation itself compares no heights.
+
+**Public-input digest.** APX1's public input is the 48-byte digest
+`S = privacy_outer_digest_frame_v1(context, "private-swap-stark-public-input-v1",
+"statement-binding", 0, 0, 0, [descriptor, transcript])`, a SHA3-384 frame. The transcript is the
+fixed-width concatenation `u8 protocol ‖ profile[4] ‖ network_id[32] ‖ pool_id[32] ‖
+config_digest[32] ‖ u8 direction ‖ u64 old_epoch ‖ u32 active_rank ‖ old_root[32] ‖
+u32 new_active_rank ‖ new_root[32] ‖ paying (commitment[32] ‖ memo[32]) ‖ delivering
+(commitment[32] ‖ memo[32]) ‖ order_cm[32] ‖ intent_digest[32] ‖ u64 expiry_height`, integers
+big-endian (382 bytes). The direction byte is 1 for base input and 0 for quote input; the
+intent digest is the stored 32 bytes of the leg proof-binding digest `I`. The descriptor names
+the profile (§9); a changed descriptor changes every `S`.
+
+**Ledger-facing API** (`iroha_core_privacy::privacy_engines::private_swap`, primitive inputs only):
+
+- `resolve_private_swap_statement_v1(&PrivateSwapLedgerStatementInputV1,
+  &PrivateSwapPoolConfigInputV1) -> ResolvedPrivateSwapStatementV1`: the inputs mirror
+  `LedgerSwapStatementV1` and `SwapPoolConfigV1` field for field (network id as its 32 bytes,
+  direction as the byte above, every digest as raw bytes). Resolution checks protocol 1 and
+  profile `APX1`, equal pool ids, depth 6, `max_visits <= 4`, the ladder configuration with both
+  endpoint prices, the recomputed configuration digest, both ranks, and
+  `visits = |active_rank' - active_rank| + 1 <= max_visits` in the direction's sense.
+- `private_swap_statement_digest_v1(&Resolved) -> [u8; 48]`: `S`, computed by the same function
+  the prover's and verifier's transcripts absorb.
+- `private_swap_proof_wire_bound_v1(&Resolved) -> usize`: the exact accepted proof length. Every
+  APX1 proof is zero-padded to the profile's fixed maximum and the decoder refuses any other
+  length, so the bound is one constant for all statements (2,529,520 bytes).
+- `verify_private_swap_stark_v1(&Resolved, &[u8])` and
+  `prove_private_swap_stark_v1_with_rng(&Resolved, &witness, rng)`; the prover verifies its own
+  proof before releasing it.
+
+The node links these functions behind `PrivateSwapProofSystemV1` as
+`Apx1PrivateSwapProofSystemV1` (`crates/iroha_core/src/private_swap/protocol.rs`), which converts
+the ledger statement and the pool configuration field for field (`apx1_statement_input_v1`,
+`apx1_config_input_v1`). A priced registration recomputes `S` of its statement under the pool's
+authenticated configuration and refuses a barrier whose certified digest differs; the ledger never
+sees the proof. `verify_private_swap_proof_v1` is the committee check (exact wire length, at most
+8 MiB, then verification). A member of each leg's committee runs it before its priced Prepare
+vote (`verify_priced_prepare_leg_v1`, `crates/iroha_core/src/private_swap/committee.rs`) on the
+object both committees receive (both leg statements, the swap statement and the APX1 wire, whose
+address is the manifest's `shared_evidence_digest`), after the registration gates, both leg
+statements, the slot-zero pair of each economic role (output commitment 0 and the bytes of
+`audit_plaintext_commitment`) and `P` matched, and before the APZ1 proof of its own leg. The
+phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) stages the verified leg and
+the shared object in the restricted store before it signs; a verifier resource stop or local fault
+answers its class and signs and stages nothing, every other refusal is the uniform one. TODO: the
+APZ1 check of a leg bound to a priced intent is a parameter with no linked verifier (the public
+APZ1 entry derives its binding from an ordinary intent), and no Torii route calls the signer yet.
 
 ## 6. Binding to the settlement
 
@@ -207,16 +262,44 @@ After registration no single party may hold a free option on a locked quote:
   with its own magic (`APX1`), transcript domains and relation descriptor. Quotient masking is
   selected by the profile, not by the `APZ1` magic test in `aggregate_stark.rs`.
 - The standalone verifier derives the copy schedule and coefficients from the public configuration
-  and ranks. Sibling order is public at each level. Both forward evaluations and all inverse
+  and ranks. The whole price construction of §4 (geometric power, reciprocal, final-digit
+  `BinPrice` witness and the reduced operand pairs) is computed natively by the verifier and
+  occupies no trace rows; the trace holds only divisions whose dividend depends on a private
+  amount, each with the oracle's own reduced multiplier and divisor. Sibling order is public at each level. Both forward evaluations and all inverse
   divisions have fixed rows per visited rank, including visits that never enter the inverse path.
   A nontrading visit preserves both reserves and the blind. A trading visit requires a different
   blind. Uniform fresh blinding is a property of the prover's sampling.
-- Existing gadgets: SHA-256 frame hashing (68 rows per block), byte sums, private left/right
-  node selection. New gadget: multiplication of a byte vector by public constants with carries,
-  and comparison against a public constant.
-- Row estimate for K = 4, depth 6: two note openings 680; order opening about 340; per visit two
-  leaf hashes 272 and six levels of old and new node hash plus selection 2,016; arithmetic to be
-  measured. The estimate must be replaced by the built trace's row count before any claim.
+- APX1 uses the shared SHA-256 frame gadget (68 rows per block) and its range-checked byte copy
+  cells. Its integer equations implement public-constant multiplication with carries, Euclidean
+  division, comparison, and minimum of two private amounts. Public rank bits fix the ordering of
+  node inputs at each level.
+- Relation descriptor: `iroha:private-swap:APX1:v1:LadderV1:depth6:K4:public-visit-schedule`,
+  then the note and order frames (`order-expiry=public-u64be`), the pool and node frames, the
+  price rule (`geometric-floor28-public-P-over-10^28:reciprocal-for-negative-id`), the integer
+  gadgets, the trace widths and quotient layout, and the public input
+  (`sha3-384-fixed-width-statement-v1:expiry-height-u64be-after-intent`). The descriptor is the
+  first input of `S` (§5).
+- Built trace rows, for the test fixture (scales 2 and 2, fee 1,234 pips, step 319, active rank
+  32 = id 0, so base input walks ids 0 to −3 and quote input ids 0 to 3; the second visit of a
+  three- or four-visit swap is an empty bin): base input **4,015 / 6,977 / 9,939 / 12,901** rows
+  and quote input **3,861 / 6,663 / 9,465 / 12,273** rows for one to four visits, of 16,384. The
+  four-visit base-input trace has 680 rows for the notes, 204 for the order, 1,088 for the old
+  and new leaves, 6,528 for the two Merkle paths per visit, 3,990 for pricing and reserve updates,
+  and 411 for the remaining bindings (the public expiry among them), comparisons and conservation
+  equations. The independent row-budget test bounds every admitted four-visit configuration by
+  13,123 rows. The APX1 trace has 557 base, 119 auxiliary and 177 fixed columns, with 1,528
+  constraints of maximum degree four.
+- Proof wire: **2,529,520 bytes** for every statement. The encoder zero-pads to the profile's
+  fixed maximum and the decoder refuses any other length; across 24 measured proofs the padding
+  was 147,456 to 178,272 bytes.
+- Measured cost (release `cargo test --release` library test binary, 4-thread rayon pool, three
+  proofs per direction and visit count, 2026-12-10 01:40–01:43 UTC, 16-core host under a
+  one-minute load average of 185 to 219): prove, including the prover's mandatory verification
+  of its own proof, 4.60 to 10.90 s wall and 6.96 to 8.00 s process CPU (median 7.25 s); verify
+  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. Prover CPU does not depend on the visit count
+  because the trace domain is fixed. Wall times on this loaded host are upper bounds: a release
+  build of the earlier APX1 tree on a quiet host measured 1.72 s prove and 0.097 s verify wall.
+  The earlier 206 s prove and 7.3 s verify figures came from the debug (opt-level 0) test build.
 - Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
   answers. The shared driver commits unsalted Merkle leaves. A programmable-oracle simulation
   of the serialized Fiat–Shamir transcript remains open for this profile and for the leg proof.

@@ -266,15 +266,19 @@ pub struct PrivateSettlementOutputRecordV1 {
     name = "iroha_core::private_settlement::global_state::PrivateSettlementGlobalStateV1"
 )]
 pub struct PrivateSettlementGlobalStateV1 {
-    governance: BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolGovernanceProjectionV1>,
-    pools: BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
-    roots: BTreeMap<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
-    nullifiers: BTreeMap<PrivateSettlementNullifierKeyV1, PrivateSettlementFinalizationReferenceV1>,
-    outputs: BTreeMap<PrivateSettlementOutputKeyV1, PrivateSettlementOutputRecordV1>,
-    recipient_index: BTreeMap<PrivacyRecipientIdV1, PrivateSettlementFinalizationReferenceV1>,
-    staged_locks: BTreeMap<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
-    receipts: BTreeMap<Hash, PrivateSettlementReceiptV1>,
-    aborts: BTreeMap<Hash, PrivateSettlementAbortReceiptV1>,
+    pub(crate) governance:
+        BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolGovernanceProjectionV1>,
+    pub(crate) pools: BTreeMap<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
+    pub(crate) roots: BTreeMap<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
+    pub(crate) nullifiers:
+        BTreeMap<PrivateSettlementNullifierKeyV1, PrivateSettlementFinalizationReferenceV1>,
+    pub(crate) outputs: BTreeMap<PrivateSettlementOutputKeyV1, PrivateSettlementOutputRecordV1>,
+    pub(crate) recipient_index:
+        BTreeMap<PrivacyRecipientIdV1, PrivateSettlementFinalizationReferenceV1>,
+    pub(crate) staged_locks:
+        BTreeMap<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
+    pub(crate) receipts: BTreeMap<Hash, PrivateSettlementReceiptV1>,
+    pub(crate) aborts: BTreeMap<Hash, PrivateSettlementAbortReceiptV1>,
 }
 
 /// Outcome of an idempotent global-state operation.
@@ -327,7 +331,7 @@ pub struct PrivateSettlementPoolRotationPlanV1 {
     pub(crate) pool: PrivateSettlementPoolStateV1,
 }
 
-fn governance_origin_matches_current_v1(
+pub(crate) fn governance_origin_matches_current_v1(
     current: &PrivateSettlementPoolGovernanceProjectionV1,
     origin_governance_digest: Hash,
     origin_admitted_at_height: u64,
@@ -347,7 +351,7 @@ fn governance_origin_matches_current_v1(
         && origin.lifecycle.is_active_at(origin_admitted_at_height)
 }
 
-fn receipt_leg_matches_governance_lineage_v1(
+pub(crate) fn receipt_leg_matches_governance_lineage_v1(
     governance: &PrivateSettlementPoolGovernanceProjectionV1,
     receipt: &PrivateSettlementReceiptV1,
     delta: &PrivateSettlementDeltaV1,
@@ -585,7 +589,7 @@ pub fn private_settlement_staged_lock_records_v1(
     Ok(records)
 }
 
-fn prepare_barrier_from_receipt_v1(
+pub(crate) fn prepare_barrier_from_receipt_v1(
     receipt: &PrivateSettlementReceiptV1,
 ) -> Result<PrivateSettlementPrepareBarrierV1, PrivateSettlementGlobalStateErrorV1> {
     let prepared_bundle_digest = receipt
@@ -2105,7 +2109,8 @@ pub mod tests {
             .expect("phase certificate")
     }
 
-    fn recertify_receipt_with_validator_keys(
+    /// Recertify a fixture receipt with the committee in native consensus-key order.
+    pub fn recertify_receipt_with_validator_keys(
         mut receipt: PrivateSettlementReceiptV1,
         validator_keys: &[KeyPair],
     ) -> PrivateSettlementReceiptV1 {
@@ -2258,7 +2263,8 @@ pub mod tests {
             .expect("private-settlement transaction state encodes")
     }
 
-    fn install_private_settlement_authority_fixture(
+    /// Commit the fixture committee as the native owner of every manifest route.
+    pub fn install_private_settlement_authority_fixture(
         state: &crate::state::State,
         manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
         catalog: &PrivateSettlementAuthorityCatalogV1,

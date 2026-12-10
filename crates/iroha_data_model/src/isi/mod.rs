@@ -280,6 +280,13 @@ impl_direct_instruction_box!(
 );
 impl_direct_instruction_box!(crate::isi::private_settlement::AbortAtomicPrivateSettlementV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1);
+impl_direct_instruction_box!(
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+);
 impl_direct_instruction_box!(crate::isi::bridge::SubmitBridgeProof);
 impl_direct_instruction_box!(crate::isi::bridge::RecordBridgeReceipt);
 impl_direct_instruction_box!(crate::isi::asset_alias::SetAssetDefinitionAlias);
@@ -2399,6 +2406,8 @@ pub mod privacy;
 pub mod private_dataspace;
 /// Atomic private cross-dataspace settlement carrier instructions.
 pub mod private_settlement;
+/// Private swap and priced private-settlement carrier instructions.
+pub mod private_swap;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).

@@ -652,6 +652,7 @@ fn fri_parameters_v1(
 ) -> AggregateStarkParametersV1 {
     AggregateStarkParametersV1 {
         proof_magic: *b"X5S1",
+        quotient_mask_domain: None,
         proof_version: ZK_X509_PROOF_VERSION_V1,
         fri_commitment_layout:
             crate::privacy_engines::aggregate_stark::AggregateFriCommitmentLayoutV1::Paired,

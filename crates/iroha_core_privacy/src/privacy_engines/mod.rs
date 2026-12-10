@@ -16,6 +16,7 @@ pub mod orchard;
 pub mod p256;
 pub mod pq_masp;
 pub(crate) mod privacy_outer_hash;
+pub mod private_swap;
 #[path = "zk_x509/private_table.rs"]
 mod private_table;
 #[doc(hidden)]

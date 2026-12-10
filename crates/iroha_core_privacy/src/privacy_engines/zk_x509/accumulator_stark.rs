@@ -294,6 +294,7 @@ const CA_GRINDING_NONCE_DOMAIN_V1: &[u8] =
 pub(super) const CA_AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: CA_INNER_PROOF_MAGIC_V1,
+        quotient_mask_domain: None,
         proof_version: ZK_X509_PROOF_VERSION_V1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: CA_SECURITY_LANES_V1,

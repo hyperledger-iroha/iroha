@@ -22,23 +22,26 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 pub const PRIVATE_NOTE_TRACE_LOG2_V1: u8 = 14;
 pub const PRIVATE_NOTE_TRACE_SIZE_V1: usize = 1 << PRIVATE_NOTE_TRACE_LOG2_V1;
-pub(super) const PRIVATE_NOTE_COPY_WIDTH_V1: usize = 8;
+pub(in crate::privacy_engines) const PRIVATE_NOTE_COPY_WIDTH_V1: usize = 8;
 pub(super) const PRIVATE_NOTE_SHA_SCHEDULE_WORDS_V1: usize = 64;
 pub(super) const PRIVATE_NOTE_SHA_STATE_WORDS_V1: usize = 8;
 pub(super) const PRIVATE_NOTE_SHA_BIT_GROUPS_V1: usize = 11;
-pub(super) const PRIVATE_NOTE_SHA_BITS_PER_GROUP_V1: usize = 32;
+pub(in crate::privacy_engines) const PRIVATE_NOTE_SHA_BITS_PER_GROUP_V1: usize = 32;
 pub(super) const PRIVATE_NOTE_SHA_BIT_COLUMNS_V1: usize =
     PRIVATE_NOTE_SHA_BIT_GROUPS_V1 * PRIVATE_NOTE_SHA_BITS_PER_GROUP_V1;
-pub(super) const COPY_OFFSET: usize = 0;
-pub(super) const SHA_SCHEDULE_OFFSET: usize = COPY_OFFSET + PRIVATE_NOTE_COPY_WIDTH_V1;
-pub(super) const SHA_INITIAL_STATE_OFFSET: usize =
+pub(in crate::privacy_engines) const COPY_OFFSET: usize = 0;
+pub(in crate::privacy_engines) const SHA_SCHEDULE_OFFSET: usize =
+    COPY_OFFSET + PRIVATE_NOTE_COPY_WIDTH_V1;
+pub(in crate::privacy_engines) const SHA_INITIAL_STATE_OFFSET: usize =
     SHA_SCHEDULE_OFFSET + PRIVATE_NOTE_SHA_SCHEDULE_WORDS_V1;
-pub(super) const SHA_STATE_OFFSET: usize =
+pub(in crate::privacy_engines) const SHA_STATE_OFFSET: usize =
     SHA_INITIAL_STATE_OFFSET + PRIVATE_NOTE_SHA_STATE_WORDS_V1;
-pub(super) const SHA_BITS_OFFSET: usize = SHA_STATE_OFFSET + PRIVATE_NOTE_SHA_STATE_WORDS_V1;
-pub(super) const SHA_T1_OFFSET: usize = SHA_BITS_OFFSET + PRIVATE_NOTE_SHA_BIT_COLUMNS_V1;
-pub(super) const SHA_T2_OFFSET: usize = SHA_T1_OFFSET + 1;
-pub(super) const SHA_CARRY_OFFSET: usize = SHA_T2_OFFSET + 1;
+pub(in crate::privacy_engines) const SHA_BITS_OFFSET: usize =
+    SHA_STATE_OFFSET + PRIVATE_NOTE_SHA_STATE_WORDS_V1;
+pub(in crate::privacy_engines) const SHA_T1_OFFSET: usize =
+    SHA_BITS_OFFSET + PRIVATE_NOTE_SHA_BIT_COLUMNS_V1;
+pub(in crate::privacy_engines) const SHA_T2_OFFSET: usize = SHA_T1_OFFSET + 1;
+pub(in crate::privacy_engines) const SHA_CARRY_OFFSET: usize = SHA_T2_OFFSET + 1;
 pub(super) const SHA_CARRY_WIDTH: usize = 18;
 pub(super) const SCRATCH_OFFSET: usize = SHA_CARRY_OFFSET + SHA_CARRY_WIDTH;
 pub(super) const SCRATCH_WIDTH: usize = 96;
@@ -65,7 +68,7 @@ pub(super) const SCRATCH_VM_DIFFERENCE: usize = SCRATCH_VM_CARRY_AFTER + 1;
 pub(super) const SCRATCH_VM_RESULT: usize = SCRATCH_VM_DIFFERENCE + 1;
 pub(super) const SCRATCH_VM_RESULT_BITS_OFFSET: usize = SCRATCH_VM_RESULT + 1;
 pub(super) const SCRATCH_VM_DIFFERENCE_BITS_OFFSET: usize = SCRATCH_VM_RESULT_BITS_OFFSET + 8;
-pub(super) const SHA256_INITIAL_STATE_V1: [u32; 8] = [
+pub(in crate::privacy_engines) const SHA256_INITIAL_STATE_V1: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
     0x3c6e_f372,
@@ -75,7 +78,7 @@ pub(super) const SHA256_INITIAL_STATE_V1: [u32; 8] = [
     0x1f83_d9ab,
     0x5be0_cd19,
 ];
-pub(super) const SHA256_ROUND_CONSTANTS_V1: [u32; 64] = [
+pub(in crate::privacy_engines) const SHA256_ROUND_CONSTANTS_V1: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
     0xb5c0_fbcf,
@@ -171,7 +174,7 @@ define_note_air_trace_core_v1! {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(variant_size_differences)]
-pub(super) enum PrivateNoteFixedRowV1 {
+pub(in crate::privacy_engines) enum PrivateNoteFixedRowV1 {
     ShaRound {
         round: u8,
         invocation: u8,
@@ -224,7 +227,7 @@ pub(super) enum PrivateNoteFixedRowV1 {
     Padding,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SumSideV1 {
+pub(in crate::privacy_engines) enum SumSideV1 {
     Inputs,
     Outputs,
     Conservation,

@@ -8,6 +8,7 @@
 
 mod admission;
 mod inventory;
+mod priced;
 
 pub use admission::{
     admit_private_settlement_provisional_upload_v1,
@@ -21,6 +22,9 @@ use fault_tests::PrivateDirectory;
 #[cfg(test)]
 use inventory::SidecarInventorySlotV1;
 use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
+#[cfg(test)]
+pub(crate) use priced::tests::{priced_shared_record_admitted_v1, priced_shared_record_len_v1};
+use priced::{PRICED_DIRECTORY_V1, PricedCustodyIndexV1, load_priced_custody_v1};
 
 #[cfg(test)]
 use super::state::private_settlement_approvals_digest_v1;
@@ -1624,6 +1628,8 @@ struct SidecarStoreStateV1 {
     next_pending_ticket: u64,
     canonical_bytes: u64,
     accounting: SidecarAccountingV1,
+    /// Priced committee records under `.priced`, outside `canonical_bytes`.
+    priced: PricedCustodyIndexV1,
     poisoned: bool,
 }
 
@@ -4509,8 +4515,9 @@ fn indexed_metadata_v1(
 }
 
 // A promotion publishes one certified record before deleting its provisional
-// counterpart. A crash may leave one extra record alongside staging, inventory and its size.
-const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 4;
+// counterpart. A crash may leave one extra record alongside staging, inventory,
+// its size and the priced directory.
+const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 5;
 // The operation mutex and persistent exclusive lock serialize atomic writers;
 // open cleans a prior interrupted publication before admitting another operation.
 const SIDECAR_MAX_STAGED_FILES_V1: usize = 1;
@@ -4628,7 +4635,10 @@ fn open_sidecar_staging_v1(
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         if !matches!(
             name,
-            SIDECAR_STAGING_DIRECTORY_V1 | INVENTORY_DIRECTORY | INVENTORY_SIZE
+            SIDECAR_STAGING_DIRECTORY_V1
+                | INVENTORY_DIRECTORY
+                | INVENTORY_SIZE
+                | PRICED_DIRECTORY_V1
         ) && parse_sidecar_file_name_v1(name).is_err()
             && parse_provisional_file_name_v1(name).is_err()
         {
@@ -4651,7 +4661,10 @@ fn reconcile_sidecar_staging_v1(
         .entries(SIDECAR_MAX_COMMITTED_NAMES_V1)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     for name in &names {
-        if name == SIDECAR_STAGING_DIRECTORY_V1 || name == INVENTORY_DIRECTORY {
+        if name == SIDECAR_STAGING_DIRECTORY_V1
+            || name == INVENTORY_DIRECTORY
+            || name == PRICED_DIRECTORY_V1
+        {
             continue;
         }
         let name = name
@@ -4718,6 +4731,7 @@ fn load_file_store_v1(
         next_pending_ticket: 0,
         canonical_bytes: 0,
         accounting: SidecarAccountingV1::default(),
+        priced: PricedCustodyIndexV1::default(),
         poisoned: false,
     };
     let mut entries = root
@@ -4737,7 +4751,10 @@ fn load_file_store_v1(
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         if matches!(
             name.as_str(),
-            SIDECAR_STAGING_DIRECTORY_V1 | INVENTORY_DIRECTORY | INVENTORY_SIZE
+            SIDECAR_STAGING_DIRECTORY_V1
+                | INVENTORY_DIRECTORY
+                | INVENTORY_SIZE
+                | PRICED_DIRECTORY_V1
         ) {
             continue;
         }
@@ -4819,6 +4836,7 @@ fn load_file_store_v1(
     if record_count > PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
     }
+    load_priced_custody_v1(root, &mut state)?;
     state.inventory =
         InventoryIndex::recover(root, inventory_directory, staging, inventory_size, &state)?;
     for digest in promoted {
@@ -5508,6 +5526,7 @@ pub(crate) mod tests {
             next_pending_ticket: 0,
             canonical_bytes: 0,
             accounting: SidecarAccountingV1::default(),
+            priced: PricedCustodyIndexV1::default(),
             poisoned: false,
         };
 

@@ -8090,6 +8090,33 @@ fn validate_account_signing_key_persistence_cut(
     Ok(())
 }
 
+/// Validate the private-swap tables together with the note tables they share with ordinary
+/// private settlement, at the current cut and at the predecessor of the last block.
+///
+/// A cut without any private-swap row is left to the ordinary validator. The decoded World
+/// does not know its network yet: the derived pool identifiers and the bundles' network are
+/// compared with the node's network when the State is assembled
+/// (`State::validate_private_swap_network_binding`).
+fn validate_private_swap_persistence(world: &World) -> Result<(), json::Error> {
+    let invalid = |cut: &str, error: crate::private_swap::recovery::PrivateSwapRecoveryErrorV1| {
+        json::Error::InvalidField {
+            field: "world.private_swap_state".to_owned(),
+            message: format!("invalid {cut} private-swap projection: {error}"),
+        }
+    };
+    crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1(
+        world, None,
+    )
+    .map_err(|error| invalid("current", error))?;
+    // Observing the real MV predecessor never commits or consumes its undo map.
+    crate::state::private_swap_execution::validate_private_settlement_and_swap_predecessor_v1(world)
+        .map_err(|error| invalid("predecessor", error))
+}
+
+#[cfg(test)]
+#[path = "private_swap_snapshot_tests.rs"]
+mod private_swap_persistence_tests;
+
 fn validate_account_signing_key_persistence(world: &World) -> Result<(), json::Error> {
     validate_account_signing_key_persistence_cut(
         &world.account_signing_keys.view(),
@@ -8878,21 +8905,48 @@ fn decode_world_fields(
         Hash,
         iroha_data_model::nexus::PrivateSettlementAbortReceiptV1,
     > = take_required(&mut map, "private_settlement_aborts")?;
-    crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1(
-        &private_settlement_governance.view(),
-        &private_settlement_pools.view(),
-        &private_settlement_roots.view(),
-        &private_settlement_nullifiers.view(),
-        &private_settlement_outputs.view(),
-        &private_settlement_recipient_index.view(),
-        &private_settlement_staged_locks.view(),
-        &private_settlement_receipts.view(),
-        &private_settlement_aborts.view(),
-    )
-    .map_err(|error| json::Error::InvalidField {
-        field: "world.private_settlement_state".to_owned(),
-        message: error.to_string(),
-    })?;
+    let private_swap_pools: Storage<
+        iroha_data_model::nexus::SwapPoolIdV1,
+        iroha_data_model::nexus::SwapPoolRecordV1,
+    > = take_required(&mut map, "private_swap_pools")?;
+    let priced_settlement_bundles: Storage<
+        iroha_data_model::nexus::PricedBundleIdV1,
+        iroha_data_model::nexus::PricedBundleStateV1,
+    > = take_required(&mut map, "priced_settlement_bundles")?;
+    let private_swap_head_locks: Storage<
+        iroha_data_model::nexus::SwapPoolIdV1,
+        iroha_data_model::nexus::SwapHeadLockV1,
+    > = take_required(&mut map, "private_swap_head_locks")?;
+    let private_swap_transitions: Storage<
+        iroha_data_model::nexus::SwapTransitionKeyV1,
+        iroha_data_model::nexus::SwapTransitionRecordV1,
+    > = take_required(&mut map, "private_swap_transitions")?;
+    // Priced settlements share note pools, roots, replay keys and resource locks with the
+    // ordinary family, so the ordinary validator alone would refuse their rows. A World
+    // with any private-swap row is validated as one state, at both cuts, by
+    // `validate_private_swap_persistence` once the World is assembled.
+    if crate::private_swap::recovery::private_swap_tables_are_empty_v1(
+        &private_swap_pools.view(),
+        &priced_settlement_bundles.view(),
+        &private_swap_head_locks.view(),
+        &private_swap_transitions.view(),
+    ) {
+        crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1(
+            &private_settlement_governance.view(),
+            &private_settlement_pools.view(),
+            &private_settlement_roots.view(),
+            &private_settlement_nullifiers.view(),
+            &private_settlement_outputs.view(),
+            &private_settlement_recipient_index.view(),
+            &private_settlement_staged_locks.view(),
+            &private_settlement_receipts.view(),
+            &private_settlement_aborts.view(),
+        )
+        .map_err(|error| json::Error::InvalidField {
+            field: "world.private_settlement_state".to_owned(),
+            message: error.to_string(),
+        })?;
+    }
     let privacy_pgc_accounts: Storage<
         crate::privacy_state::PrivacyPgcAccountKeyV1,
         crate::privacy_state::PrivacyPgcAccountStateV1,
@@ -9319,6 +9373,10 @@ fn decode_world_fields(
         game_partitions,
         account_signing_keys,
         account_signing_key_reservations,
+        private_swap_pools,
+        priced_settlement_bundles,
+        private_swap_head_locks,
+        private_swap_transitions,
         runtime_obligations,
         runtime_deferred_consents,
         runtime_amx_captures,
@@ -9737,6 +9795,7 @@ fn parse_world(
     ivm_seed: &IvmSeed<'_, World>,
 ) -> Result<World, StateRestoreError> {
     let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
+    validate_private_swap_persistence(&world)?;
     child_runtime_snapshot::validate_world(&world, execution_budget)?;
     generic_carrier_snapshot::validate_world(&world, execution_budget)?;
     runtime_support_restore::validate(&world.view())?;

@@ -14,7 +14,7 @@ pub mod test_fixtures;
 
 mod facade;
 mod relation;
-mod stark;
+pub(super) mod stark;
 mod wallet;
 
 pub use facade::{
@@ -33,6 +33,8 @@ pub use relation::{
 };
 #[cfg(test)]
 pub use wallet::AtomicPrivateSettlementBootstrapPlanV1;
+#[cfg(test)]
+pub(crate) use wallet::tests::funded_quotient_proof_fixture;
 pub use wallet::{
     ATOMIC_PRIVATE_SETTLEMENT_RESERVATION_MAX_BYTES_V1,
     ATOMIC_PRIVATE_SETTLEMENT_WALLET_BUNDLE_MAX_BYTES_V1,

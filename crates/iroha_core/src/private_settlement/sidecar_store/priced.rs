@@ -1,0 +1,479 @@
+//! Priced committee custody: the shared evidence object and the staged
+//! result of a member's own priced leg.
+//!
+//! Before a member signs a priced Prepare body it stages two objects under
+//! `.priced` in the store root, each a canonical Norito record with its own
+//! magic and file extension:
+//!
+//! - the shared evidence object both committees received (`APW1`,
+//!   `<address>.apw1`), addressed by its shared evidence digest and written
+//!   once however many legs reference it;
+//! - the verified result of the member's own leg (`APQ1`, `<key>.apq1`),
+//!   addressed by the digest of its `(bundle, ordinal)` key, so that a member
+//!   never stages two different results for one leg.
+//!
+//! The shared object is written first. A crash between the two writes leaves
+//! an unreferenced shared object and no staged leg, so no vote was signed; a
+//! staged leg whose shared object is missing refuses the store at open. Both
+//! writes go through the store's writer lock, staging namespace and atomic
+//! create-new publication, and the store stays poisoned if either fails.
+//!
+//! A new shared object must fit the store's new-record envelope
+//! ([`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`], 11 MiB): an
+//! APX1 wire of at most `PRIVATE_SWAP_MAX_PROOF_BYTES_V1` (8 MiB) and both
+//! leg statements do. Priced records are charged against the configured
+//! record count and byte total together with the ordinary records.
+//!
+//! A priced leg is refused while a live priced leg (not past its expiry) or
+//! a staged ordinary leg holds its parent head, a nullifier or an output
+//! commitment of the same note pool.
+//!
+//! TODO: an inventory kind for certified priced custody; per-sponsor quota
+//! charging with independent retention pins; ordinary admission and staging
+//! that count priced bytes and consult live priced reservations; prune of
+//! terminal and unreferenced priced objects; the priced Commit vote, Prepare-QC
+//! handoff and peer repair reading these records.
+
+use std::collections::BTreeMap;
+
+use norito::codec::{Decode, Encode};
+
+use super::{
+    Hash, PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1,
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1, PrivateDirectory,
+    PrivateSettlementFileSidecarStoreV1, PrivateSettlementReservationKeysV1,
+    PrivateSettlementSidecarStoreErrorV1 as Error, PublishMode, SIDECAR_RECORD_EXTENSION_V1,
+    SidecarStoreStateV1, ensure_healthy_v1, ensure_reservations_available_v1,
+    parse_sidecar_file_name_v1, read_private_journal_bytes_v1, sidecar_file_name_v1,
+    validate_sidecar_target_v1, validate_sidecar_writer_v1,
+};
+use crate::private_swap::committee::{PricedSharedEvidenceV1, PricedVerifiedLegV1};
+
+/// Root child holding every priced record.
+pub(super) const PRICED_DIRECTORY_V1: &str = ".priced";
+const PRICED_SHARED_EVIDENCE_MAGIC_V1: [u8; 4] = *b"APW1";
+const PRICED_SHARED_EVIDENCE_EXTENSION_V1: &str = ".apw1";
+const PRICED_STAGED_PREPARE_MAGIC_V1: [u8; 4] = *b"APQ1";
+const PRICED_STAGED_PREPARE_EXTENSION_V1: &str = ".apq1";
+const PRICED_RECORD_VERSION_V1: u8 = 1;
+const PRICED_STAGED_LEG_KEY_DOMAIN_V1: &[u8] =
+    b"iroha:nexus:priced-private-settlement:committee-staged-leg:v1\0";
+/// Maximum canonical bytes of one staged Prepare record; it holds one phase
+/// body, three digests, two nullifiers and three commitments.
+const PRICED_STAGED_PREPARE_MAX_BYTES_V1: u64 = 64 * 1024;
+/// Most names `.priced` may hold: one shared object and one staged leg per
+/// record the store can hold.
+const PRICED_MAX_NAMES_V1: usize = 2 * PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1;
+
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::DurablePricedSharedEvidenceV1"
+)]
+struct DurablePricedSharedEvidenceV1 {
+    magic: [u8; 4],
+    version: u8,
+    evidence: PricedSharedEvidenceV1,
+}
+
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::private_settlement::sidecar_store::DurablePricedStagedPrepareV1"
+)]
+struct DurablePricedStagedPrepareV1 {
+    magic: [u8; 4],
+    version: u8,
+    verified: PricedVerifiedLegV1,
+}
+
+/// In-memory index of the priced records, rebuilt at open.
+#[derive(Debug, Default)]
+pub(super) struct PricedCustodyIndexV1 {
+    /// `.priced`, once it exists.
+    directory: Option<PrivateDirectory>,
+    /// Staged legs by the digest of their `(bundle, ordinal)` key.
+    staged: BTreeMap<Hash, PricedVerifiedLegV1>,
+    /// Canonical bytes of every shared object by address.
+    shared: BTreeMap<Hash, u64>,
+    /// Canonical bytes of every priced record.
+    canonical_bytes: u64,
+}
+
+impl PricedCustodyIndexV1 {
+    fn record_count(&self) -> usize {
+        self.staged.len() + self.shared.len()
+    }
+}
+
+/// The address of the staged result of leg `leg_ordinal` of `bundle_id`.
+fn priced_staged_leg_key_v1(bundle_id: Hash, leg_ordinal: u8) -> Hash {
+    let bundle: [u8; Hash::LENGTH] = bundle_id.into();
+    Hash::new_from_chunks(&[PRICED_STAGED_LEG_KEY_DOMAIN_V1, &bundle, &[leg_ordinal]])
+}
+
+fn priced_file_name_v1(digest: Hash, extension: &str) -> String {
+    let mut name = sidecar_file_name_v1(digest);
+    name.truncate(name.len() - SIDECAR_RECORD_EXTENSION_V1.len());
+    name.push_str(extension);
+    name
+}
+
+fn parse_priced_file_name_v1(name: &str, extension: &str) -> Result<Hash, Error> {
+    let stem = name.strip_suffix(extension).ok_or(Error::Corrupt)?;
+    let digest = parse_sidecar_file_name_v1(&format!("{stem}{SIDECAR_RECORD_EXTENSION_V1}"))?;
+    if priced_file_name_v1(digest, extension) != name {
+        return Err(Error::Corrupt);
+    }
+    Ok(digest)
+}
+
+/// The canonical record of one shared object, refused beyond the new-record
+/// envelope.
+fn encode_priced_shared_record_v1(evidence: &PricedSharedEvidenceV1) -> Result<Vec<u8>, Error> {
+    let bytes = norito::encode_canonical(&DurablePricedSharedEvidenceV1 {
+        magic: PRICED_SHARED_EVIDENCE_MAGIC_V1,
+        version: PRICED_RECORD_VERSION_V1,
+        evidence: evidence.clone(),
+    })
+    .map_err(|_| Error::InvalidSidecar)?;
+    if bytes.len() as u64 > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 {
+        return Err(Error::CapacityExceeded);
+    }
+    Ok(bytes)
+}
+
+fn encode_priced_staged_record_v1(verified: &PricedVerifiedLegV1) -> Result<Vec<u8>, Error> {
+    let bytes = norito::encode_canonical(&DurablePricedStagedPrepareV1 {
+        magic: PRICED_STAGED_PREPARE_MAGIC_V1,
+        version: PRICED_RECORD_VERSION_V1,
+        verified: verified.clone(),
+    })
+    .map_err(|_| Error::InvalidSidecar)?;
+    if bytes.len() as u64 > PRICED_STAGED_PREPARE_MAX_BYTES_V1 {
+        return Err(Error::CapacityExceeded);
+    }
+    Ok(bytes)
+}
+
+/// The ordinary reservation keys a priced leg would take.
+fn priced_reservation_keys_v1(
+    verified: &PricedVerifiedLegV1,
+) -> PrivateSettlementReservationKeysV1 {
+    let keys = verified.keys();
+    PrivateSettlementReservationKeysV1 {
+        pool_head: (
+            keys.route,
+            keys.pool_id,
+            keys.parent_epoch,
+            keys.parent_root,
+        ),
+        nullifiers: keys
+            .nullifiers
+            .iter()
+            .map(|nullifier| (keys.route, keys.pool_id, *nullifier))
+            .collect(),
+        output_commitments: keys
+            .output_commitments
+            .iter()
+            .map(|commitment| (keys.route, keys.pool_id, *commitment))
+            .collect(),
+    }
+}
+
+/// Load and check every priced record at open.
+///
+/// A record with another name, magic or version, a non-canonical or
+/// malformed record, a record whose name is not its address, and a staged
+/// leg whose shared object is missing all refuse the store.
+pub(super) fn load_priced_custody_v1(
+    root: &PrivateDirectory,
+    state: &mut SidecarStoreStateV1,
+) -> Result<(), Error> {
+    let Some(directory) = root
+        .open_child_optional(PRICED_DIRECTORY_V1)
+        .map_err(|_| Error::Corrupt)?
+    else {
+        return Ok(());
+    };
+    let names = directory
+        .entries(PRICED_MAX_NAMES_V1)
+        .map_err(|_| Error::Corrupt)?;
+    let mut index = PricedCustodyIndexV1::default();
+    for name in names {
+        let name = name.into_string().map_err(|_| Error::Corrupt)?;
+        let length = if name.ends_with(PRICED_SHARED_EVIDENCE_EXTENSION_V1) {
+            let address = parse_priced_file_name_v1(&name, PRICED_SHARED_EVIDENCE_EXTENSION_V1)?;
+            let bytes = read_private_journal_bytes_v1(
+                &directory,
+                &name,
+                PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
+            )?;
+            let record = norito::decode_canonical::<DurablePricedSharedEvidenceV1>(&bytes)
+                .map_err(|_| Error::Corrupt)?;
+            if record.magic != PRICED_SHARED_EVIDENCE_MAGIC_V1
+                || record.version != PRICED_RECORD_VERSION_V1
+                || record.evidence.digest().map_err(|_| Error::Corrupt)? != address
+            {
+                return Err(Error::Corrupt);
+            }
+            let length = bytes.len() as u64;
+            index.shared.insert(address, length);
+            length
+        } else {
+            let key = parse_priced_file_name_v1(&name, PRICED_STAGED_PREPARE_EXTENSION_V1)?;
+            let bytes = read_private_journal_bytes_v1(
+                &directory,
+                &name,
+                PRICED_STAGED_PREPARE_MAX_BYTES_V1,
+            )?;
+            let record = norito::decode_canonical::<DurablePricedStagedPrepareV1>(&bytes)
+                .map_err(|_| Error::Corrupt)?;
+            let verified = record.verified;
+            if record.magic != PRICED_STAGED_PREPARE_MAGIC_V1
+                || record.version != PRICED_RECORD_VERSION_V1
+                || !verified.is_well_formed()
+                || priced_staged_leg_key_v1(verified.bundle_id().0, verified.leg_ordinal()) != key
+            {
+                return Err(Error::Corrupt);
+            }
+            index.staged.insert(key, verified);
+            bytes.len() as u64
+        };
+        index.canonical_bytes = index
+            .canonical_bytes
+            .checked_add(length)
+            .ok_or(Error::CapacityExceeded)?;
+    }
+    if index.staged.values().any(|verified| {
+        !index
+            .shared
+            .contains_key(&verified.shared_evidence_digest())
+    }) {
+        return Err(Error::Corrupt);
+    }
+    index.directory = Some(directory);
+    state.priced = index;
+    Ok(())
+}
+
+impl PrivateSettlementFileSidecarStoreV1 {
+    /// Durably stage one verified priced leg together with the shared evidence
+    /// it was verified against.
+    ///
+    /// Returns once both records are durable; an exact retry of the staged
+    /// result writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conflict`] when another result is staged for the leg
+    /// or a live priced leg or a staged ordinary leg holds one of its keys,
+    /// [`Error::CapacityExceeded`] beyond the envelope or the configured
+    /// bounds, [`Error::InvalidSidecar`] for evidence that is not the leg's,
+    /// and a storage error otherwise.
+    pub(crate) fn stage_priced_prepare_v1(
+        &self,
+        shared: &PricedSharedEvidenceV1,
+        verified: &PricedVerifiedLegV1,
+    ) -> Result<(), Error> {
+        if !verified.is_well_formed() {
+            return Err(Error::InvalidTransition);
+        }
+        let address = shared.digest().map_err(|_| Error::InvalidSidecar)?;
+        if address != verified.shared_evidence_digest() {
+            return Err(Error::InvalidSidecar);
+        }
+        let shared_bytes = encode_priced_shared_record_v1(shared)?;
+        let staged_bytes = encode_priced_staged_record_v1(verified)?;
+        let key = priced_staged_leg_key_v1(verified.bundle_id().0, verified.leg_ordinal());
+
+        let mut guard = self.state.lock().map_err(|_| Error::Backend)?;
+        let state = &mut *guard;
+        ensure_healthy_v1(state)?;
+        if let Some(existing) = state.priced.staged.get(&key) {
+            return if existing.same_result_as(verified) {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        ensure_reservations_available_v1(state, key, Some(&priced_reservation_keys_v1(verified)))?;
+        let height = verified.verified_at_height();
+        if state.priced.staged.values().any(|other| {
+            other.prepare_body().expiry_height >= height && other.overlaps(verified.keys())
+        }) {
+            return Err(Error::Conflict);
+        }
+        let new_shared = !state.priced.shared.contains_key(&address);
+        let added_bytes = staged_bytes.len() as u64
+            + if new_shared {
+                shared_bytes.len() as u64
+            } else {
+                0
+            };
+        let added_records = 1 + usize::from(new_shared);
+        let total_bytes = state
+            .canonical_bytes
+            .checked_add(state.priced.canonical_bytes)
+            .and_then(|total| total.checked_add(added_bytes))
+            .ok_or(Error::CapacityExceeded)?;
+        let total_records = state.index.len()
+            + state.provisional_index.len()
+            + state.priced.record_count()
+            + added_records;
+        if total_bytes > self.config.max_total_bytes || total_records > self.config.max_records {
+            return Err(Error::CapacityExceeded);
+        }
+
+        // Any error from here on requires a fresh scan at the next open.
+        state.poisoned = true;
+        if state.priced.directory.is_none() {
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            let directory = self
+                .root
+                .create_child(PRICED_DIRECTORY_V1)
+                .map_err(|_| Error::Backend)?;
+            self.root.sync().map_err(|_| Error::Backend)?;
+            state.priced.directory = Some(directory);
+        }
+        let directory = state.priced.directory.as_ref().ok_or(Error::Backend)?;
+        if new_shared {
+            self.persist_priced_record_v1(
+                directory,
+                &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
+                &shared_bytes,
+            )?;
+        }
+        self.persist_priced_record_v1(
+            directory,
+            &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
+            &staged_bytes,
+        )?;
+        state
+            .priced
+            .shared
+            .insert(address, shared_bytes.len() as u64);
+        state.priced.staged.insert(key, verified.clone());
+        state.priced.canonical_bytes += added_bytes;
+        state.poisoned = false;
+        Ok(())
+    }
+
+    /// The staged result of leg `leg_ordinal` of `bundle_id`, if any.
+    ///
+    /// TODO: the priced Commit vote and Prepare-QC repair read staged legs and
+    /// shared evidence through this and [`Self::priced_shared_evidence_v1`];
+    /// until they exist only tests read them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the store is poisoned.
+    #[cfg(test)]
+    pub(crate) fn staged_priced_prepare_v1(
+        &self,
+        bundle_id: Hash,
+        leg_ordinal: u8,
+    ) -> Result<Option<PricedVerifiedLegV1>, Error> {
+        let state = self.state.lock().map_err(|_| Error::Backend)?;
+        ensure_healthy_v1(&state)?;
+        Ok(state
+            .priced
+            .staged
+            .get(&priced_staged_leg_key_v1(bundle_id, leg_ordinal))
+            .cloned())
+    }
+
+    /// The shared evidence object at `address`, if this store holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Corrupt`] for a record that no longer matches its
+    /// address, and a storage error otherwise.
+    #[cfg(test)]
+    pub(crate) fn priced_shared_evidence_v1(
+        &self,
+        address: Hash,
+    ) -> Result<Option<PricedSharedEvidenceV1>, Error> {
+        let state = self.state.lock().map_err(|_| Error::Backend)?;
+        ensure_healthy_v1(&state)?;
+        if !state.priced.shared.contains_key(&address) {
+            return Ok(None);
+        }
+        let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        let bytes = read_private_journal_bytes_v1(
+            directory,
+            &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
+        )?;
+        let record = norito::decode_canonical::<DurablePricedSharedEvidenceV1>(&bytes)
+            .map_err(|_| Error::Corrupt)?;
+        if record.evidence.digest().map_err(|_| Error::Corrupt)? != address {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(record.evidence))
+    }
+
+    fn persist_priced_record_v1(
+        &self,
+        directory: &PrivateDirectory,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        validate_sidecar_target_v1(directory, name, false)?;
+        directory
+            .write_atomic_from_staging(&self.staging, name, bytes, PublishMode::CreateNew)
+            .map_err(|_| Error::Backend)?;
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! Bounds and file names of the priced records.
+
+    use super::*;
+
+    /// The canonical length of the shared record of `evidence`.
+    pub(crate) fn priced_shared_record_len_v1(evidence: &PricedSharedEvidenceV1) -> usize {
+        norito::encode_canonical(&DurablePricedSharedEvidenceV1 {
+            magic: PRICED_SHARED_EVIDENCE_MAGIC_V1,
+            version: PRICED_RECORD_VERSION_V1,
+            evidence: evidence.clone(),
+        })
+        .expect("encode the shared record")
+        .len()
+    }
+
+    /// Whether the store's envelope admits the shared record of `evidence`.
+    pub(crate) fn priced_shared_record_admitted_v1(
+        evidence: &PricedSharedEvidenceV1,
+    ) -> Result<(), Error> {
+        encode_priced_shared_record_v1(evidence).map(|_| ())
+    }
+
+    #[test]
+    fn priced_record_names_round_trip_and_refuse_other_extensions() {
+        let digest = Hash::new(b"priced record name");
+        for extension in [
+            PRICED_SHARED_EVIDENCE_EXTENSION_V1,
+            PRICED_STAGED_PREPARE_EXTENSION_V1,
+        ] {
+            let name = priced_file_name_v1(digest, extension);
+            assert_eq!(name.len(), 64 + extension.len());
+            assert_eq!(parse_priced_file_name_v1(&name, extension), Ok(digest));
+            assert_eq!(
+                parse_priced_file_name_v1(&name.to_uppercase(), extension),
+                Err(Error::Corrupt)
+            );
+        }
+        let shared = priced_file_name_v1(digest, PRICED_SHARED_EVIDENCE_EXTENSION_V1);
+        assert_eq!(
+            parse_priced_file_name_v1(&shared, PRICED_STAGED_PREPARE_EXTENSION_V1),
+            Err(Error::Corrupt)
+        );
+        assert_ne!(
+            priced_staged_leg_key_v1(digest, 0),
+            priced_staged_leg_key_v1(digest, 1)
+        );
+    }
+}

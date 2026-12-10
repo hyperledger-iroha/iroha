@@ -357,7 +357,10 @@ fn complete_rows(
 /// Print a complete current capture only after every typed record has succeeded.
 pub(super) fn print_all(records: &[Record]) {
     let mut proposed = proposed_rows(SOURCE);
-    for (name, row) in proposed_rows(super::IRONWOOD_RECORD_SOURCE) {
+    for (name, row) in proposed_rows(super::IRONWOOD_RECORD_SOURCE)
+        .into_iter()
+        .chain(proposed_rows(super::PRIVATE_SWAP_RECORD_SOURCE))
+    {
         assert!(
             proposed.insert(name, row).is_none(),
             "additive fixture identities are disjoint"
@@ -375,6 +378,12 @@ pub(super) fn print_all(records: &[Record]) {
             "ironwood_input_sha256",
             Value::String(hex::encode(Sha256::digest(
                 super::IRONWOOD_RECORD_SOURCE.as_bytes(),
+            ))),
+        ),
+        (
+            "private_swap_input_sha256",
+            Value::String(hex::encode(Sha256::digest(
+                super::PRIVATE_SWAP_RECORD_SOURCE.as_bytes(),
             ))),
         ),
         (
