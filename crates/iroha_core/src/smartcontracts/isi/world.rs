@@ -17691,7 +17691,8 @@ pub mod isi {
                             .map_err(|err| {
                                 InstructionExecutionError::InvariantViolation(
                                     format!(
-                                        "account alias `{label:?}` could not resolve its qualified domain: {err}"
+                                        "account alias `{label:?}` could not resolve its qualified domain: {err}",
+                                        label = crate::stable_debug::Ascii(&label),
                                     )
                                     .into(),
                                 )

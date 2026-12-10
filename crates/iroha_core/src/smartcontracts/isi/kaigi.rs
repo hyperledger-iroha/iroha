@@ -1811,7 +1811,8 @@ pub(crate) fn ensure_kaigi_account_rekey_records_can_be_removed(
                 Error::InvariantViolation(
                     format!(
                         "cannot remove account alias {alias:?} while {operation}: selected account-id rekey history exceeds the deterministic {}-occurrence work limit",
-                        crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT
+                        crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT,
+                        alias = crate::stable_debug::Ascii(&alias),
                     )
                     .into(),
                 )
@@ -1835,7 +1836,8 @@ pub(crate) fn ensure_kaigi_account_rekey_records_can_be_removed(
     let wrap_error = |alias: &AccountAlias, error: Error| {
         Error::InvariantViolation(
             format!(
-                "cannot remove account alias {alias:?} while {operation}: its canonical account-id rekey history is required by native Kaigi state ({error})"
+                "cannot remove account alias {alias:?} while {operation}: its canonical account-id rekey history is required by native Kaigi state ({error})",
+                alias = crate::stable_debug::Ascii(&alias),
             )
             .into(),
         )
@@ -1917,7 +1919,8 @@ pub(crate) fn ensure_kaigi_domain_can_unregister(
                 .map_err(|error| {
                     Error::InvariantViolation(
                         format!(
-                            "cannot inspect account alias {alias:?} before domain teardown: {error}"
+                            "cannot inspect account alias {alias:?} before domain teardown: {error}",
+                            alias = crate::stable_debug::Ascii(&alias),
                         )
                         .into(),
                     )
@@ -3305,14 +3308,13 @@ fn active_relay_subject_domain(
         state_transaction.block_unix_timestamp_ms(),
     )
     .map_err(|error| {
+        let alias = crate::stable_debug::Ascii(&primary_alias);
         state_transaction
             .world
             .attempt_error_to_instruction_error(error.into_attempt_error(|error| {
                 Error::InvariantViolation(
-                    format!(
-                        "failed to resolve relay primary account alias `{primary_alias:?}`: {error}"
-                    )
-                    .into(),
+                    format!("failed to resolve relay primary account alias `{alias:?}`: {error}")
+                        .into(),
                 )
             }))
     })?;
@@ -3338,8 +3340,11 @@ fn relay_subject_domain(
         .domain_id(world.dataspace_catalog())
         .map_err(|err| {
             Error::InvariantViolation(
-                format!("failed to resolve relay primary alias domain `{primary_alias:?}`: {err}")
-                    .into(),
+                format!(
+                    "failed to resolve relay primary alias domain `{primary_alias:?}`: {err}",
+                    primary_alias = crate::stable_debug::Ascii(&primary_alias)
+                )
+                .into(),
             )
         })?
         .ok_or_else(|| {

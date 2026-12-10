@@ -7,6 +7,45 @@ function of the transaction and the State alone. It must not depend on the
 compiler that built the node, on where its source was checked out, or on the
 node's environment.
 
+## Debug formatting of transaction-controlled values
+
+Rust escapes a character in `str` and `char` `Debug` output according to the
+Unicode tables of the compiler. Six characters differ between Rust 1.95 and
+Rust 1.99.1, found by printing the `Debug` form of every scalar value under both:
+
+| Character | Rust 1.95 | Rust 1.99.1 |
+|---|---|---|
+| U+115F, U+1160, U+3164, U+FFA0 | raw | `\u{…}` |
+| U+FF9E, U+FF9F | `\u{…}` | raw |
+
+Rust 1.88 and Rust 1.99.1 differ in 4,770 characters (the Unicode 16 update).
+
+**Rule.** A committed rejection that formats a value with `Debug` writes the
+value's `Debug` output with every non-ASCII character replaced by `\u{h}`, where
+`h` is the lowercase hexadecimal form of the scalar value without leading zeros.
+ASCII output is unchanged, so a value whose `Debug` text is ASCII is written as
+before. Within a string this means: printable ASCII other than `"` and `\` as
+itself; `\"`, `\\`, `\t`, `\n`, `\r` and `\0`; any other ASCII control as
+`\u{h}`; every non-ASCII character as `\u{h}`. The output is ASCII and uses no
+Unicode table. `crate::stable_debug::Ascii` implements it.
+
+It applies at every committed site that formats free text a transaction or a
+published manifest controls:
+
+- `executor_initial_permission_authority.rs`: `{permission:?}: Unknown permission`
+  and `{permission:?}: Invalid permission payload ({err:?})` (`NotPermitted`);
+- `smartcontracts/isi/asset.rs`: the dataspace `DenyReason`, whose note is
+  manifest text (`InvariantViolation`);
+- the account-alias rejections of `account.rs` (account recovery,
+  `InvalidParameter(SmartContract)`), `multisig.rs` (alias rekey), `kaigi.rs`
+  (alias removal and relay resolution), `world.rs` (qualified alias domain) and
+  `domain/asset_alias_scope.rs` (primary alias change);
+- `domain/asset_alias_scope.rs`: the oracle observation window key, which holds a
+  feed name.
+
+`Debug` of enums, numbers and digests is ASCII under every compiler and is left
+as it is.
+
 ## Executor migration failure
 
 A rejected executor migration committed
@@ -24,7 +63,7 @@ error's `Display` text. No location or backtrace is written.
 
 ## Consensus visibility
 
-The rule changes the committed result of every rejected executor migration
-relative to the pinned reference `c108684daf`, whose text always ended with the
-location of the `eyre!` call. It is a baseline change for a network that starts
-from a fresh genesis.
+Both rules change committed results relative to the pinned reference
+`c108684daf`: every rejected executor migration, and every listed rejection
+whose formatted value contains a non-ASCII character. They are baseline changes
+for a network that starts from a fresh genesis.
