@@ -684,7 +684,7 @@ fn default_pipeline_config() -> iroha_config::parameters::actual::Pipeline {
         overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
         overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
         gas: actual::Gas {
-            tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+            tech_account_id: defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         },

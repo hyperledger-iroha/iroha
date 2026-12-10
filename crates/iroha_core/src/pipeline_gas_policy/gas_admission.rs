@@ -15,6 +15,12 @@ use super::{
     GasVolatility, Json, Numeric, Parameters, RATES, TECH_ACCOUNT,
 };
 
+/// The code-default gas technical account literal, used when the parameter is absent. Built once
+/// from its key by `iroha_config`'s `pipeline::gas_tech_account`, outside any admission pool, as
+/// the retired literal was a static; each admission still charges its own copy to the pool.
+static DEFAULT_TECH_ACCOUNT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(iroha_config::parameters::defaults::pipeline::gas_tech_account);
+
 /// The original gas-policy error or original allocation refusal.
 #[derive(Debug, thiserror::Error)]
 pub enum GasAdmissionError {
@@ -88,10 +94,7 @@ impl AdmittedGas {
                 })?;
                 text
             }
-            None => Text::copy(
-                iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID,
-                pool,
-            )?,
+            None => Text::copy(DEFAULT_TECH_ACCOUNT.as_str(), pool)?,
         };
         let assets = match payload(ACCEPTED_ASSETS) {
             Some(source) => decode_assets(source, pool)?,

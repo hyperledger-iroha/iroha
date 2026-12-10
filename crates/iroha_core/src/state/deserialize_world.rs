@@ -11634,8 +11634,7 @@ fn default_pipeline() -> iroha_config::parameters::actual::Pipeline {
         overlay_chunk_instructions:
             iroha_config::parameters::defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
         gas: iroha_config::parameters::actual::Gas {
-            tech_account_id: iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID
-                .to_string(),
+            tech_account_id: iroha_config::parameters::defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         },
