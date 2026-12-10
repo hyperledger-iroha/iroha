@@ -36,6 +36,7 @@ from iroha_torii_client._account_id import (  # noqa: E402
     decode_account_id_norito,
     encode_account_id_norito,
     read_account_controller,
+    read_account_controller_prefix,
 )
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -212,6 +213,58 @@ def test_controller_reader_returns_key_or_policy():
 def test_controller_reader_refuses_malformed_widths(canonical, message):
     with pytest.raises(AccountIdLayoutError, match=message):
         read_account_controller(canonical)
+
+
+@pytest.mark.parametrize(
+    ("canonical", "reason"),
+    [
+        (bytes((0x02,)), "truncated"),
+        (bytes((0x02, 0x03)), "unknown-tag"),
+        (bytes((0x02, 0x00, 0x01, 0x20)) + bytes(31), "truncated"),
+        (bytes((0x02, 0x00, 0x01, 0x20)) + bytes(33), "trailing"),
+        (bytes((0x02, 0x02, 0x01, 0x00, 0x20)) + bytes(32), "short-extended"),
+        (CORPUS["multisig-one"][:-1], "truncated"),
+        (CORPUS["multisig-one"] + b"\x00", "trailing"),
+    ],
+)
+def test_controller_reader_names_each_layout_fault(canonical, reason):
+    with pytest.raises(AccountIdLayoutError) as raised:
+        read_account_controller(canonical)
+    assert raised.value.reason == reason
+
+
+class _CurveFault(Exception):
+    pass
+
+
+def _check_curve(curve):
+    if curve == 0x63:
+        raise _CurveFault(curve)
+
+
+@pytest.mark.parametrize(
+    ("canonical", "fault"),
+    [
+        # A curve fault comes before any missing byte after the curve.
+        (bytes((0x02, 0x00, 0x63)), _CurveFault),
+        (bytes((0x02, 0x00, 0x63, 0x20, 1, 2, 3)), _CurveFault),
+        (bytes((0x02, 0x02, 0x63, 0x00, 0x20)) + bytes(32), _CurveFault),
+        # Member 0's curve fault comes before member 1's missing bytes, and
+        # member 0's missing bytes before member 1's curve.
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x63, 0, 1, 0, 1, 7, 0x01, 0x00)), _CurveFault),
+        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 9, 7)), AccountIdLayoutError),
+    ],
+)
+def test_controller_walk_checks_each_curve_where_rust_does(canonical, fault):
+    with pytest.raises(fault):
+        read_account_controller_prefix(canonical, check_curve=_check_curve)
+
+
+def test_controller_walk_leaves_trailing_bytes_to_the_caller():
+    for name in ("single-01", "single-11", "multisig-mixed"):
+        controller, end = read_account_controller_prefix(CORPUS[name] + b"\x00\x00")
+        assert end == len(CORPUS[name])
+        assert controller == read_account_controller(CORPUS[name])
 
 
 def test_norito_decoder_reads_the_whole_input():

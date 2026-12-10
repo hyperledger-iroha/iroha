@@ -17,7 +17,7 @@ Norito codec writes the 50 bytes as one byte-string field.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 BASE58_ALPHABET = tuple(
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -244,7 +244,16 @@ _MULTISIG_MAX_MEMBERS = 0xFFFF
 
 
 class AccountIdLayoutError(ValueError):
-    """The bytes are not a well-formed account ID of the current layout."""
+    """The bytes are not a well-formed account ID of the current layout.
+
+    ``reason`` names a controller layout fault (``"truncated"``, ``"trailing"``,
+    ``"short-extended"`` or ``"unknown-tag"``) so callers can report it as Rust
+    does; every other fault has ``"header"``.
+    """
+
+    def __init__(self, message: str, reason: str = "header") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -312,57 +321,101 @@ def account_id_is_single_key(canonical: bytes) -> bool:
     return account_id_class(canonical) == ACCOUNT_CLASS_SINGLE_KEY
 
 
-def read_account_controller(canonical: bytes) -> AccountController:
-    """Read the key or multisig policy out of admitted canonical account-ID bytes.
+_PAYLOAD_FAULT = "invalid account address payload"
+_SINGLE_KEY_FAULT = "invalid single-key controller"
+_MULTISIG_FAULT = "invalid multisig account width"
 
-    The controller tag after the header is 0 for a key with a u8 length, 2 for a key
-    longer than 255 bytes with a big-endian u16 length, and 1 for a multisig policy
-    (``account/address.rs``). The whole input must be consumed.
+
+def read_account_controller_prefix(
+    canonical: bytes, check_curve: Optional[Callable[[int], object]] = None
+) -> Tuple[AccountController, int]:
+    """Read the controller after the header in the order Rust's ``decode::controller`` does.
+
+    A missing byte or an unknown tag is reported where the walk meets it, and
+    ``check_curve`` runs as each curve byte is read, before any later byte is
+    checked. Bytes after the controller are not a fault here: the second value is
+    where the controller ends, so a caller can check keys and the policy before
+    trailing bytes, as Rust does. The controller tag after the header is 0 for a
+    key with a u8 length, 2 for a key longer than 255 bytes with a big-endian u16
+    length, and 1 for a multisig policy (``account/address.rs``).
     """
 
     data = bytes(canonical)
-    if len(data) < 4:
-        raise AccountIdLayoutError("invalid account address payload")
+    if len(data) < 2:
+        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
     tag = data[1]
-    if tag in (0, 2):
-        curve = data[2]
-        if tag == 0:
-            length, cursor = data[3], 4
-        else:
-            if len(data) < 5:
-                raise AccountIdLayoutError("invalid account address payload")
-            length, cursor = int.from_bytes(data[3:5], "big"), 5
-            if length <= 0xFF:
-                raise AccountIdLayoutError(
-                    "invalid single-key controller: short public keys must use the compact"
-                    " controller tag"
-                )
-        if len(data) - cursor != length:
-            raise AccountIdLayoutError("invalid single-key controller")
-        return AccountKey(curve, data[cursor:])
-    if tag != 1:
-        raise AccountIdLayoutError("invalid account address payload")
+    if tag not in (0, 1, 2):
+        raise AccountIdLayoutError(_PAYLOAD_FAULT, "unknown-tag")
+    if tag == 1:
+        return _read_multisig_controller(data, check_curve)
+    if len(data) < 3:
+        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
+    if check_curve is not None:
+        check_curve(data[2])
+    if tag == 0:
+        if len(data) < 4:
+            raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
+        length, cursor = data[3], 4
+    else:
+        if len(data) < 5:
+            raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
+        length, cursor = int.from_bytes(data[3:5], "big"), 5
+        if length <= 0xFF:
+            raise AccountIdLayoutError(
+                "invalid single-key controller: short public keys must use the compact"
+                " controller tag",
+                "short-extended",
+            )
+    if len(data) - cursor < length:
+        raise AccountIdLayoutError(_SINGLE_KEY_FAULT, "truncated")
+    return AccountKey(data[2], data[cursor : cursor + length]), cursor + length
+
+
+def _read_multisig_controller(
+    data: bytes, check_curve: Optional[Callable[[int], object]]
+) -> Tuple[AccountMultisigPolicy, int]:
+    if len(data) < 4:
+        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
     if len(data) < 7:
-        raise AccountIdLayoutError("invalid multisig account width")
+        raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
     version = data[2]
     threshold = int.from_bytes(data[3:5], "big")
     count = int.from_bytes(data[5:7], "big")
     cursor = 7
     members = []
     for _ in range(count):
+        if cursor >= len(data):
+            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
+        if check_curve is not None:
+            check_curve(data[cursor])
         if cursor + 5 > len(data):
-            raise AccountIdLayoutError("invalid multisig account width")
+            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
         curve = data[cursor]
         weight = int.from_bytes(data[cursor + 1 : cursor + 3], "big")
         length = int.from_bytes(data[cursor + 3 : cursor + 5], "big")
         cursor += 5
         if cursor + length > len(data):
-            raise AccountIdLayoutError("invalid multisig account width")
+            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
         members.append(AccountMultisigMember(curve, weight, data[cursor : cursor + length]))
         cursor += length
-    if cursor != len(data):
-        raise AccountIdLayoutError("invalid multisig account width")
-    return AccountMultisigPolicy(version, threshold, tuple(members))
+    return AccountMultisigPolicy(version, threshold, tuple(members)), cursor
+
+
+def read_account_controller(canonical: bytes) -> AccountController:
+    """Read the key or multisig policy out of admitted canonical account-ID bytes.
+
+    The whole input after the header must be the controller
+    (:func:`read_account_controller_prefix`).
+    """
+
+    data = bytes(canonical)
+    controller, end = read_account_controller_prefix(data)
+    if end != len(data):
+        raise AccountIdLayoutError(
+            _SINGLE_KEY_FAULT if isinstance(controller, AccountKey) else _MULTISIG_FAULT,
+            "trailing",
+        )
+    return controller
 
 
 # --- Norito ``AccountId`` (compact-length layout) ----------------------------------
