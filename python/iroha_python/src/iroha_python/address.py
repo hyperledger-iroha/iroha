@@ -4,19 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import List, Mapping, Optional, Sequence, Tuple, Union
 
 from blake3 import blake3
 from iroha_native import require_account_codec_v1
+from iroha_torii_client import _account_id
 
 HEADER_VERSION_V1 = 0
 HEADER_NORM_VERSION_V1 = 1
-I105_SENTINEL_SORA = "sora"
-I105_SENTINEL_TEST = "test"
-I105_SENTINEL_DEV = "dev"
-I105_NUMERIC_SENTINEL_PREFIX = "n"
-I105_CHECKSUM_LEN = 6
-BECH32M_CONST = 0x2BC830A3
 DEFAULT_CHAIN_DISCRIMINANT = 0x02F1
 I105_DISCRIMINANT_MAX = 0xFFFF
 ACCOUNT_ADDRESS_MAX_BYTES = 64 * 1024 * 1024
@@ -32,58 +27,11 @@ I105_WARNING = (
 BASE58_ALPHABET: Tuple[str, ...] = tuple(
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 )
-IROHA_POEM_KANA_HALFWIDTH: Tuple[str, ...] = (
-    "ｲ",
-    "ﾛ",
-    "ﾊ",
-    "ﾆ",
-    "ﾎ",
-    "ﾍ",
-    "ﾄ",
-    "ﾁ",
-    "ﾘ",
-    "ﾇ",
-    "ﾙ",
-    "ｦ",
-    "ﾜ",
-    "ｶ",
-    "ﾖ",
-    "ﾀ",
-    "ﾚ",
-    "ｿ",
-    "ﾂ",
-    "ﾈ",
-    "ﾅ",
-    "ﾗ",
-    "ﾑ",
-    "ｳ",
-    "ヰ",
-    "ﾉ",
-    "ｵ",
-    "ｸ",
-    "ﾔ",
-    "ﾏ",
-    "ｹ",
-    "ﾌ",
-    "ｺ",
-    "ｴ",
-    "ﾃ",
-    "ｱ",
-    "ｻ",
-    "ｷ",
-    "ﾕ",
-    "ﾒ",
-    "ﾐ",
-    "ｼ",
-    "ヱ",
-    "ﾋ",
-    "ﾓ",
-    "ｾ",
-    "ｽ",
-)
-I105_ALPHABET: Tuple[str, ...] = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
-I105_BASE = len(I105_ALPHABET)
-I105_INDEX = {symbol: idx for idx, symbol in enumerate(I105_ALPHABET)}
+# The I105 alphabet and text rules belong to the account-ID owner module.
+IROHA_POEM_KANA_HALFWIDTH = _account_id.IROHA_POEM_KANA_HALFWIDTH
+I105_ALPHABET: Tuple[str, ...] = _account_id.I105_ALPHABET
+I105_BASE = _account_id.I105_BASE
+I105_INDEX = _account_id.I105_INDEX
 
 
 def require_canonical_asset_definition_id(value: object, context: str) -> str:
@@ -597,57 +545,23 @@ def normalize_i105_discriminant(
 
 
 def i105_sentinel_for_discriminant(discriminant: int) -> str:
-    discriminant = normalize_i105_discriminant(discriminant)
-    if discriminant == CHAIN_DISCRIMINANT_SORA:
-        return I105_SENTINEL_SORA
-    if discriminant == CHAIN_DISCRIMINANT_TEST:
-        return I105_SENTINEL_TEST
-    if discriminant == CHAIN_DISCRIMINANT_DEV:
-        return I105_SENTINEL_DEV
-    return f"{I105_NUMERIC_SENTINEL_PREFIX}{discriminant}"
+    return _account_id.i105_sentinel(normalize_i105_discriminant(discriminant))
 
 
 def i105_payload(canonical: bytes) -> str:
-    """The text after an I105 literal's sentinel: the base-105 digits of ``canonical``
-    (one ``0`` digit per leading zero byte) and its six checksum digits."""
+    """The text after an I105 literal's sentinel (``_account_id.i105_payload``)."""
 
-    digits = encode_base_n(canonical, I105_BASE) + i105_checksum_digits(canonical)
-    return "".join(I105_ALPHABET[digit] for digit in digits)
+    return _account_id.i105_payload(canonical)
 
 
 def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
     """Return the sentinel and chain discriminant of ``encoded``, the I105 literal of
-    ``canonical`` as the Rust owner decoded it.
+    ``canonical`` as the Rust owner decoded it (``_account_id.split_i105_sentinel``)."""
 
-    The text alone does not say where a numeric sentinel ends: the payload alphabet
-    starts with the digits 1 to 9, so ``n52…`` may be chain 5 with a payload that starts
-    with ``2``. Rust tries every canonical reading of one to five digits and keeps the
-    one that decodes to an address spelling the literal; the payload is therefore the
-    rendering of ``canonical`` and the sentinel is the text before it.
-    """
-
-    payload = i105_payload(canonical)
-    if not encoded.endswith(payload):
-        raise AccountAddressError("i105 literal does not spell its decoded account address")
-    sentinel = encoded[: len(encoded) - len(payload)]
-    digits = sentinel[len(I105_NUMERIC_SENTINEL_PREFIX) :]
-    if sentinel in (I105_SENTINEL_SORA, I105_SENTINEL_TEST, I105_SENTINEL_DEV):
-        discriminant = {
-            I105_SENTINEL_SORA: CHAIN_DISCRIMINANT_SORA,
-            I105_SENTINEL_TEST: CHAIN_DISCRIMINANT_TEST,
-            I105_SENTINEL_DEV: CHAIN_DISCRIMINANT_DEV,
-        }[sentinel]
-        return sentinel, discriminant
-    if (
-        sentinel.startswith(I105_NUMERIC_SENTINEL_PREFIX)
-        and 1 <= len(digits) <= 5
-        and digits.isascii()
-        and digits.isdigit()
-        and int(digits) <= I105_DISCRIMINANT_MAX
-        and i105_sentinel_for_discriminant(int(digits)) == sentinel
-    ):
-        return sentinel, int(digits)
-    raise AccountAddressError("i105 address is missing the expected chain-discriminant sentinel")
+    try:
+        return _account_id.split_i105_sentinel(encoded, canonical)
+    except ValueError as error:
+        raise AccountAddressError(str(error)) from error
 
 
 def encode_i105_string(canonical: bytes, *, discriminant: int = DEFAULT_CHAIN_DISCRIMINANT) -> str:
@@ -675,13 +589,6 @@ def decode_i105_string(encoded: str, *, expected_discriminant: Optional[int] = N
         raise AccountAddressError(str(error)) from error
 
 
-def decode_i105_digits(payload: str) -> List[int]:
-    try:
-        return [I105_INDEX[symbol] for symbol in payload]
-    except KeyError as exc:
-        raise AccountAddressError(
-            f"invalid i105 alphabet symbol: {exc.args[0]}"
-        ) from exc
 
 
 def encode_base_n(data: bytes, base: int) -> List[int]:
@@ -738,57 +645,14 @@ def decode_base_n(digits: Sequence[int], base: int) -> bytes:
     return bytes(bytes_out)
 
 
-def convert_to_base32(data: bytes) -> List[int]:
-    acc = 0
-    bits = 0
-    out: List[int] = []
-    for byte in data:
-        acc = (acc << 8) | byte
-        bits += 8
-        while bits >= 5:
-            bits -= 5
-            out.append((acc >> bits) & 0x1F)
-    if bits:
-        out.append((acc << (5 - bits)) & 0x1F)
-    return out
 
 
-def bech32_polymod(values: Iterable[int]) -> int:
-    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
-    chk = 1
-    for value in values:
-        top = chk >> 25
-        chk = ((chk & 0x1FF_FFFF) << 5) ^ value
-        for idx, generator in enumerate(generators):
-            if (top >> idx) & 1:
-                chk ^= generator
-    return chk
 
 
-def expand_hrp(hrp: str) -> List[int]:
-    out: List[int] = []
-    for ch in hrp:
-        value = ord(ch)
-        out.append(value >> 5)
-    out.append(0)
-    out.extend(ord(ch) & 0x1F for ch in hrp)
-    return out
 
 
-def bech32m_checksum(data: Sequence[int]) -> List[int]:
-    values = expand_hrp("snx")
-    values.extend(data)
-    values.extend([0] * I105_CHECKSUM_LEN)
-    polymod = bech32_polymod(values) ^ BECH32M_CONST
-    return [
-        (polymod >> (5 * (I105_CHECKSUM_LEN - 1 - i))) & 0x1F
-        for i in range(I105_CHECKSUM_LEN)
-    ]
 
 
-def i105_checksum_digits(canonical: bytes) -> List[int]:
-    base32_digits = convert_to_base32(canonical)
-    return bech32m_checksum(base32_digits)
 
 
 __all__ = [
