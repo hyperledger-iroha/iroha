@@ -110,8 +110,7 @@ struct ToriiCanonicalTransactionDraft {
     equals accountId: String,
     context: String
   ) throws {
-    let expected = try AccountAddress.parseEncoded(accountId)
-      .compactNoritoAccountControllerPayload()
+    let expected = try AccountIdCodec.encode(AccountAddress.parseEncoded(accountId))
     guard payload.authority == expected else {
       throw ToriiClientError.invalidPayload(
         "\(context) changed the requested transaction authority."
@@ -418,7 +417,7 @@ struct ToriiCanonicalTransactionDraft {
       throw ToriiClientError.invalidPayload(
         "\(context) attachments must use the exact None encoding.")
     }
-    guard AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
+    guard AccountIdCodec.isCanonical(
       authority,
       layout: layout
     ) else {

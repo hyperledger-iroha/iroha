@@ -266,7 +266,7 @@ public final class SorafsReputationClient: @unchecked Sendable {
             }
             let signingKey = try SigningKey.ed25519(privateKey: privateKey)
             let signingPublicKey = try signingKey.publicKey()
-            guard let controller = parsed.singleControllerInfo(),
+            guard let controller = AccountIdCodec.singleKey(of: parsed),
                   controller.algorithm == .ed25519,
                   controller.publicKey == signingPublicKey
             else {

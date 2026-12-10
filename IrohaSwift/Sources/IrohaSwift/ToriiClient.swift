@@ -201,8 +201,7 @@ func exactCanonicalToriiAccountAddress(
 
 /// Returns the universal account-controller identity without the I105 display discriminator.
 func exactToriiAccountIdentityPayload(_ raw: String) throws -> Data {
-    try exactCanonicalToriiAccountAddress(raw).address
-        .compactNoritoAccountControllerPayload()
+    try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
 }
 
 /// Compares canonical I105 literals by universal account identity, not display discriminator.
@@ -1995,8 +1994,7 @@ enum ToriiIdentifierReceiptCanonicalEncoder {
                     "payload.accountId must be an exact canonical account identifier."
                 )
             }
-            return try exactCanonicalToriiAccountAddress(raw).address
-                .compactNoritoAccountControllerPayload()
+            return try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
         } catch {
             throw ToriiClientError.invalidPayload(
                 "payload.accountId must be a canonical account identifier."
@@ -3704,7 +3702,7 @@ public enum ToriiAccountOnboardingReceiptVerifier {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
             let canonical = try exactCanonicalToriiAccountAddress(literal)
-            guard let controller = canonical.address.singleControllerInfo() else {
+            guard let controller = AccountIdCodec.singleKey(of: canonical.address) else {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
             let keyMaterial = try splitControllerKey(
@@ -8722,8 +8720,7 @@ fileprivate enum ToriiVerifyingKeyDraftValidation {
         guard decodedNetworkId == expectedNetworkId else {
             throw invalid("verifying-key transaction draft changed the configured network")
         }
-        let expectedAuthority = try AccountAddress.parseEncoded(request.authority)
-            .compactNoritoAccountControllerPayload()
+        let expectedAuthority = try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         guard authority == expectedAuthority else {
             throw invalid("verifying-key transaction draft changed the requested authority")
         }
@@ -14882,8 +14879,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
               body.isFinished,
               source == (try encodeExpectedSourceAsset(request)),
               quantity == (try CanonicalNorito.encodeCompactQuantity(request.amount)),
-              destination == (try AccountAddress.parseEncoded(request.destination)
-                  .compactNoritoAccountControllerPayload()) else {
+              destination == (try AccountIdCodec.encode(AccountAddress.parseEncoded(request.destination))) else {
             throw ToriiClientError.invalidPayload(
                 "asset transfer instruction differs from the exact source, amount, or destination."
             )
@@ -14898,8 +14894,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         }
         var source = CompactNoritoWriter()
         source.writeField(
-            try AccountAddress.parseEncoded(request.authority)
-                .compactNoritoAccountControllerPayload()
+            try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         )
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
@@ -23361,7 +23356,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let address = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId).address
         let signer = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
-        guard let controller = address.singleControllerInfo(), controller.algorithm == .ed25519,
+        guard let controller = AccountIdCodec.singleKey(of: address), controller.algorithm == .ed25519,
               controller.publicKey == (try signer.publicKey()) else {
             throw ToriiClientError.invalidPayload("enrollment requires the direct account signer")
         }

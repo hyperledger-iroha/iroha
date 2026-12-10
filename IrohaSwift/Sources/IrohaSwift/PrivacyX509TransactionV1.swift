@@ -159,7 +159,7 @@ enum PrivacyX509WireV1 {
             let address = try AccountAddress.parseEncoded(authority)
             guard try CanonicalNorito.encodeCompactAccountId(authority) == payloadFields[1],
                   signingKey.algorithm == .ed25519,
-                  let controller = address.singleControllerInfo(),
+                  let controller = AccountIdCodec.singleKey(of: address),
                   controller.algorithm == .ed25519,
                   controller.publicKey == (try signingKey.publicKey()) else {
                 throw PrivacyX509TransactionErrorV1.authorityMismatch

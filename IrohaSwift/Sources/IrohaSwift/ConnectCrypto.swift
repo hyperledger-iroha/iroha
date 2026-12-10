@@ -266,7 +266,7 @@ public enum ConnectCrypto {
         } catch {
             throw ConnectCryptoError.invalidApprovalSignature
         }
-        guard let controller = account.singleControllerInfo(),
+        guard let controller = AccountIdCodec.singleKey(of: account),
               controller.algorithm.wireName == walletSignature.algorithm else {
             throw ConnectCryptoError.invalidApprovalSignature
         }

@@ -719,8 +719,7 @@ public enum CanonicalNorito {
     /// so that receipt payloads, challenge preimages, and all other Norito structures
     /// produce byte-identical output.
     static func encodeAccountId(_ value: String) throws -> Data {
-        return try canonicalEncodedAccount(value).address
-            .noritoAccountControllerPayload()
+        return try AccountIdCodec.encode(canonicalEncodedAccount(value).address, layout: .fixed)
     }
 
     static func encodeBool(_ value: Bool) -> Data {
@@ -864,8 +863,7 @@ public enum CanonicalNorito {
     /// Encode a canonical I105 account literal as a bare Norito `AccountId`
     /// payload in `layout`.
     public static func encodeAccountId(_ value: String, layout: NoritoWireLayout) throws -> Data {
-        try canonicalEncodedAccount(value).address
-            .noritoAccountControllerPayload(layout: layout)
+        try AccountIdCodec.encode(canonicalEncodedAccount(value).address, layout: layout)
     }
 
     /// Encode a canonical asset-definition address as a bare compact-Norito

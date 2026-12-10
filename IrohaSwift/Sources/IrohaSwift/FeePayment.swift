@@ -1045,7 +1045,7 @@ private func encodeSponsor(
 private func encodeProgramId(_ value: FeeSponsorProgramId, layout: NoritoWireLayout) throws -> Data {
     let address = try canonicalFeeSponsorAddress(value.sponsor)
     var writer = NoritoLayoutWriter(layout: layout)
-    writer.writeField(try address.noritoAccountControllerPayload(layout: layout))
+    writer.writeField(try AccountIdCodec.encode(address, layout: layout))
     writer.writeField(NoritoLayoutCodec.encodeString(value.name, layout: layout))
     return writer.data
 }

@@ -675,7 +675,7 @@ public final class NexusAppClient {
                 message: "\(context) must encode a single signing key."
             )
         }
-        guard let controller = address.singleControllerInfo() else {
+        guard let controller = AccountIdCodec.singleKey(of: address) else {
             throw NexusAppError(
                 code: "missing_signing_public_key",
                 message: "\(context) must encode a single signing key."
@@ -892,7 +892,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                 .elementsEqual(trimmed.utf8) else {
                 throw CanonicalNoritoError.invalidAccountId(value)
             }
-            return try address.compactNoritoAccountControllerPayload()
+            return try AccountIdCodec.encode(address)
         } catch {
             throw CanonicalNoritoError.invalidAccountId(value)
         }

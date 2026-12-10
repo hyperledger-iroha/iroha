@@ -1665,7 +1665,7 @@ private func musubiValidateControllerApprovalsV1(
     }
     let prefix = try AccountAddress.inspectI105NetworkPrefix(account).chainDiscriminant
     let address = try AccountAddress.fromI105(account, expectedPrefix: prefix)
-    if let single = address.singleControllerInfo() {
+    if let single = AccountIdCodec.singleKey(of: address) {
         guard approvals.count == 1,
               approvals[0].algorithm == single.algorithm,
               approvals[0].publicKeyPayload == [UInt8](single.publicKey) else {
@@ -1728,7 +1728,7 @@ private struct MusubiNormalizedAccountV1 {
 private func musubiNormalizedAccountV1(_ canonicalOwner: String) throws -> MusubiNormalizedAccountV1 {
     let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalOwner).chainDiscriminant
     let address = try AccountAddress.fromI105(canonicalOwner, expectedPrefix: prefix)
-    if let single = address.singleControllerInfo() {
+    if let single = AccountIdCodec.singleKey(of: address) {
         return MusubiNormalizedAccountV1(
             payload: try CanonicalNorito.encodeCompactAccountId(canonicalOwner),
             orderKey: .single(MusubiPublicKeyOrderKeyV1(

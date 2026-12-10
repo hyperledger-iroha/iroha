@@ -139,7 +139,7 @@ enum ToriiExplorerInstructionCodec {
     }
 
     private static func account(_ payload: Data, prefix: UInt16) throws -> String {
-        try AccountAddress.fromCanonicalCompactAccountPayload(payload).toI105(networkPrefix: prefix)
+        try AccountIdCodec.decode(payload).toI105(networkPrefix: prefix)
     }
 
     private static func assetDefinition(_ payload: Data) throws -> String {

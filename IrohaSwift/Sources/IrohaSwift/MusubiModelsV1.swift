@@ -4003,7 +4003,7 @@ private func musubiMaintainerCursorBoundary(
     guard components.count == 2,
           components[0].utf8.count <= 16_384,
           let account = musubiDecodeLowerHex(components[0]),
-          AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(Data(account)) else {
+          AccountIdCodec.isCanonical(Data(account)) else {
         return false
     }
     if components[1] == "accepted" {
@@ -4147,7 +4147,7 @@ private func musubiMaintainerAccountOrderKey(
 ) throws -> MusubiMaintainerAccountOrderV1 {
     let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalAccount).chainDiscriminant
     let address = try AccountAddress.fromI105(canonicalAccount, expectedPrefix: prefix)
-    if let single = address.singleControllerInfo() {
+    if let single = AccountIdCodec.singleKey(of: address) {
         return .single(MusubiMaintainerPublicKeyOrderV1(
             algorithm: single.algorithm.noritoDiscriminant,
             payload: [UInt8](single.publicKey)
