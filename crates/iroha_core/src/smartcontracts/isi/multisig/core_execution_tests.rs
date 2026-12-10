@@ -44,9 +44,8 @@ fn register_multisig_account(
     )
     .execute(owner_id, state_transaction)
     .expect(label);
-    let updated_account =
-        rekey_multisig_account(state_transaction, &multisig_id, Some(domain_id), spec)
-            .expect("rekey multisig account");
+    let updated_account = rekey_multisig_account(state_transaction, &multisig_id, spec)
+        .expect("rekey multisig account");
     persist_multisig_account_state(
         state_transaction,
         None,
@@ -60,14 +59,6 @@ fn register_multisig_account(
         spec,
     )
     .expect("materialize signatory accounts");
-    configure_roles(
-        state_transaction,
-        owner_id,
-        Some(domain_id),
-        &updated_account,
-        spec,
-    )
-    .expect("configure multisig roles");
     updated_account
 }
 fn install_trigger_contract(

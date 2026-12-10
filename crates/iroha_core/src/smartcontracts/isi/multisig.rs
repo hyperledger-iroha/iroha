@@ -31,9 +31,8 @@ use iroha_data_model::{
         error::{InstructionExecutionError, InvalidParameterError},
     },
     permission::Permission,
-    prelude::{Grant, Json, Register, Revoke},
+    prelude::{Json, Register},
     query::error::{FindError, QueryExecutionFail},
-    role::{Role, RoleId},
 };
 use iroha_executor_data_model::isi::multisig::{
     DEFAULT_MULTISIG_TTL_MS, MultisigAccountState, MultisigApprovalOutcomeStatusV1,
@@ -59,8 +58,6 @@ const MULTISIG_PROPOSAL_TERMINAL_STATE: &str = "proposal-terminal";
 const MULTISIG_PROPOSAL_TERMINAL_EXECUTION_STATE: &str = "proposal-terminal-execution";
 const MULTISIG_APPROVAL_OUTCOME_STATE: &str = "approval-outcome";
 const MULTISIG_SIGNATORY_INDEX_STATE: &str = "signatory";
-const MULTISIG_SIGNATORY: &str = "MULTISIG_SIGNATORY";
-const DOMAINLESS_NAMESPACE: &str = "domainless";
 pub(crate) const MAX_MULTISIG_DEFERRED_EXECUTION_DEPTH: usize = 64;
 type MultisigDeferredExecutionId = (AccountId, MultisigProposalId);
 
@@ -174,8 +171,7 @@ impl Execute for AddSignatory {
         }
         spec.signatories.insert(signatory_account.clone(), 1);
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
-        let updated_account =
-            rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
+        let updated_account = rekey_multisig_account(state_transaction, &account, &spec)?;
         persist_multisig_account_state(
             state_transaction,
             previous_account_state.as_ref(),
@@ -189,26 +185,20 @@ impl Execute for AddSignatory {
             &spec,
         )
         .map_err(map_validation_fail)?;
-        let role_owner = if let Some(home_domain) = home_domain.as_ref() {
-            domain_owner(state_transaction, home_domain).map_err(map_validation_fail)?
-        } else {
-            updated_account.clone()
-        };
-        configure_roles(
-            state_transaction,
-            &role_owner,
-            home_domain.as_ref(),
-            &updated_account,
-            &spec,
-        )
-        .map_err(map_validation_fail)?;
+        // Membership lives in the specification alone; no role is written on any account.
+        // The home domain owner and every signatory must still resolve, as they had to when
+        // the marker roles were configured here.
+        if let Some(home_domain) = home_domain.as_ref() {
+            domain_owner(state_transaction, home_domain).map_err(map_validation_fail)?;
+        }
+        resolved_signatory_accounts(state_transaction, &spec).map_err(map_validation_fail)?;
         Ok(())
     }
 }
 impl Execute for RemoveSignatory {
     fn execute(
         self,
-        authority: &AccountId,
+        _authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
         let RemoveSignatory {
@@ -253,36 +243,17 @@ impl Execute for RemoveSignatory {
                 .expect("total_weight > 0 implies nonzero quorum");
         }
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
-        let updated_account =
-            rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
+        let updated_account = rekey_multisig_account(state_transaction, &account, &spec)?;
         persist_multisig_account_state(
             state_transaction,
             previous_account_state.as_ref(),
             &MultisigAccountState::new(updated_account.clone(), home_domain.clone(), spec.clone()),
         )
         .map_err(map_validation_fail)?;
-        let resolved_signatory_account =
-            resolve_signatory_account(state_transaction, &signatory_account)
-                .map_err(map_validation_fail)?;
-        let multisig_role_id = multisig_role_for(home_domain.as_ref(), &updated_account);
-        if has_role(
-            state_transaction,
-            &resolved_signatory_account,
-            &multisig_role_id,
-        )
-        .map_err(map_validation_fail)?
-        {
-            Revoke::account_role(multisig_role_id.clone(), resolved_signatory_account.clone())
-                .execute(authority, state_transaction)?;
-        }
-        let signatory_role_id =
-            multisig_role_for(home_domain.as_ref(), &resolved_signatory_account);
-        if has_role(state_transaction, &updated_account, &signatory_role_id)
-            .map_err(map_validation_fail)?
-        {
-            Revoke::account_role(signatory_role_id, updated_account.clone())
-                .execute(authority, state_transaction)?;
-        }
+        // The removed signatory must still resolve, as it did when its marker roles were
+        // revoked here; membership ends with the specification and no role is touched.
+        resolve_signatory_account(state_transaction, &signatory_account)
+            .map_err(map_validation_fail)?;
         Ok(())
     }
 }
@@ -305,8 +276,7 @@ impl Execute for SetAccountQuorum {
         let mut spec = multisig_spec_strict(state_transaction, &account)?;
         spec.quorum = quorum;
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
-        let updated_account =
-            rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
+        let updated_account = rekey_multisig_account(state_transaction, &account, &spec)?;
         persist_multisig_account_state(
             state_transaction,
             previous_account_state.as_ref(),
@@ -431,30 +401,9 @@ pub(crate) fn is_multisig_effect_key(path: &StatePath, account: &AccountId) -> b
     };
     path == &expected
 }
-fn account_role_suffix(account: &AccountId) -> String {
-    const MAX_CANONICAL_SUFFIX_LEN: usize = 128;
-    if let Ok(canonical_suffix) = account.canonical_i105()
-        && canonical_suffix.len() <= MAX_CANONICAL_SUFFIX_LEN
-    {
-        return canonical_suffix;
-    }
-    HashOf::new(account).to_string()
-}
-fn multisig_role_for(
-    home_domain: Option<&iroha_model_base::domain::DomainId>,
-    account: &AccountId,
-) -> RoleId {
-    let suffix = account_role_suffix(account);
-    let literal = home_domain.map_or_else(
-        || format!("{MULTISIG_SIGNATORY}{DELIMITER}{DOMAINLESS_NAMESPACE}{DELIMITER}{suffix}"),
-        |home_domain| format!("{MULTISIG_SIGNATORY}{DELIMITER}{home_domain}{DELIMITER}{suffix}"),
-    );
-    literal.parse().expect("multisig role name must be valid")
-}
 fn rekey_multisig_account(
     state_transaction: &mut StateTransaction<'_, '_>,
     account: &AccountId,
-    home_domain: Option<&iroha_model_base::domain::DomainId>,
     spec: &MultisigSpec,
 ) -> Result<AccountId, InstructionExecutionError> {
     ensure_signatories_are_single(spec).map_err(map_validation_fail)?;
@@ -479,7 +428,7 @@ fn rekey_multisig_account(
         ));
     }
     require_no_outstanding_proposals(state_transaction, account).map_err(map_validation_fail)?;
-    rekey_account_id(state_transaction, account, &updated_account, home_domain)?;
+    rekey_account_id(state_transaction, account, &updated_account)?;
     state_transaction
         .world
         .smart_contract_state
@@ -509,7 +458,6 @@ fn rekey_account_id(
     state_transaction: &mut StateTransaction<'_, '_>,
     old_account: &AccountId,
     new_account: &AccountId,
-    home_domain: Option<&iroha_model_base::domain::DomainId>,
 ) -> Result<(), InstructionExecutionError> {
     super::sorafs_authority::guard_account_removal(&state_transaction.world, old_account)?;
     // A controller change cannot silently create a new retail identity or
@@ -762,19 +710,6 @@ fn rekey_account_id(
             })?;
         rekey_record_updates.push((label.clone(), record));
     }
-    let old_multisig_role = multisig_role_for(home_domain, old_account);
-    let new_multisig_role = multisig_role_for(home_domain, new_account);
-    if old_multisig_role != new_multisig_role
-        && state_transaction
-            .world
-            .roles
-            .get(&new_multisig_role)
-            .is_some()
-    {
-        return Err(InstructionExecutionError::InvariantViolation(
-            format!("role `{new_multisig_role}` already exists").into(),
-        ));
-    }
     let assets_to_move: Vec<_> = state_transaction
         .world
         .assets_in_account_iter(old_account)
@@ -900,47 +835,17 @@ fn rekey_account_id(
             .account_permissions
             .insert(new_account.clone(), perms);
     }
-    if old_multisig_role != new_multisig_role
-        && let Some(mut role) = state_transaction
-            .world
-            .roles
-            .remove(old_multisig_role.clone())
-    {
-        role.id = new_multisig_role.clone();
-        state_transaction
-            .world
-            .roles
-            .insert(new_multisig_role.clone(), role);
-    }
-    // Only the moving account and holders of the renamed role can change.
-    // The intersection must be rewritten once, updating both components.
-    let mut assignments: BTreeSet<_> = state_transaction
+    // Only the moving account's own assignments change; no role is renamed.
+    let assignments: Vec<_> = state_transaction
         .world
         .account_roles_iter(old_account)
         .map(|id| crate::role::RoleIdWithOwner::new(old_account.clone(), id.clone()))
         .collect();
-    if old_multisig_role != new_multisig_role {
-        assignments.extend(
-            state_transaction
-                .accounts_with_role(&old_multisig_role)
-                .into_iter()
-                .map(|account| {
-                    crate::role::RoleIdWithOwner::new(account, old_multisig_role.clone())
-                }),
-        );
-    }
     for key in assignments {
         let mut updated = key.clone();
-        if updated.account == *old_account {
-            updated.account = new_account.clone();
-        }
-        if updated.id == old_multisig_role {
-            updated.id = new_multisig_role.clone();
-        }
-        if updated != key {
-            state_transaction.world.remove_role_assignment(key);
-            state_transaction.world.insert_role_assignment(updated);
-        }
+        updated.account = new_account.clone();
+        state_transaction.world.remove_role_assignment(key);
+        state_transaction.world.insert_role_assignment(updated);
     }
     for asset_id in assets_to_move {
         // Rekey has its own verified authority, but its quantity-source owner is
@@ -1079,7 +984,7 @@ fn rekey_account_id(
     Ok(())
 }
 pub(crate) fn replace_account_controller(
-    authority: &AccountId,
+    _authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
     old_account: &AccountId,
     new_controller: iroha_data_model::account::AccountController,
@@ -1132,12 +1037,7 @@ pub(crate) fn replace_account_controller(
     let home_domain = previous_state
         .as_ref()
         .and_then(|state| state.home_domain.clone());
-    rekey_account_id(
-        state_transaction,
-        old_account,
-        &new_account,
-        home_domain.as_ref(),
-    )?;
+    rekey_account_id(state_transaction, old_account, &new_account)?;
     if previous_state.is_some() {
         state_transaction
             .world
@@ -1158,7 +1058,6 @@ pub(crate) fn replace_account_controller(
         None
     };
     reconcile_multisig_transition(
-        authority,
         state_transaction,
         &new_account,
         previous_state.as_ref(),
@@ -1200,65 +1099,34 @@ fn replace_account_id_in_set(accounts: &mut BTreeSet<AccountId>, old: &AccountId
         accounts.insert(new.clone());
     }
 }
+/// Move the stored specification and signatory index from `previous_state` to `next_state`.
+///
+/// Membership and the authority to propose and approve come from the specification alone,
+/// so no role is written on a signatory, the domain owner or the multisig account. The
+/// signatories of both states and the next home domain must still resolve, as they had to
+/// when roles were configured here.
 fn reconcile_multisig_transition(
-    authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
     active_account: &AccountId,
     previous_state: Option<&MultisigAccountState>,
     next_state: Option<&MultisigAccountState>,
 ) -> Result<(), ValidationFail> {
-    let home_domain = previous_state
-        .and_then(|state| state.home_domain.clone())
-        .or_else(|| next_state.and_then(|state| state.home_domain.clone()));
-    let previous_members = previous_state
-        .map(|state| resolved_signatory_accounts(state_transaction, &state.spec))
-        .transpose()?
-        .unwrap_or_default();
-    let next_members = next_state
-        .map(|state| resolved_signatory_accounts(state_transaction, &state.spec))
-        .transpose()?
-        .unwrap_or_default();
-    if previous_state.is_some() {
-        let multisig_role_id = multisig_role_for(home_domain.as_ref(), active_account);
-        for removed in previous_members
-            .iter()
-            .filter(|candidate| !next_members.contains(candidate))
-        {
-            revoke_role_if_present(state_transaction, &multisig_role_id, removed, authority)?;
-            let signatory_role_id = multisig_role_for(home_domain.as_ref(), removed);
-            revoke_role_if_present(
-                state_transaction,
-                &signatory_role_id,
-                active_account,
-                authority,
-            )?;
-        }
-        if next_state.is_none() {
-            revoke_role_if_present(
-                state_transaction,
-                &multisig_role_id,
-                active_account,
-                authority,
-            )?;
-            sync_multisig_signatory_index(state_transaction, previous_state, None)?;
-            clear_multisig_account_metadata(state_transaction, active_account)
-                .map_err(map_find_error)?;
-        }
+    if let Some(previous_state) = previous_state {
+        resolved_signatory_accounts(state_transaction, &previous_state.spec)?;
+    }
+    if let Some(next_state) = next_state {
+        resolved_signatory_accounts(state_transaction, &next_state.spec)?;
+    }
+    if previous_state.is_some() && next_state.is_none() {
+        sync_multisig_signatory_index(state_transaction, previous_state, None)?;
+        clear_multisig_account_metadata(state_transaction, active_account)
+            .map_err(map_find_error)?;
     }
     if let Some(next_state) = next_state {
         persist_multisig_account_state(state_transaction, previous_state, next_state)?;
-        let role_owner = if let Some(home_domain) = next_state.home_domain.as_ref() {
-            domain_owner(state_transaction, home_domain)?
-        } else {
-            next_state.account_id.clone()
-        };
-        configure_roles(
-            state_transaction,
-            &role_owner,
-            next_state.home_domain.as_ref(),
-            &next_state.account_id,
-            &next_state.spec,
-        )?;
+        if let Some(home_domain) = next_state.home_domain.as_ref() {
+            domain_owner(state_transaction, home_domain)?;
+        }
     }
     Ok(())
 }
@@ -1269,19 +1137,6 @@ fn clear_multisig_account_metadata(
     let account = state_transaction.world.account_mut(account)?;
     let _ = account.remove(&spec_key());
     let _ = account.remove(&home_domain_key());
-    Ok(())
-}
-fn revoke_role_if_present(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    role_id: &RoleId,
-    account: &AccountId,
-    authority: &AccountId,
-) -> Result<(), ValidationFail> {
-    if has_role(state_transaction, account, role_id)? {
-        Revoke::account_role(role_id.clone(), account.clone())
-            .execute(authority, state_transaction)
-            .map_err(ValidationFail::InstructionFailed)?;
-    }
     Ok(())
 }
 fn multisig_state_from_policy(
@@ -1793,7 +1648,6 @@ fn execute_register(
         }
         let next_state = MultisigAccountState::new(multisig_account_id.clone(), home_domain, spec);
         reconcile_multisig_transition(
-            authority,
             state_transaction,
             &multisig_account_id,
             Some(&previous_state),
@@ -1806,36 +1660,24 @@ fn execute_register(
     Register::account(register_account)
         .execute(authority, state_transaction)
         .map_err(ValidationFail::InstructionFailed)?;
-    let updated_account = rekey_multisig_account(
-        state_transaction,
-        &multisig_account_id,
-        home_domain.as_ref(),
-        &spec,
-    )
-    .map_err(ValidationFail::InstructionFailed)?;
+    let updated_account = rekey_multisig_account(state_transaction, &multisig_account_id, &spec)
+        .map_err(ValidationFail::InstructionFailed)?;
     persist_multisig_account_state(
         state_transaction,
         None,
         &MultisigAccountState::new(updated_account.clone(), home_domain.clone(), spec.clone()),
     )?;
-    let role_owner = if let Some(home_domain) = home_domain.as_ref() {
-        domain_owner(state_transaction, home_domain)?
-    } else {
-        updated_account.clone()
-    };
+    if let Some(home_domain) = home_domain.as_ref() {
+        domain_owner(state_transaction, home_domain)?;
+    }
     materialize_missing_signatory_accounts(
         state_transaction,
         home_domain.as_ref(),
         &updated_account,
         &spec,
     )?;
-    configure_roles(
-        state_transaction,
-        &role_owner,
-        home_domain.as_ref(),
-        &updated_account,
-        &spec,
-    )?;
+    // Membership lives in the specification alone; no role is written on any account.
+    resolved_signatory_accounts(state_transaction, &spec)?;
     Ok(())
 }
 fn execute_propose(
@@ -1879,20 +1721,8 @@ fn execute_propose_with_consent(
     }
     let spec = multisig_spec(state_transaction, &account)?;
     ensure_signatories_are_single(&spec)?;
-    let home_domain = multisig_home_domain(state_transaction, &account)?;
-    let role = multisig_role_for(home_domain.as_ref(), &account);
-    let proposer_role = multisig_role_for(home_domain.as_ref(), authority);
-    let authorized = authority.subject_id() == account.subject_id()
-        || spec_contains_signatory_subject(&spec, authority)
-        || state_transaction
-            .world
-            .account_roles_iter(authority)
-            .any(|r| r == &role)
-        || state_transaction
-            .world
-            .account_roles_iter(&account)
-            .any(|r| r == &proposer_role);
-    if !authorized {
+    multisig_home_domain(state_transaction, &account)?;
+    if !spec_authorizes(&spec, &account, authority) {
         return Err(ValidationFail::NotPermitted(
             "not qualified to propose multisig".into(),
         ));
@@ -1969,14 +1799,8 @@ fn execute_approve(
         ));
     }
     let spec = multisig_spec(state_transaction, &account)?;
-    let home = multisig_home_domain(state_transaction, &account)?;
-    if !(authority.subject_id() == account.subject_id()
-        || spec_contains_signatory_subject(&spec, authority)
-        || state_transaction
-            .world
-            .account_roles_iter(authority)
-            .any(|r| r == &multisig_role_for(home.as_ref(), &account)))
-    {
+    multisig_home_domain(state_transaction, &account)?;
+    if !spec_authorizes(&spec, &account, authority) {
         return Err(ValidationFail::NotPermitted(
             "not qualified to approve multisig".into(),
         ));
@@ -2288,6 +2112,13 @@ fn ensure_multisig_graph_is_acyclic(
         Ok(spec.signatories.keys().cloned().collect())
     })
 }
+/// Only the multisig account itself or a subject named in its specification may propose or
+/// approve. No role confers this authority: the domain owner of the home domain, accounts
+/// holding a role of the multisig and a parent multisig of a signatory are refused.
+fn spec_authorizes(spec: &MultisigSpec, account: &AccountId, authority: &AccountId) -> bool {
+    authority.subject_id() == account.subject_id()
+        || spec_contains_signatory_subject(spec, authority)
+}
 fn spec_contains_signatory_subject(spec: &MultisigSpec, account: &AccountId) -> bool {
     let subject = account.subject_id();
     spec.signatories
@@ -2462,47 +2293,6 @@ fn account_exists(
         Err(err) => Err(map_find_error(err)),
     }
 }
-fn configure_roles(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    role_owner: &AccountId,
-    home_domain: Option<&iroha_model_base::domain::DomainId>,
-    multisig_account: &AccountId,
-    spec: &MultisigSpec,
-) -> Result<(), ValidationFail> {
-    let signatories = resolved_signatory_accounts(state_transaction, spec)?;
-    let multisig_role_id = multisig_role_for(home_domain, multisig_account);
-    ensure_role_available(
-        state_transaction,
-        role_owner,
-        &multisig_role_id,
-        &signatories,
-    )?;
-    grant_role_if_needed(
-        state_transaction,
-        &multisig_role_id,
-        multisig_account,
-        role_owner,
-    )?;
-    for signatory in &signatories {
-        let signatory_role_id = multisig_role_for(home_domain, signatory);
-        let delegates = [signatory.clone(), multisig_account.clone()];
-        ensure_role_available(
-            state_transaction,
-            role_owner,
-            &signatory_role_id,
-            &delegates,
-        )?;
-        grant_role_if_needed(state_transaction, &signatory_role_id, signatory, role_owner)?;
-        grant_role_if_needed(
-            state_transaction,
-            &signatory_role_id,
-            multisig_account,
-            role_owner,
-        )?;
-        grant_role_if_needed(state_transaction, &multisig_role_id, signatory, role_owner)?;
-    }
-    Ok(())
-}
 fn multisig_spec_strict(
     state_transaction: &StateTransaction<'_, '_>,
     multisig_account: &AccountId,
@@ -2516,78 +2306,6 @@ fn multisig_home_domain(
     multisig_account: &AccountId,
 ) -> Result<Option<iroha_model_base::domain::DomainId>, ValidationFail> {
     Ok(load_multisig_account_state(state_transaction, multisig_account)?.home_domain)
-}
-fn ensure_role_available(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    domain_owner: &AccountId,
-    role_id: &RoleId,
-    delegates: &[AccountId],
-) -> Result<(), ValidationFail> {
-    if !role_exists(state_transaction, role_id) {
-        Register::role(Role::new(role_id.clone(), domain_owner.clone()))
-            .execute(domain_owner, state_transaction)
-            .map_err(ValidationFail::InstructionFailed)?;
-        return Ok(());
-    }
-    if has_role(state_transaction, domain_owner, role_id)? {
-        return Ok(());
-    }
-    for delegate in delegates {
-        if delegate == domain_owner || !has_role(state_transaction, delegate, role_id)? {
-            continue;
-        }
-        Grant::account_role(role_id.clone(), domain_owner.clone())
-            .execute(delegate, state_transaction)
-            .map_err(ValidationFail::InstructionFailed)?;
-        if has_role(state_transaction, domain_owner, role_id)? {
-            return Ok(());
-        }
-    }
-    Err(ValidationFail::NotPermitted(format!(
-        "domain owner `{domain_owner}` must hold role `{role_id}` to configure multisig"
-    )))
-}
-fn grant_role_if_needed(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    role_id: &RoleId,
-    account: &AccountId,
-    authority: &AccountId,
-) -> Result<(), ValidationFail> {
-    if has_role(state_transaction, account, role_id)? {
-        return Ok(());
-    }
-    Grant::account_role(role_id.clone(), account.clone())
-        .execute(authority, state_transaction)
-        .map_err(ValidationFail::InstructionFailed)
-}
-fn has_role(
-    state_transaction: &StateTransaction<'_, '_>,
-    account: &AccountId,
-    role_id: &RoleId,
-) -> Result<bool, ValidationFail> {
-    let resolved_account = match resolve_signatory_account(state_transaction, account) {
-        Ok(account) => account,
-        Err(
-            ValidationFail::InstructionFailed(InstructionExecutionError::Find(FindError::Account(
-                _,
-            )))
-            | ValidationFail::QueryFailed(QueryExecutionFail::Find(FindError::Account(_))),
-        ) => {
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    };
-    state_transaction
-        .world
-        .account(&resolved_account)
-        .map_err(map_find_error)?;
-    Ok(state_transaction
-        .world
-        .account_roles_iter(&resolved_account)
-        .any(|role| role == role_id))
-}
-fn role_exists(state_transaction: &StateTransaction<'_, '_>, role_id: &RoleId) -> bool {
-    state_transaction.world.roles.get(role_id).is_some()
 }
 fn persist_multisig_account_state(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -3268,6 +2986,7 @@ mod tests {
         oracle::{FeedConfigVersion, FeedEvent, FeedEventOutcome, FeedSuccess, ObservationValue},
         permission::Permission,
         prelude::{Domain, InstructionBox, Json, Quantity, Register},
+        role::{Role, RoleId},
         transaction::{Executable, IvmBytecode},
     };
     use iroha_executor_data_model::isi::multisig::MultisigProposalNonce;
@@ -3444,6 +3163,8 @@ mod tests {
     }
     include!("multisig/parliament_rekey_tests.rs");
     include!("multisig/tests/contract_call_arguments.rs");
+    // Declared after the fixture macros so that the module can use them.
+    mod spec_authority;
     fn spec(signatories: BTreeMap<AccountId, u8>, quorum: u16) -> MultisigSpec {
         MultisigSpec {
             signatories,
@@ -3473,7 +3194,7 @@ mod tests {
         Ok(id)
     }
     #[test]
-    fn verify_multisig_with_sixty_four_signatories_exceeds_its_own_role_slots() {
+    fn verify_multisig_with_sixty_four_signatories_registers_without_roles() {
         tx!(state, block, tx, World::new(), "verify-multisig-role-slots");
         let domain_id: DomainId = DomainId::try_new("acme", "universal").unwrap();
         let owner_id = verify_ed25519_account(0);
@@ -3484,18 +3205,18 @@ mod tests {
                 .map(verify_ed25519_account)
                 .collect::<Vec<_>>()
         };
-        let accepted = verify_register_domainless(&mut tx, &owner_id, signers(100, 63))
-            .expect("63 signatories fit");
-        assert_eq!(tx.world.account_roles_iter(&accepted).count(), 64);
-        let error = verify_register_domainless(&mut tx, &owner_id, signers(200, 64))
-            .expect_err("1 multisig role + 64 signatory roles exceed 64 slots");
-        assert!(
-            format!("{error:?}").contains("account role limit exceeded"),
-            "{error:?}"
-        );
+        // Membership is the specification: no size of it is limited by role slots.
+        for (base, n) in [(100, 63), (200, 64), (300, 65)] {
+            let accepted = verify_register_domainless(&mut tx, &owner_id, signers(base, n))
+                .expect("registration writes no role");
+            assert_eq!(tx.world.account_roles_iter(&accepted).count(), 0);
+            for signer in signers(base, n) {
+                assert_eq!(tx.world.account_roles_iter(&signer).count(), 0);
+            }
+        }
     }
     #[test]
-    fn verify_unsolicited_multisig_memberships_exhaust_a_signatory() {
+    fn verify_unsolicited_multisig_memberships_leave_a_signatory_untouched() {
         tx!(
             state,
             block,
@@ -3509,34 +3230,29 @@ mod tests {
         account!(tx, attacker, domain_id, attacker, "register attacker");
         let victim = verify_ed25519_account(2);
         account!(tx, attacker, domain_id, victim, "register victim");
-        let mut registered: u32 = 0;
-        let error = loop {
+        for registered in 0..100 {
             let filler = verify_ed25519_account(1000 + registered);
-            match verify_register_domainless(&mut tx, &attacker, [victim.clone(), filler]) {
-                Ok(_) => registered += 1,
-                Err(error) => break error,
-            }
-            assert!(registered <= 64, "the limit never applied");
-        };
-        assert!(
-            format!("{error:?}").contains("account role limit exceeded"),
-            "{error:?}"
-        );
-        // One shared signatory role plus 63 multisig roles fill the victim.
-        assert_eq!(registered, 63);
-        assert_eq!(tx.world.account_roles_iter(&victim).count(), 64);
-        // No one can now grant the victim a role, without the victim's involvement.
-        let legit: RoleId = "legit".parse().unwrap();
-        let error = Register::role(Role::new(legit, victim.clone()))
+            verify_register_domainless(&mut tx, &attacker, [victim.clone(), filler])
+                .expect("naming a signatory writes nothing on it");
+        }
+        assert_eq!(tx.world.account_roles_iter(&victim).count(), 0);
+        // All 64 slots stay with the victim and the bound itself is unchanged.
+        for n in 0..64 {
+            let role: RoleId = format!("legit_{n}").parse().unwrap();
+            Register::role(Role::new(role, victim.clone()))
+                .execute(&attacker, &mut tx)
+                .expect("an ordinary role fits");
+        }
+        let error = Register::role(Role::new("legit_64".parse().unwrap(), victim.clone()))
             .execute(&attacker, &mut tx)
-            .expect_err("victim slots are exhausted");
+            .expect_err("the 65th ordinary role exceeds the bound");
         assert!(
             format!("{error:?}").contains("account role limit exceeded"),
             "{error:?}"
         );
     }
     #[test]
-    fn verify_domain_owner_holds_every_multisig_marker_role_of_its_domain() {
+    fn verify_domain_owner_gains_no_role_from_multisigs_of_its_domain() {
         tx!(
             state,
             block,
@@ -3548,32 +3264,24 @@ mod tests {
         let owner_id = verify_ed25519_account(3);
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");
-        let before = tx.world.account_roles_iter(&owner_id).count();
-        let mut registered: u32 = 0;
-        let error = loop {
+        let before: Vec<RoleId> = tx.world.account_roles_iter(&owner_id).cloned().collect();
+        for registered in 0..100 {
             let signatory = verify_ed25519_account(2_000 + registered);
             let spec = spec(BTreeMap::from([(signatory, 1)]), 1);
             let id = AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
-            match execute_register(
+            execute_register(
                 &mut tx,
                 &owner_id,
                 MultisigRegister::new(id, Some(domain_id.clone()), spec),
-            ) {
-                Ok(()) => registered += 1,
-                Err(error) => break error,
-            }
-            assert!(registered <= 64, "the limit never applied");
-        };
-        assert!(
-            format!("{error:?}").contains("account role limit exceeded"),
-            "{error:?}"
-        );
-        // The domain owner receives the multisig role and the new signatory's
-        // role of every registration homed in its domain.
-        assert_eq!(tx.world.account_roles_iter(&owner_id).count(), 64);
-        assert!(
-            registered <= 32,
-            "{registered} one-signatory multisigs fit after {before} prior roles"
+            )
+            .expect("a home domain writes nothing on its owner");
+        }
+        assert_eq!(
+            tx.world
+                .account_roles_iter(&owner_id)
+                .cloned()
+                .collect::<Vec<_>>(),
+            before
         );
     }
     struct FiRegistrationAliasFixture {
@@ -4252,7 +3960,7 @@ mod tests {
         );
     }
     #[test]
-    fn add_signatory_updates_multisig_spec_and_roles() {
+    fn add_signatory_updates_multisig_spec_without_roles() {
         tx!(state, block, tx, World::new(), "multisig-add-signatory");
         let domain_id: iroha_model_base::domain::DomainId =
             DomainId::try_new("wonderland", "universal").unwrap();
@@ -4287,20 +3995,13 @@ mod tests {
             matches!(tx.world.account(&multisig_id), Err(FindError::Account(_))),
             "multisig account should be rekeyed after add"
         );
-        let multisig_role = multisig_role_for(Some(&domain_id), &updated_account);
-        let signer_role = multisig_role_for(Some(&domain_id), &signer2_id);
-        assert!(
-            tx.world
-                .account_roles_iter(&signer2_id)
-                .any(|role| role == &multisig_role),
-            "added signatory should gain multisig role"
-        );
-        assert!(
-            tx.world
-                .account_roles_iter(&updated_account)
-                .any(|role| role == &signer_role),
-            "multisig account should receive the signatory role"
-        );
+        for account in [&owner_id, &signer1_id, &signer2_id, &updated_account] {
+            assert_eq!(
+                tx.world.account_roles_iter(account).count(),
+                0,
+                "membership is the specification; no account receives a role"
+            );
+        }
         let updated_account_data = tx
             .world
             .account(&updated_account)
@@ -4360,7 +4061,7 @@ mod tests {
         );
     }
     #[test]
-    fn remove_signatory_updates_multisig_spec_and_revokes_roles() {
+    fn remove_signatory_updates_multisig_spec_without_roles() {
         tx!(state, block, tx, World::new(), "multisig-remove-signatory");
         let domain_id: iroha_model_base::domain::DomainId =
             DomainId::try_new("wonderland", "universal").unwrap();
@@ -4379,8 +4080,6 @@ mod tests {
             2,
         );
         let multisig_id = msig!(tx, owner_id, domain_id, spec, "register multisig account");
-        configure_roles(&mut tx, &owner_id, Some(&domain_id), &multisig_id, &spec)
-            .expect("configure roles");
         RemoveSignatory::new(multisig_id.clone(), signer2.public_key().clone())
             .execute(&owner_id, &mut tx)
             .expect("remove signatory");
@@ -4403,20 +4102,9 @@ mod tests {
             matches!(tx.world.account(&multisig_id), Err(FindError::Account(_))),
             "multisig account should be rekeyed after removal"
         );
-        let multisig_role = multisig_role_for(Some(&domain_id), &updated_account);
-        let signer_role = multisig_role_for(Some(&domain_id), &signer2_id);
-        assert!(
-            !tx.world
-                .account_roles_iter(&signer2_id)
-                .any(|role| role == &multisig_role),
-            "removed signatory should lose multisig role"
-        );
-        assert!(
-            !tx.world
-                .account_roles_iter(&updated_account)
-                .any(|role| role == &signer_role),
-            "multisig account should drop removed signatory role"
-        );
+        for account in [&owner_id, &signer1_id, &signer2_id, &updated_account] {
+            assert_eq!(tx.world.account_roles_iter(account).count(), 0);
+        }
     }
     #[test]
     fn set_account_quorum_updates_multisig_spec() {
@@ -4690,7 +4378,7 @@ mod tests {
         crate::smartcontracts::isi::kaigi::store_kaigi_record_for_testing(&mut tx, &record)
             .expect("store indexed Kaigi fixture");
 
-        let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let error = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("aliasless rekey must not strand the active Kaigi host ID");
         assert!(
             error
@@ -4740,7 +4428,7 @@ mod tests {
             .cloned()
             .expect("retained contract binding");
 
-        let error = rekey_account_id(&mut tx, &old_account, &new_account, None)
+        let error = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("historical contract subject must never be rekeyed");
         assert!(
             error
@@ -4804,7 +4492,7 @@ mod tests {
                 .clone()
         });
         tx.world.smart_contract_state.remove(lease_keys[0].clone());
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("missing lease must reject account rekey");
         assert!(
             err.to_string()
@@ -4821,7 +4509,7 @@ mod tests {
             lease_keys[1].clone(),
             norito::codec::Encode::encode(&foreign_lease),
         );
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("foreign-owned lease must reject account rekey");
         assert!(
             err.to_string().contains("owned by another account"),
@@ -4837,7 +4525,7 @@ mod tests {
             lease_keys[2].clone(),
             norito::codec::Encode::encode(&inactive_lease),
         );
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("inactive lease must reject account rekey");
         assert!(err.to_string().contains("not active"), "{err}");
         assert_account_rekey_not_applied(&tx, &old_account, &new_account, &aliases);
@@ -4849,7 +4537,7 @@ mod tests {
         tx.world
             .smart_contract_state
             .insert(lease_keys[3].clone(), malformed_lease);
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("non-canonical lease bytes must reject account rekey");
         let error_text = err.to_string();
         assert!(
@@ -4872,7 +4560,7 @@ mod tests {
             lease_keys[4].clone(),
             norito::codec::Encode::encode(&duplicate_replacement_lease),
         );
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("pre-existing replacement controller must reject account rekey");
         assert!(
             err.to_string()
@@ -4890,7 +4578,7 @@ mod tests {
             .cloned()
             .expect("canonical continuity record");
         tx.world.remove_account_rekey_record(&aliases[0]);
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("missing continuity record must reject account rekey");
         assert!(
             err.to_string().contains("canonical continuity record"),
@@ -4905,7 +4593,7 @@ mod tests {
             .push(AccountRekeyTransitionProvenance::AccountIdRekey);
         tx.world
             .replace_account_rekey_record(malformed_rekey_record);
-        let err = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let err = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("malformed continuity record must reject account rekey");
         assert!(
             err.to_string().contains("malformed account rekey history"),
@@ -4914,7 +4602,7 @@ mod tests {
         assert_account_rekey_not_applied(&tx, &old_account, &new_account, &aliases);
         tx.world
             .replace_account_rekey_record(canonical_rekey_record);
-        rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        rekey_account_id(&mut tx, &old_account, &new_account)
             .expect("canonical active leases should migrate atomically");
         for alias in &aliases {
             assert_eq!(tx.world.account_aliases.get(alias), Some(&new_account));
@@ -4978,7 +4666,7 @@ mod tests {
             assert!(tx.world.account_aliases.get(alias).is_none());
             assert!(tx.world.account_rekey_records.get(alias).is_none());
         }
-        rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        rekey_account_id(&mut tx, &old_account, &new_account)
             .expect("all owned leases should migrate even without bindings");
         assert!(tx.world.account(&old_account).is_err());
         assert!(tx.world.account(&new_account).is_ok());
@@ -5078,8 +4766,7 @@ mod tests {
         );
         let new_key = checked_keypair();
         let new_account = new_account_id(&new_key);
-        rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
-            .expect("rekey should succeed");
+        rekey_account_id(&mut tx, &old_account, &new_account).expect("rekey should succeed");
         assert!(
             matches!(tx.world.account(&old_account), Err(FindError::Account(_))),
             "old canonical account should be removed after rekey"
@@ -5153,8 +4840,7 @@ mod tests {
             .execute(&old_account, &mut tx)
             .expect("register inbound-permission role");
 
-        rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
-            .expect("aliasless account rekey");
+        rekey_account_id(&mut tx, &old_account, &new_account).expect("aliasless account rekey");
 
         let direct = tx
             .world
@@ -5333,7 +5019,7 @@ mod tests {
                     .iter()
                     .map(|event| norito::encode_canonical(event.as_ref()).expect("event bytes"))
                     .collect::<Vec<_>>();
-                let error = rekey_account_id(&mut tx, &old_account, &new_account, None)
+                let error = rekey_account_id(&mut tx, &old_account, &new_account)
                     .expect_err("signed receipt history must not be rewritten");
                 assert!(
                     error
@@ -5816,8 +5502,7 @@ mod tests {
         );
         let new_key = checked_keypair();
         let new_account = new_account_id(&new_key);
-        rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
-            .expect("rekey should succeed");
+        rekey_account_id(&mut tx, &old_account, &new_account).expect("rekey should succeed");
         let new_asset_id = iroha_data_model::asset::AssetId::with_scope(
             asset_def_id.clone(),
             new_account.clone(),
@@ -5916,7 +5601,7 @@ mod tests {
             }
             let total = Quantity::from(quantities.into_iter().sum::<u32>());
             let new_account = new_account_id(&checked_keypair());
-            rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain)).unwrap();
+            rekey_account_id(&mut tx, &old_account, &new_account).unwrap();
             for (id, amount) in sources.iter().zip(quantities) {
                 assert!(tx.world.assets.get(id).is_none());
                 let moved =
@@ -6022,7 +5707,7 @@ mod tests {
         let new_account = new_account_id(&checked_keypair());
         let new_asset_id =
             iroha_data_model::asset::AssetId::new(definition_id, new_account.clone());
-        let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+        let error = rekey_account_id(&mut tx, &old_account, &new_account)
             .expect_err("reserve account cannot be rekeyed while backing a pool");
         assert!(error.to_string().contains("reserve account"));
         assert!(tx.world.accounts.get(&old_account).is_some());
@@ -8055,34 +7740,6 @@ seiyaku TriggerDispatch { permission Admin;
         }
     }
     #[test]
-    fn multisig_role_for_large_policy_uses_hash_suffix() {
-        let domain_id: iroha_model_base::domain::DomainId =
-            DomainId::try_new("weights", "universal").unwrap();
-        let member_count = (u8::MAX as usize) + 1;
-        let mut members = Vec::with_capacity(member_count);
-        for _ in 0..member_count {
-            let key = checked_keypair();
-            let member = MultisigMember::new(key.public_key().clone(), 1).expect("multisig member");
-            members.push(member);
-        }
-        let policy = MultisigPolicy::new(1, members).expect("multisig policy");
-        let account = AccountId::new_multisig(policy);
-        let canonical = account
-            .canonical_i105()
-            .expect("large multisig policy should encode into canonical I105");
-        let role_id = multisig_role_for(Some(&domain_id), &account);
-        let role_name = role_id.name().to_string();
-        let expected_suffix = HashOf::new(&account).to_string();
-        assert!(
-            role_name.ends_with(&expected_suffix),
-            "role name should use hash suffix for large multisig policy"
-        );
-        assert!(
-            !role_name.ends_with(&canonical),
-            "large multisig role ids should still fall back to the hash suffix when the canonical literal is too long"
-        );
-    }
-    #[test]
     fn multisig_approval_weight_sum_does_not_overflow() {
         runtime_tx!(state, block, tx, World::new(), "multisig-weight-overflow");
         let network_id = tx.network_id;
@@ -8470,7 +8127,7 @@ seiyaku TriggerDispatch { permission Admin;
     }
 
     #[test]
-    fn rekey_moves_both_role_prefixes_and_their_intersection_once() {
+    fn rekey_moves_the_account_assignments_and_renames_no_role() {
         use iroha_crypto::Algorithm;
         let account =
             |seed| new_account_id(&KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
@@ -8486,10 +8143,13 @@ seiyaku TriggerDispatch { permission Admin;
             [],
         );
         tx!(state, block, tx, world, "role-prefix-rekey");
-        let source = multisig_role_for(None, &old);
-        let target = multisig_role_for(None, &new);
+        // A marker role left by an earlier release is an ordinary inert role: a rekey moves
+        // the account's assignment to it and renames nothing.
+        let inert: RoleId = format!("MULTISIG_SIGNATORY/domainless/{}", HashOf::new(&old))
+            .parse()
+            .unwrap();
         let shared: RoleId = "shared".parse().unwrap();
-        for id in [&source, &shared] {
+        for id in [&inert, &shared] {
             Register::role(Role::new(id.clone(), old.clone()))
                 .execute(&old, &mut tx)
                 .unwrap();
@@ -8497,11 +8157,19 @@ seiyaku TriggerDispatch { permission Admin;
                 .execute(&old, &mut tx)
                 .unwrap();
         }
-        rekey_account_id(&mut tx, &old, &new, None).unwrap();
-        assert!(tx.accounts_with_role(&source).is_empty());
+        let roles_before: BTreeSet<_> = tx.world.roles.iter().map(|(id, _)| id.clone()).collect();
+        rekey_account_id(&mut tx, &old, &new).unwrap();
         assert!(tx.world.account_roles_iter(&old).next().is_none());
+        assert_eq!(
+            tx.world
+                .roles
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<BTreeSet<_>>(),
+            roles_before
+        );
         let expected = BTreeSet::from([new.clone(), other.clone()]);
-        for id in [&target, &shared] {
+        for id in [&inert, &shared] {
             assert_eq!(
                 tx.accounts_with_role(id)
                     .into_iter()
@@ -8515,7 +8183,7 @@ seiyaku TriggerDispatch { permission Admin;
                     .account_roles_iter(owner)
                     .cloned()
                     .collect::<BTreeSet<_>>(),
-                BTreeSet::from([target.clone(), shared.clone()])
+                BTreeSet::from([inert.clone(), shared.clone()])
             );
         }
     }

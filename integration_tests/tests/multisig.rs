@@ -865,7 +865,7 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         .wrap_err("render multisig account as canonical I105")?;
     assert!(
         canonical_i105.len() > 128,
-        "test precondition failed: multisig account should require a hashed role suffix"
+        "test precondition failed: the multisig account literal exceeds 128 bytes"
     );
     let proposer = signatories
         .iter()
@@ -882,20 +882,12 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
             )
             .wrap_err("fetch proposer roles after multisig registration")?,
     )?;
-    let expected_multisig_role: RoleId = format!(
-        "MULTISIG_SIGNATORY/{domain}/{}",
-        iroha_crypto::HashOf::new(&multisig_account_id)
-    )
-    .parse()?;
-    assert!(proposer_roles.contains(&expected_multisig_role));
+    // Membership comes from the specification: registration writes no role on a signatory.
     assert!(
         proposer_roles
             .iter()
-            .filter_map(multisig_role_suffix)
-            .any(|suffix| {
-                suffix != canonical_i105 && AccountId::parse_encoded(suffix).is_err()
-            }),
-        "proposer should receive a hashed MULTISIG_SIGNATORY role for the long multisig account"
+            .all(|role| multisig_role_suffix(role).is_none()),
+        "registration must not write a MULTISIG_SIGNATORY role on a signatory"
     );
     fund_runtime_signers(&test_client, [proposer.0.clone()])?;
     let proposer_client = alt_client(proposer.clone(), &test_client);

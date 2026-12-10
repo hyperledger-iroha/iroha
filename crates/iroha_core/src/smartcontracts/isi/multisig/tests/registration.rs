@@ -177,13 +177,10 @@ fn derived_registration_creates_the_named_account_without_moving_state() {
                 .expect("multisig state"),
             MultisigAccountState::new(account.clone(), None, spec),
         );
-        let role = multisig_role_for(None, &account);
-        for signatory in [&first, &second] {
+        for holder in [&first, &second, &account, &bystander] {
             assert!(
-                tx.world
-                    .account_roles_iter(signatory)
-                    .any(|held| held == &role),
-                "every signatory holds the role of the multisig account"
+                tx.world.account_roles_iter(holder).next().is_none(),
+                "membership is the specification; registration writes no role"
             );
         }
         assert_eq!(lease_owner(tx, &selector), bystander);

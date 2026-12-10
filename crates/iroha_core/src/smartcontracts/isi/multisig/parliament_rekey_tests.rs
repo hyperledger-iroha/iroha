@@ -248,7 +248,7 @@ fn account_rekey_rejects_active_parliament_candidate_without_partial_mutation() 
         .put_parliament_attempt(attempt)
         .expect("persist active Parliament rekey fixture");
 
-    let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    let error = rekey_account_id(&mut tx, &old_account, &new_account)
         .expect_err("active Parliament candidate identity must remain immutable");
     assert!(
         error
@@ -319,7 +319,7 @@ fn account_rekey_rejects_immutable_validation_fee_authorization_without_partial_
         )
         .expect("persist enacted validation-fee proposal");
 
-    let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    let error = rekey_account_id(&mut tx, &old_account, &new_account)
         .expect_err("validation-fee proposal identities are hash-bound");
     assert!(
         error
@@ -390,7 +390,7 @@ fn account_rekey_rejects_live_deploy_operator_without_partial_mutation() {
         )
         .expect("persist live operator-bound deploy proposal");
 
-    let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    let error = rekey_account_id(&mut tx, &old_account, &new_account)
         .expect_err("a live deploy operator identity must remain immutable");
     assert!(
         error
@@ -474,7 +474,7 @@ fn account_rekey_rejects_live_contract_ownership_recipient_without_partial_mutat
         )
         .expect("persist live contract ownership offer");
 
-    let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    let error = rekey_account_id(&mut tx, &old_account, &new_account)
         .expect_err("a live ownership recipient identity must remain immutable");
     assert!(
         error
@@ -534,7 +534,7 @@ fn account_rekey_rejects_terminal_validation_fee_without_proven_exhaustion() {
         )
         .expect("persist terminal validation-fee proposal with missing attempt history");
 
-    let error = rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    let error = rekey_account_id(&mut tx, &old_account, &new_account)
         .expect_err("missing attempt history must not prove redraw exhaustion");
     assert!(
         error
@@ -603,7 +603,7 @@ fn account_rekey_preserves_exhausted_terminal_validation_fee_history() {
         )
         .expect("persist exhausted rejected validation-fee proposal");
 
-    rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
+    rekey_account_id(&mut tx, &old_account, &new_account)
         .expect("provably exhausted terminal fee history must not deny account rekey forever");
     assert!(matches!(
         tx.world.account(&old_account),
