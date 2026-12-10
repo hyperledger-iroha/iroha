@@ -132,7 +132,7 @@ test("controller reader returns the key or the policy", () => {
 
 test("controller reader refuses malformed widths", () => {
   const cases = [
-    [[0x02, 0x02, 0x01, 0x00, 0x20, ...new Array(32).fill(0)], /invalid single-key controller/],
+    [[0x02, 0x02, 0x01, 0x00, 0x20, ...new Array(32).fill(0)], /invalid single-key controller: short public keys must use the compact controller tag/],
     [[0x02, 0x02, 0x02, 0x07, 0xa0, ...new Array(1951).fill(0)], /invalid single-key controller/],
     [[0x02, 0x00, 0x01, 0x20, ...new Array(31).fill(0)], /invalid single-key controller/],
     [[0x02, 0x02, 0x02, 0x07], /invalid account address payload/],

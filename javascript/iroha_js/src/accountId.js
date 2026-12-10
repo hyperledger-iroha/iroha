@@ -110,7 +110,9 @@ export function readAccountController(canonical) {
       length = u16(bytes, 3);
       cursor = 5;
       if (length <= 0xff) {
-        throw new AccountIdLayoutError("invalid single-key controller");
+        throw new AccountIdLayoutError(
+          "invalid single-key controller: short public keys must use the compact controller tag",
+        );
       }
     }
     if (bytes.length - cursor !== length) {
