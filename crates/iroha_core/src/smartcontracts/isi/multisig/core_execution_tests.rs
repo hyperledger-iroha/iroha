@@ -8,8 +8,8 @@ fn multisig_executes_fi_registration_alias_batch_with_uaid_account() {
     assert_multisig_executes_fi_registration_alias_batch(true);
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn register_account_in_domain(
     state_transaction: &mut StateTransaction<'_, '_>,

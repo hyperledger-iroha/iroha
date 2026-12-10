@@ -2204,8 +2204,11 @@ pub mod query {
         use iroha_executor_data_model::permission::peer::CanManagePeers;
         use iroha_primitives::json::Json;
         use iroha_test_samples::{ALICE_ID, gen_account_in};
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("account query fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("account query fixture key generation should succeed")
         }
         fn checked_account_id() -> AccountId {
             AccountId::new(checked_keypair().public_key().clone())
@@ -2232,8 +2235,8 @@ pub mod query {
             );
         }
         #[test]
-        fn checked_keypair_preserves_default_algorithm() {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        fn checked_keypair_helper_uses_an_admitted_algorithm() {
+            assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
         }
         fn new_dummy_block() -> crate::block::CommittedBlock {
             let (leader_public_key, leader_private_key) = checked_keypair().into_parts();

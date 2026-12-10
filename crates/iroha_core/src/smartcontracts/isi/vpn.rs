@@ -854,8 +854,11 @@ mod tests {
         Quantity::from_canonical_numeric(Numeric::new(u128::from(nanos), 9))
             .expect("test nano-XOR value is a valid quantity")
     }
+    /// A random Ed25519 key pair. The test genesis policy does not admit the default ML-DSA,
+    /// and VPN quotes and usage vouchers are signed with Ed25519 keys only.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("VPN fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("VPN fixture key generation should succeed")
     }
     fn relay_keypair() -> KeyPair {
         KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
@@ -903,8 +906,8 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn xor_asset_check_accepts_canonical_xor_id() {
