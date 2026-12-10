@@ -70,7 +70,8 @@ pub(super) fn prepare_service_lease_usage() -> Result<ServiceLeaseUsageFixture, 
     bob_assignment.placement_incarnation = Hash::new(b"placement-2");
     let bob_placement_incarnation = bob_assignment.placement_incarnation;
     bob_assignment.validator_account_id = BOB_ID.clone();
-    bob_assignment.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    bob_assignment.peer_id =
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     placement.desired_replica_count = 2;
     placement.eligible_validator_count = 2;
     placement.placements.push(bob_assignment);
@@ -448,7 +449,7 @@ pub(super) fn verify_reporter_finalization_and_reopening(
     let successor_assignment = &mut retired_alice_placement.placements[alice_assignment_index];
     successor_assignment.validator_account_id = CARPENTER_ID.clone();
     successor_assignment.peer_id =
-        PeerId::from(CARPENTER_ID.expect_single_signatory().clone()).to_string();
+        PeerId::from(iroha_test_samples::CARPENTER_KEYPAIR.public_key().clone()).to_string();
     stx.world
         .soracloud_inrou_service_placements
         .insert(placement_key.clone(), retired_alice_placement.clone());
@@ -713,7 +714,7 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
         .expect("Alice placement");
     manager_assignment.validator_account_id = CARPENTER_ID.clone();
     manager_assignment.peer_id =
-        PeerId::from(CARPENTER_ID.expect_single_signatory().clone()).to_string();
+        PeerId::from(iroha_test_samples::CARPENTER_KEYPAIR.public_key().clone()).to_string();
     stx.world.soracloud_inrou_service_placements.insert(
         (
             bundle.service.service_name.as_ref().to_owned(),

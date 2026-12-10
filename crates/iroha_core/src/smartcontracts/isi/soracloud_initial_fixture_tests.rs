@@ -491,7 +491,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::new(8),
             validator: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(9_000_u64),
             self_stake: Quantity::from(9_000_u64),
@@ -511,7 +511,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: ALICE_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(8_000_u64),
             self_stake: Quantity::from(8_000_u64),
@@ -916,7 +916,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             schema_version:
                 iroha_data_model::soracloud::SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
             validator_account_id: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string(),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string(),
             supported_guest_isas: BTreeSet::from([SoraInrouGuestIsaV1::Aarch64]),
             trusted_guest_artifact: sample_inrou_published_artifact(),
             max_hosted_replica_capacity: 1,
@@ -1273,7 +1273,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     falsely_attributed_receipt.execution_host = Some(SoraRuntimeDeterministicValidatorHostV1 {
         lane_id: LaneId::SINGLE,
         validator_account_id: ALICE_ID.clone(),
-        peer_id: PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string(),
+        peer_id: PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string(),
     });
     let attribution_error = execute_initial_soracloud(
         isi::RecordSoracloudRuntimeReceipt {

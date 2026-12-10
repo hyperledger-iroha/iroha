@@ -7916,15 +7916,11 @@ pub(crate) mod valid {
                 .collect::<Vec<_>>();
             let validator_bindings = validators
                 .iter()
+                .zip(keypairs)
                 .map(
-                    |validator| crate::governance::manifest::ManifestValidatorBinding {
+                    |(validator, keypair)| crate::governance::manifest::ManifestValidatorBinding {
                         validator: validator.clone(),
-                        peer_id: PeerId::from(
-                            validator
-                                .try_signatory()
-                                .expect("manifest test validators must be single-signatory")
-                                .clone(),
-                        ),
+                        peer_id: PeerId::from(keypair.public_key().clone()),
                         torii_url: None,
                     },
                 )
