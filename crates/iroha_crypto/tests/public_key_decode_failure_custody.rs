@@ -86,6 +86,7 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
         Algorithm::MlDsa87,
+        Algorithm::AigisSig2Sm3,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -112,6 +113,11 @@ fn key(algorithm: Algorithm) -> PublicKey {
     #[cfg(not(feature = "pqc"))]
     if algorithm == Algorithm::MlDsa {
         return PublicKey::from_bytes(algorithm, &[0x5b; 1952]).unwrap();
+    }
+    #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::AigisSig2Sm3 {
+        let bytes = [0x5b; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES];
+        return PublicKey::from_bytes(algorithm, &bytes).unwrap();
     }
     KeyPair::try_from_seed(vec![0x5b; 32], algorithm)
         .unwrap()
@@ -157,6 +163,13 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             cases.push(vec![0xff; 33]);
         }
         Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::AigisSig2Sm3 => {
+            // The coefficient bytes after the seed are at most 236.
+            let mut high_coefficient = payload.to_vec();
+            *high_coefficient.last_mut().unwrap() = 237;
+            cases.push(high_coefficient);
+            cases.push(vec![0xff; payload.len()]);
+        }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];
