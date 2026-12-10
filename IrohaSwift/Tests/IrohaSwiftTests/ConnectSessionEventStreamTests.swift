@@ -19,7 +19,7 @@ final class ConnectSessionEventStreamTests: XCTestCase {
         await client.start()
 
         let sessionID = Data(repeating: 0x11, count: 32)
-        let walletKey = Data(repeating: 0x22, count: 1088)
+        let walletKey = Data(repeating: 0x22, count: 32)
         let keys = ConnectDirectionKeys(appToWallet: Data(repeating: 0x33, count: 32),
                                         walletToApp: walletKey)
         let session = ConnectSession(sessionID: sessionID,

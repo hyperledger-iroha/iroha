@@ -147,7 +147,7 @@ final class ConnectSessionTests: XCTestCase {
         try requireConnectCrypto()
 
         let key = Data(repeating: 0xEF, count: 32)
-        let appKey = Data(repeating: 0xAA, count: 1184)
+        let appKey = Data(repeating: 0xAA, count: 32)
         let sessionID = Data(repeating: 0x44, count: 32)
 
         guard let encrypted = makeEncryptedCloseFrame(key: key,
@@ -291,8 +291,8 @@ final class ConnectSessionTests: XCTestCase {
     func testMissingKeysDoesNotConsumeFlowControlToken() async throws {
         try requireConnectCrypto()
 
-        let walletKey = Data(repeating: 0x61, count: 1088)
-        let appKey = Data(repeating: 0x62, count: 1184)
+        let walletKey = Data(repeating: 0x61, count: 32)
+        let appKey = Data(repeating: 0x62, count: 32)
         let sessionID = Data(repeating: 0x73, count: 32)
         guard let encrypted = makeEncryptedCloseFrame(key: walletKey,
                                                       sessionID: sessionID,
@@ -331,7 +331,7 @@ final class ConnectSessionTests: XCTestCase {
 
         let correctWalletKey = Data(repeating: 0x71, count: 32)
         let wrongWalletKey = Data(repeating: 0x72, count: 32)
-        let appKey = Data(repeating: 0x73, count: 1184)
+        let appKey = Data(repeating: 0x73, count: 32)
         let sessionID = Data(repeating: 0x74, count: 32)
         guard let encrypted = makeEncryptedCloseFrame(key: correctWalletKey,
                                                       sessionID: sessionID,
