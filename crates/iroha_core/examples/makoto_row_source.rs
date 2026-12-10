@@ -4,6 +4,10 @@
 mod bootstrap;
 #[path = "makoto_peer/original_rows.rs"]
 mod original_rows;
+#[expect(
+    dead_code,
+    reason = "the row source uses only the shared transport's endpoint; its record framing, request check and bridge serve makoto_peer_transport and makoto_peer_loopback"
+)]
 #[path = "makoto_peer/transport.rs"]
 mod transport;
 
