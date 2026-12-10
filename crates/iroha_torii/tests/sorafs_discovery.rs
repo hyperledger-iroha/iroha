@@ -2301,8 +2301,11 @@ fn encode_alias_proof_bytes(
 fn checked_signature(private_key: &PrivateKey, payload: &[u8]) -> Signature {
     Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
 }
+/// The authority signs pin-register transactions, so it is Ed25519: the fixture chain's signed
+/// genesis does not admit the ML-DSA default algorithm.
 fn checked_manifest_request_authority_fixture() -> KeyPair {
-    KeyPair::try_random().expect("generate checked manifest request authority fixture keypair")
+    KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("generate checked manifest request authority fixture keypair")
 }
 #[test]
 fn manifest_request_authority_fixture_uses_checked_ed25519_key_generation() {
