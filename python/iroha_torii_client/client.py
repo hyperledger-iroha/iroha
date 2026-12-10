@@ -2016,6 +2016,8 @@ def _multisig_norito_const_vec_bytes(value: bytes) -> bytes:
     )
 
 
+# Account curve identifier -> `Algorithm` wire tag of the `PublicKey` archive. The two
+# numberings differ (specs/account_id_commitment.md section 3.2); every assigned curve is listed.
 _MULTISIG_CURVE_ALGORITHM_TAG = {
     1: 0,
     4: 1,
@@ -2028,6 +2030,8 @@ _MULTISIG_CURVE_ALGORITHM_TAG = {
     13: 8,
     14: 9,
     15: 10,
+    16: 11,
+    17: 12,
 }
 
 
