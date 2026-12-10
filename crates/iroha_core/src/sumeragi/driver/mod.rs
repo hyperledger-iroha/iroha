@@ -702,6 +702,10 @@ impl Kernel {
         if let Some((seq, write)) = self.persist.next(now) {
             ops.push(Op::Persist { seq, write });
         }
+        // The load-attestation read waits for the core's due Tick and local events, whose
+        // actions may queue a Build (§2.1); network messages do not hold it back.
+        self.exec
+            .hold_work_query(self.core.next_wakeup() <= now || !self.local.is_empty());
         if let Some(op) = self.exec.next(now) {
             ops.push(Op::Exec(op));
         }

@@ -460,11 +460,21 @@ fn work_reports_follow_the_predicate_with_slack() {
     drain_with(&mut rig, &mut answers);
     assert!(work_reports(&rig.events).is_empty(), "younger than S");
     assert_eq!(rig.sched.wakeup(), rig.now + 700, "read again when S old");
+    rig.sched.transactions_available();
+    assert!(
+        rig.start().is_none(),
+        "a later arrival queues behind the input that ripens first: no read before it"
+    );
     rig.now += 700;
     answers.push_back(Some(Some(1_000)));
     drain_with(&mut rig, &mut answers);
     assert_eq!(work_reports(&rig.events), vec![true]);
     assert_eq!(rig.sched.wakeup(), rig.now + 500, "held work is refreshed");
+    rig.sched.transactions_available();
+    assert!(
+        rig.start().is_none(),
+        "an arrival behind held work changes nothing before the refresh"
+    );
     rig.events.clear();
     rig.now += 500;
     answers.push_back(Some(None));

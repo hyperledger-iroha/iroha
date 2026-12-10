@@ -589,6 +589,9 @@ pub struct ExecSched {
     /// When the predicate must be read again: an input ripens past the slack, or the
     /// reported work is refreshed (expiries).
     work_check_at: Option<Millis>,
+    /// The core has input to handle first (a due `Tick` or local events): their actions may
+    /// queue a Build, which the predicate read must not delay.
+    work_held_back: bool,
     events: Vec<Event>,
 }
 
@@ -649,6 +652,7 @@ impl ExecSched {
             work_timing: None,
             work_query: false,
             work_check_at: None,
+            work_held_back: false,
             events: Vec::new(),
         }
     }
@@ -1145,10 +1149,19 @@ impl ExecSched {
         }
     }
 
-    /// The predicate read, if one is due (the lowest-priority operation).
+    /// Hold the predicate read back while the core has input to handle first (set by the
+    /// kernel before every [`Self::next`]).
+    pub fn hold_work_query(&mut self, held: bool) {
+        self.work_held_back = held;
+    }
+
+    /// The predicate read, if one is due (the lowest-priority operation; never while the core
+    /// has input to handle first).
     fn next_work_query(&mut self, now: Millis) -> Option<ExecOp> {
         let timing = self.work_timing?;
-        if !self.work_query && self.work_check_at.is_none_or(|at| at > now) {
+        if self.work_held_back
+            || (!self.work_query && self.work_check_at.is_none_or(|at| at > now))
+        {
             return None;
         }
         self.work_query = false;
@@ -1162,12 +1175,19 @@ impl ExecSched {
     /// An includable transaction arrived: `PayloadReady{req}` if the latest build was `EMPTY`
     /// (at most once per request). During a build the arrival is remembered: an `EMPTY` answer
     /// may have read the queue before it, and is followed by `PayloadReady` at once (E55). The
-    /// work predicate is read again (§2.1); the arrival itself reports nothing.
+    /// work predicate is read again (§2.1) unless the arrival cannot change its answer: an input
+    /// queues behind every resident one, so with work held, or with an older input ripening at
+    /// a scheduled read, the selected input stays the same. The arrival itself reports nothing.
     pub fn transactions_available(&mut self) {
         if self.halted.is_some() {
             return;
         }
-        self.work_query = self.work_timing.is_some();
+        if self.work_timing.is_some()
+            && self.work_reported != Some(true)
+            && self.work_check_at.is_none()
+        {
+            self.work_query = true;
+        }
         if let Some(req) = self.pending_ready.take() {
             self.events.push(Event::PayloadReady { req });
         } else if self.build.is_some() || matches!(self.running, Some(Running::Build(_))) {
