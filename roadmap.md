@@ -6,35 +6,21 @@ Completed history lives in `status.md`. This file should only track unfinished w
 
 ## Trigger system
 
-- Record pipeline-trigger executions in `BlockResult` so the entrypoint Merkle
-  tree, `result_merkle_root` and the FASTPQ `tx_set_hash` cover them.
-  - Introduce `TransactionEntrypoint::Pipeline` (Norito layout change, needs a
-    roundtrip/versioning pass in `iroha_data_model`) instead of reusing the
-    `TimeTriggerEntrypoint` hash shape, and add `pipeline_triggers` alongside
-    `time_triggers` in the block result.
-  - Until that lands, the FASTPQ transcript set can contain transcripts produced
-    by pipeline triggers whose entrypoint hash is absent from `tx_set_hash`, so the
-    block cannot tie those transcripts to an attested execution the way it does for
-    time triggers. Keep the `TODO:` in `StateBlock::execute_pipeline_trigger` in
-    sync with this item.
-- Replace the bit-packed NFT sequence bases handed to trigger invocations.
-  - `time_trigger_nft_seq_base` computes `(height << 32 | index) << 8` and clamps
-    to `u64::MAX & !0xFF` once that no longer fits, i.e. for every block height
-    `>= 2^24`, so all time invocations in all such blocks share one base.
-  - `pipeline_trigger_nft_seq_base` masks instead of clamping, but still spends 24
-    bits each on height and invocation index, so a height aliases itself 2^24
-    blocks later and an index 2^24 matches later (both pinned by tests).
-  - A derivation over `(phase, height, index)` that is not bit-packed would lift
-    both ceilings and make the phase tag unnecessary. It changes the NFT ids minted
-    by trigger executions, so it needs a deliberate state-affecting decision rather
-    than a drive-by fix.
-- Decide whether `on pipeline merge` / `on pipeline witness` should be dropped
-  from the Kotodama grammar entirely rather than rejected at compile time, and
-  whether `PipelineEventFilterBox::{Merge, Witness}` should be removed from the
-  data model once no subscriber-facing API depends on them.
-- Add a black-box integration test in `crates/iroha_core/tests/` that registers a
-  pipeline trigger through a real multi-peer network and asserts it fires in the
-  block after registration.
+- Wire deterministic pipeline events (transaction `Approved`/`Rejected`, block `Approved`)
+  to pipeline triggers. On `main` stored pipeline triggers are never matched or executed;
+  `optimizations` already has a matcher and execution path, so reconcile with that instead of
+  adding a second implementation. Before dispatch is enabled:
+  - Record pipeline-trigger executions in `BlockResult` so the entrypoint Merkle tree,
+    `result_merkle_root` and the FASTPQ `tx_set_hash` cover them.
+  - Decide how trigger-facing events treat the node-local lane/dataspace routing: either
+    canonicalise it or reject filters that pin `lane_id`/`dataspace_id` at registration.
+  - Skip triggers registered in the current block (`__registered_block_height`), as time
+    triggers do, and cover it with a regression test at the trigger-set level.
+- Once dispatch exists, add a black-box test in `crates/iroha_core/tests/` that registers a
+  pipeline trigger on a multi-peer network and asserts it fires in the block after
+  registration.
+- Decide whether `on pipeline merge` / `on pipeline witness` should leave the Kotodama
+  grammar and whether `PipelineEventFilterBox::{Merge, Witness}` should leave the data model.
 
 ## Validation corridor
 

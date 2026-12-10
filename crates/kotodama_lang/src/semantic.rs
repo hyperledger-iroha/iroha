@@ -19,7 +19,10 @@ use iroha_data_model::{
         EventFilterBox,
         data::DataEventFilter,
         execute_trigger::ExecuteTriggerEventFilter,
-        pipeline::{BlockEventFilter, PipelineEventFilterBox, TransactionEventFilter},
+        pipeline::{
+            BlockEventFilter, BlockStatus, PipelineEventFilterBox, TransactionEventFilter,
+            TransactionStatus,
+        },
         time::{ExecutionTime, Schedule, TimeEventFilter},
     },
     metadata::Metadata,
@@ -1216,17 +1219,21 @@ fn analyze_trigger(
         }
         TriggerFilter::Pipeline(pipeline) => {
             let filter = match pipeline {
-                TriggerPipelineFilter::Transaction => {
-                    PipelineEventFilterBox::Transaction(TransactionEventFilter::default())
-                }
-                TriggerPipelineFilter::Block => {
-                    PipelineEventFilterBox::Block(BlockEventFilter::default())
-                }
+                // Pipeline triggers must name a deterministic status explicitly (see
+                // `PipelineEventFilterBox::nondeterministic_dispatch_reason`), so the
+                // shorthand lowers to `Approved` instead of a status wildcard.
+                TriggerPipelineFilter::Transaction => PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Approved),
+                ),
+                TriggerPipelineFilter::Block => PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Approved),
+                ),
                 TriggerPipelineFilter::Merge | TriggerPipelineFilter::Witness => {
                     return Err(SemanticError {
                         message: format!(
-                            "trigger `{}`: `on pipeline merge`/`on pipeline witness` are never \
-                             dispatched to triggers, so they cannot be registered",
+                            "trigger `{}`: `on pipeline merge`/`on pipeline witness` cannot be \
+                             used as trigger filters; only `on pipeline transaction` and \
+                             `on pipeline block` are supported",
                             trigger.name
                         ),
                     });

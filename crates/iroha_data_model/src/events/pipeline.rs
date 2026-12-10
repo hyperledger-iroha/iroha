@@ -1,25 +1,52 @@
 //! Pipeline events.
 //!
-//! # Trigger use cases
+//! # Pipeline triggers
 //!
-//! Pipeline events are also the filter surface of *pipeline triggers*. Only a small,
-//! deterministic subset is dispatched to them, because trigger execution happens inside
-//! block execution and every peer must derive the same set:
+//! Pipeline events are also the filter surface of *pipeline triggers*. A trigger runs inside
+//! block execution, so every peer has to observe the same events in the same order. Most
+//! pipeline statuses cannot give that guarantee, so a pipeline trigger may only be registered
+//! for one of three events, and the status has to be named explicitly:
 //!
-//! - `TransactionEvent` with [`TransactionStatus::Approved`] — react to a transaction that
-//!   became state, e.g. auto-settle a fee, release an escrow, or emit an off-chain
-//!   notification for a confirmed transfer.
-//! - `TransactionEvent` with [`TransactionStatus::Rejected`] — compensate for a failed
-//!   intent, e.g. refund a prepaid order, un-reserve inventory, or page an operator when a
-//!   settlement transaction is rejected by validation.
-//! - `BlockEvent` with [`BlockStatus::Approved`] — post-commit bookkeeping that must be
-//!   reproducible from the block itself, e.g. rotate a per-block counter, checkpoint a
-//!   rolling aggregate, or trigger housekeeping once a block is accepted by every peer.
+//! - `TransactionEvent` with [`TransactionStatus::Approved`].
+//! - `TransactionEvent` with [`TransactionStatus::Rejected`].
+//! - `BlockEvent` with [`BlockStatus::Approved`].
 //!
-//! `Queued`/`Expired` transaction statuses and every other block status are node-local or
-//! already superseded by execution time, so they are never dispatched; registering a
-//! filter that only matches them is rejected instead of silently storing a dead trigger.
-//! See [`PipelineEventFilterBox::nondeterministic_dispatch_reason`].
+//! [`PipelineEventFilterBox::nondeterministic_dispatch_reason`] is the registration policy.
+//! This module only defines which filters are admissible; where and when the events are
+//! handed to triggers is decided by the executing node and is tracked in `roadmap.md`.
+//!
+//! ## Use cases
+//!
+//! A pipeline trigger receives the event it matched and nothing else. A transaction event
+//! carries the transaction hash, the block height and the status (a rejected one also carries
+//! the rejection reason); a block event carries the block header. It does not carry the
+//! transaction's content, so a pipeline trigger cannot branch on what a transaction did. For
+//! reactions that depend on content, use a data trigger.
+//!
+//! - **Transaction `Rejected`** is the case a smart contract cannot cover. A rejected
+//!   transaction is rolled back, so its own code never runs a follow-up, and calling the next
+//!   contract "at the end of the logic" is impossible. A trigger is the only on-chain place
+//!   that observes the rejection together with its reason, e.g. to count rejections per
+//!   block or to record the rejection reason for operators.
+//! - **Transaction `Approved`** is for bookkeeping that does not depend on transaction
+//!   content, e.g. counting approved transactions per block. If the follow-up depends on what
+//!   the transaction did, chain it from the contract or use a data trigger instead.
+//! - **Block `Approved`** runs once per block, like a `time` trigger on `pre_commit`. The only
+//!   difference is the argument: the block header (height, hash) rather than a time interval.
+//!   Prefer the time trigger unless the header is needed.
+//!
+//! ## Excluded events
+//!
+//! - Transaction `Queued` and `Expired` describe one node's local queue, not the block, so
+//!   peers cannot agree on them.
+//! - Block `Created` is proposer-local, `Rejected` means the block never became state, and
+//!   `Committed`/`Applied` only exist after block execution has finished.
+//! - Merge-ledger and execution-witness events are not part of block execution.
+//! - A filter without a status is rejected, so that what a trigger observes is always visible
+//!   in the registered filter.
+//!
+//! Chaining on a trigger's own completion is covered by `TriggerCompleted`, which is not a
+//! valid trigger filter and is rejected separately.
 use std::{boxed::Box, format, num::NonZeroU64, string::String, vec::Vec};
 
 use iroha_crypto::HashOf;
@@ -464,10 +491,9 @@ impl super::EventFilter for PipelineEventFilterBox {
 impl TransactionStatus {
     /// Whether this status is a pure function of the committed block.
     ///
-    /// Only these statuses are ever handed to on-chain triggers: every peer derives
-    /// `Approved`/`Rejected` for a transaction from the same block payload, so trigger
-    /// execution cannot diverge across peers. `Queued` and `Expired` describe a node's
-    /// local mempool and are therefore emitted to subscribers only.
+    /// Only these statuses may be used as a pipeline-trigger filter: every peer derives
+    /// `Approved`/`Rejected` for a transaction from the same block payload. `Queued` and
+    /// `Expired` describe a node's local queue.
     #[must_use]
     pub fn is_deterministic(&self) -> bool {
         matches!(self, Self::Approved | Self::Rejected(_))
@@ -475,13 +501,12 @@ impl TransactionStatus {
 }
 
 impl BlockStatus {
-    /// Whether this status is a pure function of the block *and* observable during the
+    /// Whether this status is a pure function of the block *and* is observable during the
     /// block execution phase in which triggers run.
     ///
-    /// `Approved` is derived from block validation on every peer, so it is the one block
-    /// status a trigger may observe. `Created` is proposer-local, `Rejected` means the
-    /// block never became state, and `Committed`/`Applied` are only observed once
-    /// execution has already finished — none of them are dispatched to triggers.
+    /// `Approved` is the one block status a pipeline trigger may use. `Created` is
+    /// proposer-local, `Rejected` means the block never became state, and
+    /// `Committed`/`Applied` only exist once execution has already finished.
     #[must_use]
     pub fn is_deterministic(&self) -> bool {
         matches!(self, Self::Approved)
@@ -491,39 +516,30 @@ impl BlockStatus {
 impl PipelineEventFilterBox {
     /// Why this filter may not be registered as a trigger filter, if it may not.
     ///
-    /// Registration rejects filters that can only ever match pipeline statuses which are
-    /// never dispatched to triggers, so that a registration never silently stores a
-    /// trigger that can never fire.
+    /// The admissible filters are transaction `Approved`/`Rejected` and block `Approved`; the
+    /// status must be named. Registration enforces this so that a trigger is never stored for
+    /// an event that peers cannot derive identically, or that is never dispatched.
     ///
-    /// Filtering on `lane_id`/`dataspace_id` is rejected as well: trigger events are
-    /// canonicalised to the universal lane and dataspace so that block validation and
-    /// block replay derive byte-identical trigger arguments, while the queue's routing
-    /// decision is node-local.
+    /// This is a registration-time policy only. It must not be applied while decoding an
+    /// `Action`: triggers that are already stored in blocks and snapshots have to keep
+    /// decoding.
     #[must_use]
     pub fn nondeterministic_dispatch_reason(&self) -> Option<&'static str> {
         match self {
-            Self::Transaction(filter) => {
-                if filter.lane_id.is_some() || filter.dataspace_id.is_some() {
-                    return Some(
-                        "pipeline trigger filters may not match on lane_id/dataspace_id; \
-                         trigger events are canonicalised to the universal lane and dataspace",
-                    );
-                }
-                // An unset status is a wildcard over whatever is dispatched, which is
-                // exactly the deterministic set, so it stays registrable.
-                filter
-                    .status
-                    .as_ref()
-                    .is_some_and(|status| !status.is_deterministic())
-                    .then_some(
-                        "pipeline trigger filters may only match transaction status Approved or Rejected",
-                    )
-            }
-            Self::Block(filter) => filter
-                .status
-                .as_ref()
-                .is_some_and(|status| !status.is_deterministic())
-                .then_some("pipeline trigger filters may only match block status Approved"),
+            Self::Transaction(filter) => match filter.status.as_ref() {
+                Some(status) if status.is_deterministic() => None,
+                Some(_) => Some(
+                    "pipeline trigger filters may only match transaction status Approved or Rejected",
+                ),
+                None => Some(
+                    "pipeline trigger filters must name a transaction status (Approved or Rejected)",
+                ),
+            },
+            Self::Block(filter) => match filter.status.as_ref() {
+                Some(status) if status.is_deterministic() => None,
+                Some(_) => Some("pipeline trigger filters may only match block status Approved"),
+                None => Some("pipeline trigger filters must name the block status Approved"),
+            },
             Self::Merge(_) => Some("merge-ledger pipeline events are not dispatched to triggers"),
             Self::Witness(_) => {
                 Some("execution-witness pipeline events are not dispatched to triggers")
@@ -746,19 +762,17 @@ mod tests {
     }
 
     #[test]
-    fn registration_accepts_deterministic_pipeline_filters() {
+    fn registration_accepts_exactly_the_documented_pipeline_filters() {
         let rejected_tx = crate::transaction::error::TransactionRejectionReason::Validation(
             ValidationFail::InternalError("boom".to_owned()),
         );
         let accepted: Vec<PipelineEventFilterBox> = vec![
-            TransactionEventFilter::new().into(),
             TransactionEventFilter::new()
                 .for_status(TransactionStatus::Approved)
                 .into(),
             TransactionEventFilter::new()
                 .for_status(TransactionStatus::Rejected(Box::new(rejected_tx)))
                 .into(),
-            BlockEventFilter::default().into(),
             BlockEventFilter::default()
                 .for_status(BlockStatus::Approved)
                 .into(),
@@ -774,18 +788,19 @@ mod tests {
     }
 
     #[test]
-    fn registration_rejects_filters_that_can_never_fire() {
+    fn registration_rejects_every_other_pipeline_filter() {
         let rejected: Vec<PipelineEventFilterBox> = vec![
+            // A status has to be named.
+            TransactionEventFilter::new().into(),
+            BlockEventFilter::default().into(),
+            // Node-local transaction statuses.
             TransactionEventFilter::new()
                 .for_status(TransactionStatus::Queued)
                 .into(),
             TransactionEventFilter::new()
                 .for_status(TransactionStatus::Expired)
                 .into(),
-            TransactionEventFilter::new()
-                .for_status(TransactionStatus::Approved)
-                .for_lane_id(LaneId::SINGLE)
-                .into(),
+            // Block statuses that are proposer-local, absent from state or too late.
             BlockEventFilter::default()
                 .for_status(BlockStatus::Created)
                 .into(),
@@ -795,6 +810,12 @@ mod tests {
             BlockEventFilter::default()
                 .for_status(BlockStatus::Applied)
                 .into(),
+            BlockEventFilter::default()
+                .for_status(BlockStatus::Rejected(
+                    crate::block::error::BlockRejectionReason::EmptyBlock,
+                ))
+                .into(),
+            // Event families outside block execution.
             MergeLedgerEventFilter::default().into(),
             WitnessEventFilter::default().into(),
         ];
@@ -808,19 +829,17 @@ mod tests {
     }
 
     #[test]
-    fn nondeterministic_dispatch_reason_names_the_offending_field() {
-        let reason = PipelineEventFilterBox::Transaction(
+    fn rejection_reason_tells_a_missing_status_from_a_wrong_one() {
+        let missing = PipelineEventFilterBox::Transaction(TransactionEventFilter::new())
+            .nondeterministic_dispatch_reason()
+            .expect("a transaction filter without a status is not registrable");
+        assert!(missing.contains("must name"), "{missing}");
+
+        let wrong = PipelineEventFilterBox::Transaction(
             TransactionEventFilter::new().for_status(TransactionStatus::Queued),
         )
         .nondeterministic_dispatch_reason()
-        .expect("queued transaction status is not dispatchable");
-        assert!(reason.contains("Approved or Rejected"), "{reason}");
-
-        let reason = PipelineEventFilterBox::Transaction(
-            TransactionEventFilter::new().for_lane_id(LaneId::SINGLE),
-        )
-        .nondeterministic_dispatch_reason()
-        .expect("lane pinning is not dispatchable");
-        assert!(reason.contains("lane_id/dataspace_id"), "{reason}");
+        .expect("queued transaction status is not registrable");
+        assert!(wrong.contains("Approved or Rejected"), "{wrong}");
     }
 }

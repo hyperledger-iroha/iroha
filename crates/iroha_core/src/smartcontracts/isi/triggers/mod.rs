@@ -274,10 +274,11 @@ pub mod isi {
             ));
         }
 
-        // Pipeline triggers only observe statuses that every peer derives from the same
-        // block, so a registration matching anything else could never fire. Reject it
-        // instead of storing a dead trigger. `ActionCandidate::validate` enforces the
-        // same policy for programmatically built `Action`s.
+        // A pipeline trigger may only name an event that every peer derives from the same
+        // block (transaction `Approved`/`Rejected`, block `Approved`). Reject anything else
+        // here, at registration, instead of storing a trigger that cannot fire identically
+        // everywhere. This must stay a registration-time check: `Action` decoding does not
+        // apply it, so triggers already stored in blocks and snapshots keep loading.
         if let EventFilterBox::Pipeline(filter) = new_trigger.action().filter()
             && let Some(reason) = filter.nondeterministic_dispatch_reason()
         {
@@ -1511,12 +1512,11 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_trigger_registration_rejects_filters_that_are_never_dispatched() {
+    fn pipeline_trigger_registration_accepts_only_deterministic_events() {
         use iroha_data_model::events::pipeline::{
-            BlockEventFilter, MergeLedgerEventFilter, PipelineEventFilterBox,
+            BlockEventFilter, BlockStatus, MergeLedgerEventFilter, PipelineEventFilterBox,
             TransactionEventFilter, TransactionStatus,
         };
-        use iroha_data_model::nexus::LaneId;
 
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
@@ -1530,29 +1530,9 @@ mod tests {
         let block = new_dummy_block();
         let mut state_block = state.block(block.as_ref().header());
 
-        let rejected = [
-            (
-                PipelineEventFilterBox::Transaction(
-                    TransactionEventFilter::new().for_status(TransactionStatus::Queued),
-                ),
-                "Approved or Rejected",
-            ),
-            (
-                PipelineEventFilterBox::Transaction(
-                    TransactionEventFilter::new().for_lane_id(LaneId::SINGLE),
-                ),
-                "lane_id/dataspace_id",
-            ),
-            (
-                PipelineEventFilterBox::Merge(MergeLedgerEventFilter::default()),
-                "merge-ledger",
-            ),
-        ];
-
-        for (index, (filter, expected)) in rejected.into_iter().enumerate() {
-            let mut stx = state_block.transaction();
-            let trigger = Trigger::new(
-                TriggerId::from_str(&format!("pipeline_reject_{index}")).expect("valid trigger id"),
+        let build = |name: &str, filter: PipelineEventFilterBox| {
+            Trigger::new(
+                TriggerId::from_str(name).expect("valid trigger id"),
                 Action {
                     executable: Executable::Instructions(Vec::<InstructionBox>::new().into()),
                     repeats: Repeats::Exactly(1),
@@ -1561,36 +1541,81 @@ mod tests {
                     retry_policy: None,
                     metadata: Metadata::default(),
                 },
-            );
-            let err = Register::trigger(trigger)
+            )
+        };
+
+        let rejected = [
+            (
+                "pipeline_tx_any",
+                PipelineEventFilterBox::Transaction(TransactionEventFilter::new()),
+                "must name a transaction status",
+            ),
+            (
+                "pipeline_tx_queued",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Queued),
+                ),
+                "Approved or Rejected",
+            ),
+            (
+                "pipeline_tx_expired",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Expired),
+                ),
+                "Approved or Rejected",
+            ),
+            (
+                "pipeline_block_any",
+                PipelineEventFilterBox::Block(BlockEventFilter::default()),
+                "must name the block status",
+            ),
+            (
+                "pipeline_block_committed",
+                PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Committed),
+                ),
+                "block status Approved",
+            ),
+            (
+                "pipeline_merge",
+                PipelineEventFilterBox::Merge(MergeLedgerEventFilter::default()),
+                "merge-ledger",
+            ),
+        ];
+
+        for (name, filter, expected) in rejected {
+            let mut stx = state_block.transaction();
+            let err = Register::trigger(build(name, filter))
                 .execute(&ALICE_ID, &mut stx)
-                .expect_err("an undispatchable pipeline filter must be rejected");
+                .expect_err("a pipeline filter outside the deterministic set must be rejected");
             match err {
                 InstructionExecutionError::InvalidParameter(
                     InvalidParameterError::SmartContract(msg),
-                ) => assert!(msg.contains(expected), "unexpected message: {msg}"),
-                other => panic!("unexpected error: {other:?}"),
+                ) => assert!(msg.contains(expected), "{name}: unexpected message: {msg}"),
+                other => panic!("{name}: unexpected error: {other:?}"),
             }
         }
 
-        // A wildcard block filter is dispatched (block `Approved`), so it stays registrable.
-        let mut stx = state_block.transaction();
-        let trigger = Trigger::new(
-            TriggerId::from_str("pipeline_block_accept").expect("valid trigger id"),
-            Action {
-                executable: Executable::Instructions(Vec::<InstructionBox>::new().into()),
-                repeats: Repeats::Exactly(1),
-                authority: ALICE_ID.clone(),
-                filter: EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
-                    BlockEventFilter::default(),
-                )),
-                retry_policy: None,
-                metadata: Metadata::default(),
-            },
-        );
-        Register::trigger(trigger)
-            .execute(&ALICE_ID, &mut stx)
-            .expect("a wildcard block pipeline filter must stay registrable");
+        let accepted = [
+            (
+                "pipeline_tx_approved",
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Approved),
+                ),
+            ),
+            (
+                "pipeline_block_approved",
+                PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Approved),
+                ),
+            ),
+        ];
+        for (name, filter) in accepted {
+            let mut stx = state_block.transaction();
+            Register::trigger(build(name, filter))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap_or_else(|err| panic!("{name} must stay registrable: {err:?}"));
+        }
     }
 
     #[test]
