@@ -1680,6 +1680,12 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn parsed_single_ed25519_key(
         tx: &SignedTransaction,
     ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
+        // network, gossip, a block, genesis or JSON can produce one, and no production code
+        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
+        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
+        // can. After the account-ID cutover the state cannot exist: the witness is a real
+        // transaction field.
         let iroha_data_model::account::AuthorityWitnessRef::Single {
             algorithm: iroha_crypto::Algorithm::Ed25519,
             key: public_key,
@@ -1875,6 +1881,8 @@ impl<'tx> AcceptedTransaction<'tx> {
         Ok(())
     }
     fn has_single_ed25519_signature(tx: &SignedTransaction) -> bool {
+        // A wiped authority key would panic here as in `parsed_single_ed25519_key`, whose
+        // note says why no transaction reaches admission with one.
         matches!(
             tx.authority_witness(),
             iroha_data_model::account::AuthorityWitnessRef::Single {
@@ -1942,6 +1950,12 @@ impl<'tx> AcceptedTransaction<'tx> {
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<(), AcceptTransactionFail> {
         let signature = tx.signature().clone();
+        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
+        // network, gossip, a block, genesis or JSON can produce one, and no production code
+        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
+        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
+        // can. After the account-ID cutover the state cannot exist: the witness is a real
+        // transaction field.
         match tx.authority_witness() {
             iroha_data_model::account::AuthorityWitnessRef::Single {
                 algorithm: algo, ..
@@ -6712,13 +6726,9 @@ pub mod tests {
         let domain = Domain::new(domain_id.clone()).build(&authority_id);
         let account = new_account_in_domain(&authority_id, &domain_id).build(&authority_id);
         let mut world = World::with([domain], [account], []);
-        let role_id: RoleId = format!(
-            "MULTISIG_SIGNATORY/{}/{}",
-            domain_id,
-            keypair.public_key()
-        )
-        .parse()
-        .expect("static multisig role must parse");
+        let role_id: RoleId = format!("MULTISIG_SIGNATORY/{}/{}", domain_id, keypair.public_key())
+            .parse()
+            .expect("static multisig role must parse");
         let role = Role {
             id: role_id.clone(),
             permissions: Permissions::new(),
@@ -7880,6 +7890,7 @@ pub mod tests {
     }
     #[test]
     fn signing_policy_reads_the_authority_witness_and_keeps_its_refusal_messages() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
         let ed25519 = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
         let secp256k1 = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
         let build = |authority: AccountId| {
@@ -7890,8 +7901,8 @@ pub mod tests {
             )
             .with_instructions([Log::new(Level::INFO, "witness signing policy".into())])
         };
-        let single = build(AccountId::new(secp256k1.public_key().clone()))
-            .sign(secp256k1.private_key());
+        let single =
+            build(AccountId::new(secp256k1.public_key().clone())).sign(secp256k1.private_key());
         let policy = MultisigPolicy::new(
             1,
             vec![
@@ -7934,8 +7945,8 @@ pub mod tests {
             }
         }
         // Only a single Ed25519 witness with an Ed25519-length signature takes the fast path.
-        let ed25519_single = build(AccountId::new(ed25519.public_key().clone()))
-            .sign(ed25519.private_key());
+        let ed25519_single =
+            build(AccountId::new(ed25519.public_key().clone())).sign(ed25519.private_key());
         assert!(AcceptedTransaction::has_single_ed25519_signature(
             &ed25519_single
         ));

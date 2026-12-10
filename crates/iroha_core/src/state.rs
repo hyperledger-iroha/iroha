@@ -15640,8 +15640,9 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     /// transaction's authority, return the controller of its bound witness,
     /// held in a transient field set where `current_tx_hash` is set; otherwise
     /// read the record through [`WorldReadOnly::account_controller`]. Until
-    /// then the record lookup returns the controller the identifier embeds,
-    /// which is the bound witness's controller too.
+    /// then the record lookup returns the controller the identifier embeds;
+    /// for the executing transaction's authority that is also its bound
+    /// witness's controller.
     pub fn authority_controller<'a>(
         &'a self,
         authority: &'a AccountId,

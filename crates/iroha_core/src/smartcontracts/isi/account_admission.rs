@@ -72,8 +72,10 @@ fn algorithm_if_disallowed(
     }
 }
 /// Check the controller of an implicitly created `destination` against the committed
-/// crypto admission policy. A single-key ID names its algorithm; any other ID's controller
-/// is read from the record.
+/// crypto admission policy. A single-key ID names its algorithm. Until the cutover any other
+/// ID's controller comes from the record lookup, which returns the controller the ID embeds;
+/// `destination` is absent by construction, so after the cutover it has no record (see the
+/// TODO in the body).
 fn ensure_controller_allowed_for_implicit_admission(
     world: &impl WorldReadOnly,
     destination: &AccountId,
@@ -81,12 +83,15 @@ fn ensure_controller_allowed_for_implicit_admission(
 ) -> Result<(), AccountAdmissionError> {
     let disallowed = match destination.single_key_algorithm() {
         Ok(algorithm) => algorithm_if_disallowed(algorithm, policy.allowed_algorithms()),
-        // TODO(account-id cutover): implicit receive decides these without a record
-        // (`specs/account_id_commitment.md` section 7.3): a multisig destination is refused
-        // with `MultisigRegistrationRequired`, a protocol one with `ProtocolAccountNotCreated`
-        // and an unassigned curve with `UnassignedCurve`. Until then a multisig ID, or a
-        // single-key ID whose key was wiped, is checked through its controller, which keeps
-        // the malformed-key error.
+        // TODO(account-id cutover): replace this branch in the same change that makes the
+        // lookup read `world.account_controllers`. The destination does not exist yet, so
+        // after the cutover it has no record, and this branch would refuse every multisig
+        // destination with "account controller is not recorded". Implicit receive decides
+        // these without a record (`specs/account_id_commitment.md` section 7.3): a multisig
+        // destination is refused with `MultisigRegistrationRequired`, a protocol one with
+        // `ProtocolAccountNotCreated` and an unassigned curve with `UnassignedCurve`. Until
+        // then a multisig ID, or a single-key ID whose key was wiped, is checked through the
+        // controller it embeds, which keeps the malformed-key error.
         Err(_) => {
             let controller = world.account_controller(destination).ok_or_else(|| {
                 AccountAdmissionError::InvalidPolicy(AccountAdmissionInvalidPolicy {
@@ -463,6 +468,17 @@ mod tests {
             err,
             AccountAdmissionError::AlgorithmNotAllowed(Algorithm::Secp256k1)
         ));
+        // A wiped single-key ID names no algorithm: it falls through to its controller,
+        // which keeps the malformed-key refusal.
+        let mut wiped = AccountId::new(ed25519.public_key().clone());
+        wiped.zeroize_for_confidential_discard();
+        match ensure_controller_allowed_for_implicit_admission(&view, &wiped, &allowed) {
+            Err(AccountAdmissionError::InvalidPolicy(invalid)) => assert_eq!(
+                invalid.reason,
+                "account controller public key is malformed: missing public key algorithm tag"
+            ),
+            other => panic!("expected the malformed-key refusal, got {other:?}"),
+        }
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {

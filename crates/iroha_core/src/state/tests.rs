@@ -31550,14 +31550,13 @@ state_test! { sync account_controller_lookup_returns_the_embedded_controller_bef
     .unwrap();
     let multisig = AccountId::new_multisig(policy.clone());
     // Neither account is registered: the lookup does not check existence.
+    assert!(transaction.world().account(&ALICE_ID).is_err());
     assert!(transaction.world().account(&multisig).is_err());
     for id in [&*ALICE_ID, &multisig] {
-        let controller = transaction
-            .world()
-            .account_controller(id)
-            .expect("the identifier embeds its controller");
-        assert!(id.is_bound_to(controller));
-        assert_eq!(transaction.authority_controller(id), Some(controller));
+        assert_eq!(
+            transaction.authority_controller(id),
+            transaction.world().account_controller(id)
+        );
     }
     assert_eq!(
         transaction.world().account_controller(&ALICE_ID),
