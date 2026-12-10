@@ -8,7 +8,7 @@ use crate::{
 use iroha_data_model_derive::model;
 use iroha_model_base::error::ParseError;
 use iroha_model_base::metadata::Metadata;
-use std::{format, str::FromStr, string::String, vec::Vec};
+use std::{format, str::FromStr, string::String};
 #[model]
 mod model {
     use super::*;

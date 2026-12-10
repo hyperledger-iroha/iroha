@@ -47,7 +47,7 @@ pub mod permission {
     //!
     //! Queries related to [`crate::permission`].
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     // Bring required IDs into scope for queries! items
     use crate::AccountId;
     queries! {
