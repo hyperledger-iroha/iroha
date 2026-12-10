@@ -2898,9 +2898,10 @@ mod tests {
         }
 
         let validator = account(11);
+        let validator_key = KeyPair::try_from_seed(vec![11; 32], Algorithm::Ed25519)
+            .expect("derive checked Soracloud ISI fixture account keypair");
         let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone())
-                .to_string();
+            iroha_model_base::peer::PeerId::from(validator_key.public_key().clone()).to_string();
         assert_unknown_rejected!(
             AdvertiseSoracloudInrouHost {
                 capability: SoraInrouHostCapabilityRecordV1 {

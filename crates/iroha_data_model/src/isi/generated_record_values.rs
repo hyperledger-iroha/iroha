@@ -200,7 +200,7 @@ fn staking_values() -> Vec<Value> {
                 PublicLaneMonetaryPreconditionV1::Bond(PublicLaneMonetaryBondV1 {
                     activation_height: 1,
                     peer_id: iroha_model_base::peer::PeerId::new(
-                        validator.expect_single_signatory().clone(),
+                        keypair(0x51).public_key().clone(),
                     ),
                 }),
             ),

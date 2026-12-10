@@ -4,12 +4,14 @@ use super::*;
 use crate::account::{MultisigMember, MultisigPolicy};
 use iroha_crypto::{Algorithm, HashOf, KeyPair};
 
+fn account_key(seed: u8) -> iroha_crypto::PublicKey {
+    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+        .public_key()
+        .clone()
+}
+
 fn account(seed: u8) -> AccountId {
-    AccountId::new(
-        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone(),
-    )
+    AccountId::new(account_key(seed))
 }
 
 fn policy() -> StreamTokenGatewayPolicyV1 {
@@ -179,10 +181,7 @@ fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
                 1,
                 members
                     .iter()
-                    .map(|seed| {
-                        MultisigMember::new(account(*seed).expect_single_signatory().clone(), 1)
-                            .unwrap()
-                    })
+                    .map(|seed| MultisigMember::new(account_key(*seed), 1).unwrap())
                     .collect(),
             )
             .unwrap(),
@@ -250,9 +249,7 @@ fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
         1,
         [3_u8, 4]
             .iter()
-            .map(|seed| {
-                MultisigMember::new(account(*seed).expect_single_signatory().clone(), 1).unwrap()
-            })
+            .map(|seed| MultisigMember::new(account_key(*seed), 1).unwrap())
             .collect(),
     )
     .unwrap();
@@ -270,10 +267,7 @@ fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
     let observers: Vec<_> = policy.observer_controllers().collect();
     assert_eq!(
         observers,
-        vec![(
-            &account(2),
-            &AccountController::single(account(2).expect_single_signatory().clone())
-        )]
+        vec![(&account(2), &AccountController::single(account_key(2)))]
     );
 }
 

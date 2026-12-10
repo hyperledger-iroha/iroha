@@ -228,6 +228,9 @@ impl<'a> Source<'a> {
         Ok(d)
     }
 }
+/// TODO(account-id cutover): an ID owns no key allocation; the profile check
+/// becomes `single_key_algorithm() == Ok(Ed25519)` and an account charges
+/// nothing beyond its fixed size.
 fn direct_key(account: &AccountId) -> Result<&iroha_crypto::PublicKey, Error> {
     let key = account.try_signatory().ok_or(Error::Profile)?;
     if key.try_algorithm().map_err(|_| Error::Profile)? != Algorithm::Ed25519 {

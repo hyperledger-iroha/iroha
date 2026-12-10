@@ -1405,11 +1405,9 @@ mod tests {
     }
     #[test]
     fn relay_keys_support_multisig_account_identity() {
-        let member = crate::account::MultisigMember::new(
-            checked_account_id().expect_single_signatory().clone(),
-            1,
-        )
-        .expect("valid multisig member");
+        let member =
+            crate::account::MultisigMember::new(checked_random_keypair().public_key().clone(), 1)
+                .expect("valid multisig member");
         let policy =
             crate::account::MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
         let relay = AccountId::new_multisig(policy);

@@ -65,10 +65,14 @@ fn fallible_external_hash_is_exact_original_intent_under_inherited_scope() {
         norito::with_decode_limits_scope(limits, || signed.try_hash_as_entrypoint()).unwrap();
     assert_eq!(actual, expected);
     let prehash = HashOf::try_new(signed.payload()).unwrap();
-    let signatory = signed.authority().try_signatory().unwrap();
+    let signatory = signed.authority_witness().single_public_key().unwrap();
     assert!(
-        iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, prehash.as_ref())
-            .is_ok()
+        iroha_crypto::verify_signature_borrowed(
+            &signed.signature().0,
+            &signatory,
+            prehash.as_ref()
+        )
+        .is_ok()
     );
     signed.verify_signature().unwrap();
 }
@@ -2124,8 +2128,8 @@ fn with_instructions_accepts_instruction_box() {
     .with_metadata(Metadata::default())
     .sign(key_pair.private_key());
     assert_eq!(
-        tx.authority().expect_single_signatory(),
-        key_pair.public_key()
+        tx.authority(),
+        &AccountId::new(key_pair.public_key().clone())
     );
     if let Executable::Instructions(v) = tx.instructions() {
         assert_eq!(v.len(), 1);
@@ -2838,7 +2842,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
             .unwrap();
     let key_pair = iroha_crypto::KeyPair::from_private_key(private_key).unwrap();
     let authority = AccountId::new(stored_public_key.clone());
-    assert_ne!(authority.expect_single_signatory(), key_pair.public_key());
+    assert_ne!(authority, AccountId::new(key_pair.public_key().clone()));
     let error = TransactionBuilder::new(
         chain,
         authority.clone(),
@@ -2847,7 +2851,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
     .try_sign(key_pair.private_key())
     .expect_err("signing must preserve and reject a mismatched authority");
     assert_eq!(error, TransactionSignatureError::AuthorityKeyMismatch);
-    assert_eq!(authority.expect_single_signatory(), &stored_public_key);
+    assert_eq!(authority, AccountId::new(stored_public_key.clone()));
 }
 #[test]
 fn entrypoint_hashes_match_direct_encoding() {
@@ -2954,7 +2958,7 @@ fn canonical_identities_equal_their_independent_derivations() {
             .unwrap();
     let mut bundled = base.clone();
     let member = MultisigSignature::new(
-        base.authority().try_signatory().unwrap().clone(),
+        base.authority_witness().single_public_key().unwrap(),
         base.signature().0.clone(),
     );
     bundled.set_multisig_signatures(MultisigSignatures::new(vec![member]));

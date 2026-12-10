@@ -1227,12 +1227,12 @@ impl ValidationFeeTreasuryPayoutBindingV1 {
         if self.reference_feed_config_version == 0 || self.reference_provider_accounts.len() != 5 {
             return Some("conversion requires one versioned feed and five independent providers");
         }
-        let mut keys = BTreeSet::new();
+        let mut providers = BTreeSet::new();
         for account in &self.reference_provider_accounts {
-            let Some(key) = account.controller().single_signatory() else {
+            if account.class() != crate::account::AccountClass::SingleKey {
                 return Some("reference providers must use single-signature controllers");
-            };
-            if !keys.insert(key.clone()) {
+            }
+            if !providers.insert(account) {
                 return Some("reference providers must have distinct signing keys");
             }
         }
@@ -1833,6 +1833,30 @@ mod parliament_tests {
         let charging_mode =
             norito::json::to_json(&charging_mode).expect("encode charging-mode unknown field");
         assert!(norito::json::from_json::<ValidationFeeChargingMode>(&charging_mode).is_err());
+    }
+    #[test]
+    fn payout_binding_requires_distinct_single_key_reference_providers() {
+        use crate::account::{MultisigMember, MultisigPolicy};
+        assert_eq!(payout_binding().invariant_error(), None);
+        let mut repeated = payout_binding();
+        repeated.reference_provider_accounts[1] = repeated.reference_provider_accounts[0].clone();
+        assert_eq!(
+            repeated.invariant_error(),
+            Some("reference providers must have distinct signing keys")
+        );
+        let member = KeyPair::try_from_seed(vec![10; 32], Algorithm::Ed25519).expect("key pair");
+        let mut multisig = payout_binding();
+        multisig.reference_provider_accounts[0] = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(
+            multisig.invariant_error(),
+            Some("reference providers must use single-signature controllers")
+        );
     }
     #[test]
     fn payout_binding_roundtrips_canonical_ds_fields() {

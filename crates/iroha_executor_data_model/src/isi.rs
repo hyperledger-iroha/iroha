@@ -1613,10 +1613,10 @@ pub mod multisig {
                 .expect("the sample specification derives an identity");
             assert_eq!(register.home_domain.as_ref(), Some(&domain));
             assert_eq!(register.account, spec.account_id().expect("identity"));
-            let policy = register
-                .account
-                .multisig_policy()
-                .expect("multisig controller");
+            let policy = spec
+                .policy()
+                .expect("the sample specification forms a policy");
+            assert_eq!(register.account, AccountId::new_multisig(policy.clone()));
             assert_eq!(policy.threshold(), spec.quorum.get());
             assert_eq!(policy.members().len(), spec.signatories.len());
             // The TTL is not part of the identity; a signatory weight is.

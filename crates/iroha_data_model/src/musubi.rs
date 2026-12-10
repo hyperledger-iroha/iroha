@@ -3768,6 +3768,8 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     else {
         return false;
     };
+    // TODO(account-id cutover): an ID carries no policy to normalize; the
+    // check reduces to the exact decode of the fixed-size ID.
     if let AccountController::Multisig(policy) = account_id.controller() {
         let Ok(members) = policy
             .members()
