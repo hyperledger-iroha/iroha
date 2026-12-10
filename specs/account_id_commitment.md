@@ -426,6 +426,20 @@ same function.
 - `TransactionBuilder::try_sign_multisig` and `build_with_signature`
   (`transaction/signed.rs`), and the client builder, take the witness: the
   policy for multisig, the public key for an external single-key signature.
+- New errors join the enum of their nearest siblings (paths below
+  `crates/`):
+
+  | Error | Enum | File | Raised |
+  | --- | --- | --- | --- |
+  | `ProtocolAuthority`, `AuthorityWitnessMismatch`, `MalformedAuthorityWitness` | `TransactionSignatureError` | `iroha_data_model/src/transaction/signed.rs` | steps W1, W2 and W4, W3 and A (section 5.3); the sealed-commitment order and `try_sign` (section 5.6) |
+  | `AuthorityPolicyMismatch` | `TransactionSignatureError`; the temporary `MultisigSigningError` is deleted | `iroha_data_model/src/transaction/signed.rs` | `TransactionBuilder::try_sign_multisig` (section 5.2) |
+  | `AuthorityWitnessMismatch` | `SignatureRejectionCode` | `iroha_core/src/tx.rs` | rejection code of W2 and W4 |
+  | `AuthorityKeyMismatch` | `SignedQueryValidationError` | `iroha_data_model/src/query/mod.rs` | witness variant and binding of a signed query (section 5.5) |
+  | `MultisigRegistrationRequired`, `AccountControllerConflict` | `AccountAdmissionError`, reported at execution start as `ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(_))` | `iroha_data_model/src/isi/mod.rs` | execution start (section 7.1, order); `MultisigRegistrationRequired` also at implicit receive (section 7.3) |
+  | `AccountControllerMismatch`, `AccountControllerRequired`, `InvalidAccountController`, `ProtocolAccountRegistration`, `ProtocolAccountNotCreated`, `UnassignedCurve` | `AccountAdmissionError`, inside `InstructionExecutionError::AccountAdmission` | `iroha_data_model/src/isi/mod.rs` | registration, implicit receive and the clear-curve check (section 7.3) |
+  | `ProtocolIssuer`, `IssuerControllerUnrevealed` | `AxtIssuerResolutionError` | `iroha_core/src/nexus/space_directory.rs` | AXT issuer binding (section 7.1) |
+  | `AccountController(AccountId)` | `FindError` | `iroha_data_model/src/query/error.rs` | a section 7.1 reader finds no record |
+  | Object binding errors | the enum section 6.2 names for each object | the object's file | section 6.2 |
 
 ## 5. Controller witness
 
@@ -539,7 +553,7 @@ No path skips or reorders a step.
 
 | Step | Check | `TransactionSignatureError` | Rejection code |
 | --- | --- | --- | --- |
-| L | Limits: signature count (primary plus bundle entries) at most `max_signatures`; envelope length, witness included, at most `max_tx_bytes` | the existing limit errors | as today |
+| L | Limits: signature count as `SignedTransaction::signature_count` reports it at most `max_signatures`; envelope length, witness included, at most `max_tx_bytes` | the existing limit errors | as today |
 | W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` |
 | W2 | Witness variant matches the class | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` (new `SignatureRejectionCode::AuthorityWitnessMismatch`) |
 | W2b | Bundle presence matches the class: absent for single key, present for multisig | `UnexpectedMultisigSignatures` / `MissingMultisigSignatures` (existing, moved here) | as today |
@@ -554,15 +568,32 @@ Notes:
   check run after signature verification, at the end of
   `validate_with_now_and_signature_check`. They move first so that no hashing,
   key decoding or verification is spent on an oversized transaction.
-- **W2b closes an existing hole.** Today the bundle-presence check sits only in
-  `SignedTransaction::verify_signature` (`signed.rs`), which the fast paths
-  never reach: `has_single_ed25519_signature` and `parsed_single_ed25519_key`
-  ignore `multisig_signatures`, and `verify_signature_for_check` returns after
-  the primary signature. Since the queue deduplicates by payload hash, a relay
-  could attach a bundle to someone's single-key transaction; the copy would pass
-  admission and then be refused by handlers that treat a bundle as
-  disqualifying (`executor/generic_carrier.rs`, the reputation-journal exemption
-  in `executor.rs`). With W2b on every path that copy never enters the queue.
+- **Batch prechecks.** No batch path applies L to A before batching today:
+  block validation (`block.rs` `precheck_bls_transaction_signatures` and
+  `verify_ed25519_groups`), gossip ingress (`gossiper.rs`
+  `verify_ingress_ed25519_batches`, called by `admit_transaction_gossip_entries`)
+  and Torii (`lib.rs` `precheck_transaction_batch_ed25519`). Each applies L to
+  A to a transaction before it adds the transaction to a batch.
+- **What L counts.** L counts signatures as `signature_count` does: 1 for a
+  single-key or protocol authority, the bundle length for a multisig authority,
+  whose primary signature is the first entry's (section 5.4). A bundle attached
+  to a single-key transaction is not counted; the envelope length in L bounds
+  it, and W2b refuses it. This is today's count.
+- **W2b before A.** Today both bundle-presence refusals run after step A's
+  algorithm admission (`ensure_signing_allowed`, which covers the authority's
+  keys and the bundle's signers). `verify_signature_for_check` (`tx.rs`), which
+  every path reaches, refuses a bundle on a single-key transaction
+  (`UnexpectedMultisigSignatures`) before any verdict, but
+  `validate_with_now_and_signature_check` calls it after
+  `ensure_signing_allowed`. A multisig transaction without a bundle is refused
+  (`MissingMultisigSignatures`) only in the data model's
+  `SignedTransaction::verify_signature`, also after step A. The cutover moves
+  both to W2b, before A, on every path. A copy that a relay makes by attaching a
+  bundle to someone's single-key transaction, which the queue's payload-hash
+  deduplication cannot tell apart, therefore never reaches algorithm admission,
+  the queue, or the handlers that treat a bundle as disqualifying
+  (`executor/generic_carrier.rs`, the reputation-journal exemption in
+  `executor.rs`).
 - **Structure before decoding.** W3 and W4 need no cryptographic
   implementation, so every node computes and checks the binding of a policy
   whose members include algorithms it does not implement. `AuthorityWitness`
@@ -686,16 +717,23 @@ account reference it carries becomes 50 bytes.
 ### 5.8 Fee basis
 
 The Nexus per-byte fee bills `canonical_frame_len(payload)` plus the canonical
-Norito length of `authority_witness`. Today all three measurement sites in
-`crates/iroha_core/src/executor.rs` take the payload alone: the fee-admission
-precheck that computes `tx_bytes_len`, the settlement path and the execution
-path that opens `begin_execution_fee_meter`. They move to one function,
+Norito length of `authority_witness`. The three measurement sites in
+`crates/iroha_core/src/executor.rs` (the fee-admission precheck that computes
+`tx_bytes_len`, the settlement path and the execution path that opens
+`begin_execution_fee_meter`) bill one function,
 `fee_metered_bytes(&SignedTransaction)`, so admission, the meter and settlement
 bill the same number. The primary signature and the multisig bundle stay
 unbilled per byte, as today. Without this the witness, up to 8,258 bytes for a
 single key and up to `max_tx_bytes` for a policy, would travel free while the
 payload shrinks. The controller-record write is metered as gas (section 7.1).
 Both are declared under `execution_semantics` (section 9.1).
+
+A quote of an unsigned draft (`quote_nexus_fee_admission_draft`, the
+`FeeQuoteSubject::Draft` arm in `executor.rs`) takes the witness the signer will
+attach, or its canonical Norito length, as an explicit input with no default,
+and bills the draft's canonical frame length plus that length. A draft carries
+no witness, so a quote without it would set charge limits below the signed
+transaction's charge, and fee admission would refuse the signed transaction.
 
 ## 6. Other surfaces
 
@@ -1159,6 +1197,29 @@ transaction with `AccountControllerConflict` (new). Two different controllers
 bound to one ID would be a BLAKE2b-384 collision, so the check does not fail in
 practice; it makes the single-source rule checked rather than assumed.
 
+Order. A transaction passes stateless admission (section 5.3), then stateful
+admission (`StateBlock::validate_stateful_admission`, `tx.rs`) unchanged,
+including its refusal of a multisig authority's transaction other than a
+Propose, Approve or Cancel envelope (`MULTISIG_DIRECT_SIGN_REJECTION`). Then
+`execute_transaction_body` (`executor.rs`), right after
+`begin_execution_fee_meter` and before the executor's own multisig direct-sign
+refusal and any instruction, checks in order:
+
+1. a multisig authority without a record: `MultisigRegistrationRequired`;
+2. an authority with a record that its bound witness does not equal:
+   `AccountControllerConflict`;
+3. a single-key authority without a record: write 3.
+
+`take_execution_fee_settlement` (`executor_execution_fee.rs`) charges a failure
+only after instructions or the VM have recorded work. Write 3's gas joins the
+fee basis but is not recorded work, so refusals 1 and 2 and any refusal between
+write 3 and the first instruction stay uncharged, as such refusals are today,
+and persist nothing, the record included. Stateful admission lets an
+unregistered authority sign some shapes (`allows_unregistered_authority_with_selection`
+in `tx/authority_admission.rs`: a transaction that registers its own authority,
+and Propose, Approve and Cancel envelopes); for a multisig authority without a
+record, check 1 refuses them.
+
 Writes 2 to 4 are metered as gas `BASE_ACCOUNT_CONTROLLER_RECORD +
 PER_BYTE_ACCOUNT_CONTROLLER_RECORD × len(canonical controller)`, new constants
 in `crates/iroha_core/src/gas.rs` set to 64 (the `BASE_SET_KV` key-value write)
@@ -1167,6 +1228,21 @@ writes are fee-free like the rest of genesis. Write 3's gas is charged before
 the instructions and joins the retained fee basis, so a charged rejection that
 keeps the record also pays for it. The schedule is declared under
 `execution_semantics` (section 9.1).
+
+Instruction gas stays a function of instruction payloads. Write 3's charge is
+not instruction gas: it is a transaction-level executor charge, outside the
+per-instruction schedule, that depends on whether the authority has a record.
+The `gas.rs` module documentation's goal "Independent of WSV contents (only
+instruction payloads are considered)" is amended to name this charge as the
+one State-dependent component. A fee quote (`evaluate_nexus_fee_admission_payload`,
+which reads the State it quotes against) adds the charge to the gas it prices
+when the authority is single key and that State has no record for it. Records
+are never removed, so a record written between the quote and execution only
+leaves the charge below the quoted bound. Write 2 takes the controller from
+`NewAccount`, and write 4 from `ReplaceAccountController`; `AddSignatory`,
+`RemoveSignatory`, `SetAccountQuorum` and `FinalizeAccountRecovery` compute it
+from State, so their write-4 gas is not a function of the payload (open item
+21).
 
 Every multisig account therefore has a record (none is created implicitly),
 protocol accounts never have one, and a single-key account lacks one only while
@@ -1266,8 +1342,10 @@ symbols).
     `validate_canonical_members` and every member key decoded canonically
     (`InvalidAccountController`, new); every member's algorithm in the
     committed `CryptoAdmissionPolicyV1` (`AlgorithmNotAllowed`) and implemented
-    by the build
-    (`UnsupportedImplementation`); then the limits and fees of implicit
+    by the build (a node without the implementation defers the transaction
+    locally with `ExecutionDeferral::CryptoImplementationUnavailable`, as
+    execution does for every missing implementation, and never rejects it);
+    then the limits and fees of implicit
     creation: the implicit-creation fee charged to the registering authority
     (`apply_implicit_creation_fee`), the per-transaction creation count
     (`max_implicit_creations_per_tx`) and the record write's gas (section 7.1).
@@ -1968,6 +2046,19 @@ implicit protocol creation (7.3) and the negative vectors (10).
 Closed by the owner's Minamoto decision of 2026-12-09: 12, Minamoto's State is
 re-keyed in its adoption import (section 9.3).
 
+Decided during implementation (2026-12-10), for owner review:
+
+- L counts signatures as `signature_count` does (section 5.3).
+- Both bundle-presence refusals move before step A on every path (section 5.3).
+- Draft fee quotes take the witness or its length as an explicit input
+  (section 5.8).
+- The record checks run at execution start after the fee meter opens and before
+  the executor's direct-sign refusal; write 3's gas is not recorded work, so
+  refusals before the first instruction stay uncharged (section 7.1, order).
+- Write 3's gas is a transaction-level executor charge, priced by quotes from
+  the State they read (section 7.1).
+- The homes of the new errors (section 4).
+
 Still open:
 
 7. SCCP codec 3 exact-length tightening, owned by the SCCP workstream (section
@@ -2041,6 +2132,13 @@ Still open:
     treatment of version 1 remarks made after the issuance end, and whether
     claim consumption becomes consensus state (a registry keyed by SORA 2
     transaction hash).
+21. Write-4 gas for instructions that compute the new controller from State:
+    `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (from the record)
+    and `FinalizeAccountRecovery` (from the stored proposal). Section 7.1's
+    per-byte record gas would make their instruction gas depend on State,
+    which `gas.rs` excludes for instruction gas. Decision needed: a
+    payload-independent bound for these instructions, or a transaction-level
+    charge like write 3's.
 
 ## Appendix A. Reference algorithm
 
