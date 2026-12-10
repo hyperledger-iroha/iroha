@@ -507,6 +507,7 @@ test("package Nexus browser export has an enforced browser-only dependency graph
   assert.deepEqual(
     inputs.filter((input) => input.startsWith("dist/")).sort(),
     [
+      "dist/accountId.js",
       "dist/address.js",
       "dist/addressErrors.js",
       "dist/addressPrimitives.js",
