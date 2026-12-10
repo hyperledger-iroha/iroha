@@ -75,14 +75,14 @@ fn checked_keypair() -> KeyPair {
     seed.update(caller.file().as_bytes());
     seed.update(caller.line().to_le_bytes());
     seed.update(caller.column().to_le_bytes());
-    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::default())
+    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::Ed25519)
         .expect("derive Soracloud fixture key from call site")
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
     assert_eq!(
         checked_keypair().algorithm(),
-        iroha_crypto::Algorithm::default()
+        iroha_crypto::Algorithm::Ed25519
     );
 }
 #[test]

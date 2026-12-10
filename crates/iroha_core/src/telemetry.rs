@@ -6214,8 +6214,11 @@ mod tests {
         time::Duration,
     };
     use tokio::task::spawn_blocking;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("telemetry fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("telemetry fixture key generation should succeed")
     }
     fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm)
@@ -6295,7 +6298,10 @@ mod tests {
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
         assert_eq!(
             checked_keypair_with_algorithm(Algorithm::BlsNormal).algorithm(),
             Algorithm::BlsNormal

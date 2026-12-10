@@ -149,9 +149,12 @@ fn bls_small_pop_from_metadata(
 ) -> Option<Vec<u8>> {
     bls_pop_from_metadata(metadata, key)
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(test)]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("block fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("block fixture key generation should succeed")
 }
 #[cfg(test)]
 fn deterministic_test_network_id(seed: u8) -> NetworkId {
@@ -170,7 +173,7 @@ mod checked_keypair_tests {
     fn checked_keypair_helpers_preserve_requested_algorithms() {
         assert_eq!(
             super::checked_keypair().algorithm(),
-            iroha_crypto::Algorithm::default()
+            iroha_crypto::Algorithm::Ed25519
         );
         for algorithm in [
             iroha_crypto::Algorithm::Ed25519,

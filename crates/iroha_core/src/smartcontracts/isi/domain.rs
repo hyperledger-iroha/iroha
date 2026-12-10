@@ -404,8 +404,11 @@ mod tests {
         KeyPair::try_from_seed(vec![seed; 32], algorithm)
             .expect("fixture seed must derive a valid keypair")
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("domain ISI fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("domain ISI fixture key generation should succeed")
     }
 
     #[test]
@@ -607,7 +610,10 @@ mod tests {
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithms() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
         for algorithm in [Algorithm::Secp256k1, Algorithm::BlsNormal] {
             assert_eq!(
                 checked_keypair_with_algorithm(algorithm).algorithm(),

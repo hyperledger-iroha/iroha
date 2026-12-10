@@ -1843,12 +1843,15 @@ mod tests {
     };
     use std::sync::Arc;
     use tokio::test;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("ISI module fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("ISI module fixture key generation should succeed")
     }
     #[test]
-    async fn checked_keypair_helper_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    async fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     fn minimal_contract_artifact() -> (
         Vec<u8>,

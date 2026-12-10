@@ -1,7 +1,7 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519

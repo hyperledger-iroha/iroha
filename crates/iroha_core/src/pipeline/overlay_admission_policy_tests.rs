@@ -81,8 +81,8 @@ fn generic_preparation_preserves_original_pool_refusal_in_overlay() {
 }
 
 #[test]
-fn checked_keypair_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn zk_meta(max_cycles: u64) -> ivm::ProgramMetadata {
     ivm::ProgramMetadata {

@@ -3772,15 +3772,18 @@ mod tests {
         let bytecode = IvmBytecode::from_compiled(vec![0x01, 0x02, 0x03]);
         HashOf::new(&bytecode)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set JSON fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set JSON fixture key generation should succeed")
     }
     fn sample_authority() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn borrowed_enum_variants_preserve_the_owned_frame_identity() {
@@ -4981,15 +4984,18 @@ mod dto_tests {
     use norito::json;
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set DTO fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set DTO fixture key generation should succeed")
     }
     fn checked_account_id() -> dm::AccountId {
         dm::AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     fn sample_set() -> Set {
         let authority = checked_account_id();

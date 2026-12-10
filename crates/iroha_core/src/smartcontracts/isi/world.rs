@@ -23178,8 +23178,11 @@ AccountEvent::PermissionRemoved(change))
         fn checked_signature(private_key: &iroha_crypto::PrivateKey, payload: &[u8]) -> Signature {
             Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
         }
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("world ISI fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .expect("world ISI fixture key generation should succeed")
         }
         fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
             KeyPair::try_random_with_algorithm(algorithm)
@@ -24717,7 +24720,7 @@ AccountEvent::PermissionRemoved(change))
             stx.current_lane_id = Some(lane_id);
         }
         world_test!(checked_keypair_helpers_preserve_requested_algorithms {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+            assert_eq!(checked_keypair().algorithm(), iroha_crypto::Algorithm::Ed25519);
             for algorithm in [
                 Algorithm::Ed25519,
                 Algorithm::BlsNormal,

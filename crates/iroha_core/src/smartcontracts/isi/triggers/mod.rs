@@ -2194,8 +2194,11 @@ mod tests {
     use mv::storage::StorageReadOnly;
     use std::{str::FromStr, time::Duration};
     include!("ironwood_registration_tests.rs");
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("trigger fixture key generation should succeed")
     }
     /// Author admission input for isolated component fixtures without genesis authority.
     fn component_trigger_world() -> World {
@@ -2455,8 +2458,11 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn ordinary_data_triggers_require_an_exact_owned_subject() {

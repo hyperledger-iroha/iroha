@@ -33,8 +33,8 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
 include!("../sns_core_tests.rs");
 #[test]
-fn checked_keypair_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn another_owner() -> AccountId {
     let keypair = KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519)

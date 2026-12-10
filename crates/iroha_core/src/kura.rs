@@ -189,9 +189,12 @@ fn recovery_control_decode_limits_v1(wire_limit: u64) -> Result<norito::DecodeLi
             .min(RECOVERY_CONTROL_DECODE_DEPTH_V1),
     ))
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(test)]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("kura fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("kura fixture key generation should succeed")
 }
 #[cfg(test)]
 fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
