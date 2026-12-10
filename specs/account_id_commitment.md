@@ -1349,7 +1349,7 @@ Caps flagged by the inventory:
 | --- | --- | --- | --- |
 | `SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1` (`iroha_config/src/parameters/defaults.rs`) | 4 KiB | 12 KiB | It is measured after the unsigned completion transaction, which no longer contains the completion signer's controller; the witness, bounded by `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` (8 KiB), moves into the reserve |
 | `ACCOUNT_FAUCET_POLICY_MAX_BYTES` (`iroha_torii_shared/src/account_faucet_policy.rs`) | 4,096 | 24,576 | The advertisement gains `authority_public_key`, whose JSON form reaches about 16.5 KB for the SM2 ceiling |
-| `MAX_TRANSACTION_SIGNER_BYTES` (14,470) and `MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES` (7,193) (`parameter/system/resource_coherence.rs`) | measured | re-measured | Pinned as the measured worst case by `maximal_action_context_constants_are_the_measured_worst_case` (`tests/maximum_proof_transport_v1.rs`) and in `specs/zk_resource_contract.json`; member keys move into the witness policy once and bundle entries carry indices, so both values change and are re-measured, not chosen |
+| `MAX_TRANSACTION_SIGNER_BYTES` (19,666) and `MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES` (9,829) (`parameter/system/resource_coherence.rs`) | measured | re-measured | Pinned as the measured worst case by `maximal_action_context_constants_are_the_measured_worst_case` (`tests/maximum_proof_transport_v1.rs`) and in `specs/zk_resource_contract.json`; member keys move into the witness policy once and bundle entries carry indices, so both values change and are re-measured, not chosen |
 
 These stay: `CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1` (36 KiB, Torii and
 client; the client's per-controller size walk in `canonical_request_auth.rs` is

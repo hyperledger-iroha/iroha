@@ -16,9 +16,9 @@
 //! privacy profile under which one maximal action and this context no longer fit, using the
 //! per-signer and framing bytes that `maximal_action_context_constants_are_the_measured_worst_case`
 //! derives here from actual signed transactions. When last measured, the largest required context
-//! at the defaults (the full statement with sixteen ML-DSA signers and the largest admissible fee
-//! intent and the flag-required metadata) made a 9,938,290-byte transaction, 547,470 bytes below
-//! the cap. The tests print every
+//! at the defaults (the full statement with sixteen ML-DSA-87 signers and the largest admissible
+//! fee intent and the flag-required metadata) made a 10,024,062-byte transaction, 461,698 bytes
+//! below the cap. The tests print every
 //! measurement (`MAXIMUM_PROOF_ENVELOPE`, `MAXIMUM_STATEMENT_ENVELOPE`, `ACTION_CONTEXT`) and
 //! assert the caps and the derived constants.
 //!
@@ -357,7 +357,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
         .iter()
         .max_by_key(|algorithm| algorithm.signature_payload_len())
         .expect("at least one supported signature algorithm");
-    assert_eq!(largest, Algorithm::MlDsa);
+    assert_eq!(largest, Algorithm::MlDsa87);
     let count = usize::try_from(parameters.transaction().max_signatures().get())
         .expect("signature ceiling fits usize");
     let fixtures = privacy_exact12_fixture_bundle_v1().expect("typed fixtures");
@@ -575,7 +575,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
         .map(|index| {
             KeyPair::from_seed(
                 vec![u8::try_from(index + 1).expect("sixteen distinct signer seeds"); 32],
-                Algorithm::MlDsa,
+                Algorithm::MlDsa87,
             )
         })
         .collect();
@@ -695,9 +695,10 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             algorithm.as_static_str(),
             second - first
         );
-        // Consecutive counts with the small envelope; ML-DSA also crosses the larger
-        // length-prefix boundaries of its signer vectors and of the whole transaction.
-        let counts: Vec<usize> = if algorithm == Algorithm::MlDsa {
+        // Consecutive counts with the small envelope; both ML-DSA parameter sets also cross
+        // the larger length-prefix boundaries of their signer vectors and of the whole
+        // transaction.
+        let counts: Vec<usize> = if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
             (1..=6).chain([16, 17, 64, 128, 200]).collect()
         } else {
             (1..=6).chain([16, 17]).collect()
@@ -712,6 +713,11 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             if let Some((last, before)) = previous
                 && last + 1 == count
             {
+                println!(
+                    "ACTION_CONTEXT_STEP algorithm={} signers={count} step={}",
+                    algorithm.as_static_str(),
+                    measured - before
+                );
                 largest_step = largest_step.max(measured - before);
             }
             previous = Some((count, measured));
