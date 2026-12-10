@@ -39,6 +39,8 @@ SECURITY = [
     {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [],
      "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
     {"IrohaCanonicalWitness": []},
+    {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [], "IrohaCanonicalPublicKey": [],
+     "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
 ]
 
 

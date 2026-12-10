@@ -304,8 +304,10 @@ const HEADER_SORA_REQUEST_ID: &str = "x-sorafs-request-id";
 const HEADER_SORA_POTR_REQUEST: &str = "sora-potr-request";
 const HEADER_SORA_POTR_RECEIPT: &str = "sora-potr-receipt";
 const HEADER_SORA_POTR_STATUS: &str = "sora-potr-status";
-const MODERATION_QUARANTINE_OBJECT_PAYLOAD_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+const MODERATION_QUARANTINE_OBJECT_PAYLOAD_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 #[cfg(test)]
 const APP_STATIC_SITE_CONFIG_NAME: &str = super::site::APP_STATIC_SITE_CONFIG_NAME;
 #[cfg(test)]
@@ -2180,8 +2182,10 @@ const MAX_CAR_RANGE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const REMOTE_HYDRATION_CAPABILITY_REQUIRED: &str = "remote SoraFS hydration requires a request-bound CAR/chunk stream capability; unsigned legacy storage fetch is retired";
 const REPUTATION_CACHE_CONTROL: &str = "private, max-age=30, must-revalidate";
 const REPUTATION_STREAM_CACHE_CONTROL: &str = "private, no-store";
-const REPUTATION_CACHE_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+const REPUTATION_CACHE_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 const REPUTATION_FRAMEWORK_BAD_REQUEST_ERROR: &str = "invalid SoraFS reputation request";
 const REPUTATION_FRAMEWORK_METHOD_NOT_ALLOWED_ERROR: &str =
     "SoraFS reputation routes accept GET only";
@@ -35561,6 +35565,7 @@ mod advert_tests {
         assert!(vary.contains("X-Iroha-Account"));
         assert!(vary.contains("X-Iroha-Signature"));
         assert!(vary.contains("X-Iroha-Witness"));
+        assert!(vary.contains("X-Iroha-Public-Key"));
         let value = api_test_response_json(response).await;
         assert_json_fields!(value; json_str ["schema"] => Some("sorafs.moderation.quarantine.object.payload.v1"), json_str ["status"] => Some("read"));
         let payload_b64 = value.json_str(&["payload_b64"]).expect("payload b64");

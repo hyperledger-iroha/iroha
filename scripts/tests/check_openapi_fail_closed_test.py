@@ -579,6 +579,13 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
             "IrohaCanonicalTimestampMs": [],
         },
         {"IrohaCanonicalWitness": []},
+        {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": [],
+        },
     ]
     dataspace_paths = (
         "/v1/explorer/accounts",

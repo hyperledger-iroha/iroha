@@ -1,7 +1,7 @@
 const OPENAPI_CONTRACT_ASSET_VERSION: u64 = 1;
-const OPENAPI_CONTRACT_ASSET_LEN: usize = 10_461;
+const OPENAPI_CONTRACT_ASSET_LEN: usize = 10_491;
 const OPENAPI_CONTRACT_ASSET_SHA256: &str =
-    "9ac246108936e901e05ca09ee423e24f13508c32bea09cb7c07e3c2ea47a0ddd";
+    "b61bb64a8a12bd4b6f54d4abdddfbe55b53b795d4941edfe0a286c99aba59e34";
 const OPENAPI_CONTRACT_SECTION_ORDER: &[&str] = &[
     "evidence.audit.description",
     "evidence.audit.success",
@@ -378,8 +378,10 @@ fn canonical_account_headers(required: bool) -> BTreeSet<(String, bool)> {
 fn assert_canonical_header_set(operation: &Map) {
     set_contracts! { operation_header_requirements(operation).into_iter().collect::<BTreeSet<_>>() => canonical_account_headers(false); }
 }
-const CANONICAL_ACCOUNT_HEADER_NAMES: &str =
-    "X-Iroha-Account X-Iroha-Signature X-Iroha-Timestamp-Ms X-Iroha-Nonce X-Iroha-Witness";
+const CANONICAL_ACCOUNT_HEADER_NAMES: &str = concat!(
+    "X-Iroha-Account X-Iroha-Signature X-Iroha-Timestamp-Ms X-Iroha-Nonce ",
+    "X-Iroha-Witness X-Iroha-Public-Key"
+);
 fn canonical_account_header_names() -> BTreeSet<&'static str> {
     contract_word_set(CANONICAL_ACCOUNT_HEADER_NAMES)
 }
@@ -414,7 +416,7 @@ fn evidence_audit_openapi_requires_and_returns_exact_cursors() {
         "evidence.audit.description",
     );
     let parameters = operation_parameters(operation);
-    count_contracts! { parameters.len() => 9; }
+    count_contracts! { parameters.len() => 10; }
     let checkpoint = operation_parameter(operation, "expected_checkpoint_digest_hex");
     scalar_contracts! { checkpoint.get("required") => Flag(true); parameter_schema(checkpoint).get("pattern") => Text("^(?!0{64}$)[0-9a-f]{64}$"); }
     let after_sequence = operation_parameter(operation, "after_sequence");
@@ -448,7 +450,7 @@ fn evidence_audit_openapi_requires_and_returns_exact_cursors() {
         member_contracts! { responses; Present => [status]; }
         text_contracts! { operation_response_schema_ref(operation, status, "/v1/evidence/audit") => "#/components/schemas/SorafsEvidenceApiErrorV1"; }
     }
-    count_contracts! { operation_parameters(openapi_operation(&document, "/v1/evidence/status", "get")).len() => 5; }
+    count_contracts! { operation_parameters(openapi_operation(&document, "/v1/evidence/status", "get")).len() => 6; }
     let schemas = component_schemas(&document);
     member_contracts! { schemas; Present => contract_strings("evidence.schemas"); }
 }
@@ -597,7 +599,7 @@ fn sorafs_storage_and_inventory_openapi_matches_authenticated_catalog() {
     for path in contract_words("/v1/sorafs/aliases /v1/sorafs/replication") {
         let operation = openapi_operation(&document, path, "get");
         assert_canonical_header_set(operation);
-        scalar_contracts! { operation.get("security") => Length(2); }
+        scalar_contracts! { operation.get("security") => Length(3); }
         assert!(
             operation
                 .get("x-iroha-canonical-auth-v1")
@@ -897,7 +899,7 @@ fn moderation_dead_letter_openapi_is_typed_bounded_and_dual_control() {
         text_contracts! { operation_request_schema_ref(operation, path) => request_schema; operation_response_schema_ref(operation, "200", path) => response_schema; }
         scalar_contracts! { operation.get("x-iroha-max-request-bytes") => Unsigned(u64::try_from(max_bytes).expect("moderation request bound")); }
         assert_canonical_header_set(operation);
-        scalar_contracts! { operation.get("security") => Length(2); }
+        scalar_contracts! { operation.get("security") => Length(3); }
         description_contracts! { operation.get("description").and_then(Value::as_str) => &["independent"]; }
         let responses = operation_responses(operation);
         member_contracts! { responses; Present => contract_words("200 400 401 403 404 409 429 503"); }
@@ -928,7 +930,7 @@ fn hedging_billing_openapi_is_authenticated_bounded_and_private() {
             );
             for (name, expected) in contract_rows! {
                 "Cache-Control", "private, no-store";
-                "Vary", "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+                "Vary", "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key";
             } {
                 scalar_contracts! { headers.get(name).and_then(|header| header.get("schema")).and_then(|schema| schema.get("const")) => Text(expected); }
             }

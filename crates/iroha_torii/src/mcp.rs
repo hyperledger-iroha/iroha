@@ -290,6 +290,7 @@ const HEADER_X_IROHA_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_X_IROHA_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_X_IROHA_NONCE: &str = "x-iroha-nonce";
 const HEADER_X_IROHA_WITNESS: &str = "x-iroha-witness";
+const HEADER_X_IROHA_PUBLIC_KEY: &str = "x-iroha-public-key";
 const CANONICAL_PADDED_BASE64_PATTERN: &str =
     "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$";
 const CANONICAL_ACCOUNT_HEADER_PATTERN: &str = "^(?:0x(?:[0-9a-f]{2})+|[!-~]+@[!-~]+)$";
@@ -1290,6 +1291,13 @@ fn canonical_signature_tuple_headers_schema(description: &str) -> Value {
                 "minLength": 1,
                 "maxLength": 256,
                 "pattern": "^[!-~]+$"
+            },
+            "X-Iroha-Public-Key": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (crate::app_auth::CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                "description": "Optional canonical padded-base64 public-key bytes of the signer, without an algorithm tag. When present Torii refuses the request unless it is the key that authenticates X-Iroha-Account."
             }
         },
         "description": description
@@ -1334,7 +1342,8 @@ fn canonical_account_auth_headers_schema(description: &str) -> Value {
                     "anyOf": [
                         { "required": ["X-Iroha-Signature"] },
                         { "required": ["X-Iroha-Timestamp-Ms"] },
-                        { "required": ["X-Iroha-Nonce"] }
+                        { "required": ["X-Iroha-Nonce"] },
+                        { "required": ["X-Iroha-Public-Key"] }
                     ]
                 }
             }
@@ -4300,7 +4309,14 @@ fn validate_canonical_auth_tool_schema_with_requirement(
                         && auth.get("additionalProperties").and_then(Value::as_bool) == Some(false)
                         && object_has_exact_properties(
                             properties,
-                            &["account", "signature", "timestamp_ms", "nonce", "witness"],
+                            &[
+                                "account",
+                                "signature",
+                                "timestamp_ms",
+                                "nonce",
+                                "witness",
+                                "public_key",
+                            ],
                         )
                 });
         let constrained = auth_properties.is_some_and(|properties| {
@@ -4329,6 +4345,12 @@ fn validate_canonical_auth_tool_schema_with_requirement(
                     CANONICAL_WITNESS_MAX_ENCODED_BYTES,
                     Some(CANONICAL_PADDED_BASE64_PATTERN),
                 )
+                && bounded_string_schema(
+                    properties.get("public_key"),
+                    4,
+                    crate::app_auth::CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1,
+                    Some(CANONICAL_PADDED_BASE64_PATTERN),
+                )
         });
         if schema_requires(schema, "canonical_auth") == authentication_required
             && constrained
@@ -4339,6 +4361,7 @@ fn validate_canonical_auth_tool_schema_with_requirement(
                 "timestamp_ms",
                 "nonce",
                 "witness",
+                "public_key",
             )
         {
             return Ok(());
@@ -4372,6 +4395,7 @@ fn validate_canonical_auth_tool_schema_with_requirement(
             crate::HEADER_TIMESTAMP_MS,
             crate::HEADER_NONCE,
             crate::HEADER_WITNESS,
+            crate::HEADER_PUBLIC_KEY,
         ],
     ) {
         return Err(format!(
@@ -4404,6 +4428,11 @@ fn validate_canonical_auth_tool_schema_with_requirement(
         4,
         CANONICAL_WITNESS_MAX_ENCODED_BYTES,
         Some(CANONICAL_PADDED_BASE64_PATTERN),
+    ) && bounded_string_schema(
+        header_properties.get(crate::HEADER_PUBLIC_KEY),
+        4,
+        crate::app_auth::CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1,
+        Some(CANONICAL_PADDED_BASE64_PATTERN),
     );
     if schema_requires(schema, "headers") != authentication_required
         || !constrained
@@ -4414,6 +4443,7 @@ fn validate_canonical_auth_tool_schema_with_requirement(
             crate::HEADER_TIMESTAMP_MS,
             crate::HEADER_NONCE,
             crate::HEADER_WITNESS,
+            crate::HEADER_PUBLIC_KEY,
         )
     {
         return Err(format!(
@@ -4574,6 +4604,9 @@ fn schema_has_exact_required(schema: &Map, expected: &[&str]) -> bool {
                     .all(|name| required.iter().any(|value| value.as_str() == Some(*name)))
         })
 }
+/// Whether `schema` has exactly a signature branch (the four tuple members, the
+/// optional `public_key` beside them, never `witness`) and a witness branch that
+/// forbids every signature-only member, `public_key` included.
 fn auth_schema_has_exclusive_branches(
     schema: &Map,
     account: &str,
@@ -4581,6 +4614,7 @@ fn auth_schema_has_exclusive_branches(
     timestamp: &str,
     nonce: &str,
     witness: &str,
+    public_key: &str,
 ) -> bool {
     let Some(branches) = schema.get("oneOf").and_then(Value::as_array) else {
         return false;
@@ -4611,19 +4645,21 @@ fn auth_schema_has_exclusive_branches(
                 .and_then(|not| not.get("anyOf"))
                 .and_then(Value::as_array)
                 .is_some_and(|forbidden| {
-                    forbidden.len() == 3
-                        && [signature, timestamp, nonce].iter().all(|name| {
-                            forbidden.iter().any(|branch| {
-                                branch.as_object().is_some_and(|branch| {
-                                    branch
-                                        .get("required")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|required| {
-                                            required.len() == 1 && schema_requires(branch, name)
-                                        })
+                    forbidden.len() == 4
+                        && [signature, timestamp, nonce, public_key]
+                            .iter()
+                            .all(|name| {
+                                forbidden.iter().any(|branch| {
+                                    branch.as_object().is_some_and(|branch| {
+                                        branch
+                                            .get("required")
+                                            .and_then(Value::as_array)
+                                            .is_some_and(|required| {
+                                                required.len() == 1 && schema_requires(branch, name)
+                                            })
+                                    })
                                 })
                             })
-                        })
                 })
     });
     signature_valid && witness_valid
@@ -5465,7 +5501,14 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
         .ok_or_else(|| "`canonical_auth` must be an object".to_owned())?;
     reject_unknown_arguments(
         auth,
-        &["account", "signature", "timestamp_ms", "nonce", "witness"],
+        &[
+            "account",
+            "signature",
+            "timestamp_ms",
+            "nonce",
+            "witness",
+            "public_key",
+        ],
         "VPN canonical authentication",
     )?;
     let string_field = |name: &str| -> Result<Option<&str>, String> {
@@ -5481,6 +5524,7 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
     let signature = string_field("signature")?;
     let nonce = string_field("nonce")?;
     let witness = string_field("witness")?;
+    let public_key = string_field("public_key")?;
     let timestamp_ms = auth
         .get("timestamp_ms")
         .map(|value| {
@@ -5505,6 +5549,10 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
                 None,
             )
             .map_err(|err| format!("invalid VPN canonical authentication: {err}"))?;
+            if let Some(public_key) = public_key {
+                crate::app_auth::validate_canonical_request_public_key_wire_value(public_key)
+                    .map_err(|err| format!("invalid VPN canonical authentication: {err}"))?;
+            }
             let signature = try_copy_auth_header_value(signature, "canonical_auth.signature")?;
             let nonce = try_copy_auth_header_value(nonce, "canonical_auth.nonce")?;
             headers.insert(crate::HEADER_ACCOUNT.into(), Value::String(account));
@@ -5514,8 +5562,18 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
                 Value::String(timestamp_ms),
             );
             headers.insert(crate::HEADER_NONCE.into(), Value::String(nonce));
+            if let Some(public_key) = public_key {
+                let public_key =
+                    try_copy_auth_header_value(public_key, "canonical_auth.public_key")?;
+                headers.insert(crate::HEADER_PUBLIC_KEY.into(), Value::String(public_key));
+            }
         }
         (None, None, None, Some(witness)) => {
+            if public_key.is_some() {
+                return Err(
+                    "`canonical_auth.public_key` is mutually exclusive with witness".to_owned(),
+                );
+            }
             let account = account
                 .map(vpn_canonical_auth_account_header_value)
                 .transpose()?;
@@ -7971,7 +8029,8 @@ fn validate_target_authentication_headers(
             let witness = has(HEADER_X_IROHA_WITNESS)
                 && !has(HEADER_X_IROHA_SIGNATURE)
                 && !has(HEADER_X_IROHA_TIMESTAMP_MS)
-                && !has(HEADER_X_IROHA_NONCE);
+                && !has(HEADER_X_IROHA_NONCE)
+                && !has(HEADER_X_IROHA_PUBLIC_KEY);
             if !(signature_tuple || witness) {
                 return Err(
                     "canonical target authentication requires the complete account/signature/timestamp/nonce tuple or an exclusive witness"
@@ -7999,6 +8058,12 @@ fn validate_target_authentication_headers(
                 value(HEADER_X_IROHA_WITNESS)?,
             )
             .map_err(|err| format!("invalid canonical target authentication headers: {err}"))?;
+            if let Some(public_key) = value(HEADER_X_IROHA_PUBLIC_KEY)? {
+                crate::app_auth::validate_canonical_request_public_key_wire_value(public_key)
+                    .map_err(|err| {
+                        format!("invalid canonical target authentication headers: {err}")
+                    })?;
+            }
         }
         ExtraHeaderPolicy::OperatorAuthentication => {
             for required in [
@@ -8043,6 +8108,7 @@ fn is_canonical_account_auth_header(lowered: &str) -> bool {
             | HEADER_X_IROHA_TIMESTAMP_MS
             | HEADER_X_IROHA_NONCE
             | HEADER_X_IROHA_WITNESS
+            | HEADER_X_IROHA_PUBLIC_KEY
     )
 }
 const HEADER_X_IROHA_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
@@ -8117,6 +8183,7 @@ fn remove_canonical_account_auth_headers(headers: &mut HeaderMap) {
         HEADER_X_IROHA_TIMESTAMP_MS,
         HEADER_X_IROHA_NONCE,
         HEADER_X_IROHA_WITNESS,
+        HEADER_X_IROHA_PUBLIC_KEY,
     ] {
         headers.remove(HeaderName::from_static(name));
     }
@@ -8156,6 +8223,7 @@ fn is_reserved_extra_header(lowered: &str) -> bool {
             | HEADER_X_IROHA_TIMESTAMP_MS
             | HEADER_X_IROHA_NONCE
             | HEADER_X_IROHA_WITNESS
+            | HEADER_X_IROHA_PUBLIC_KEY
             | HEADER_X_IROHA_OPERATOR_PUBLIC_KEY
             | HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS
             | HEADER_X_IROHA_OPERATOR_NONCE
@@ -9077,6 +9145,13 @@ fn vpn_canonical_auth_schema() -> Value {
                 "maxLength": (CANONICAL_WITNESS_MAX_ENCODED_BYTES),
                 "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
                 "description": "Canonical padded-base64 Norito V1 canonical-request witness for the exact inner VPN target."
+            },
+            "public_key": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (crate::app_auth::CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                "description": "Optional canonical padded-base64 public-key bytes of the signer, forwarded in X-Iroha-Public-Key beside a signature tuple. The VPN route refuses the proof unless it is the key that authenticates the account."
             }
         },
         "oneOf": [
@@ -9090,7 +9165,8 @@ fn vpn_canonical_auth_schema() -> Value {
                     "anyOf": [
                         { "required": ["signature"] },
                         { "required": ["timestamp_ms"] },
-                        { "required": ["nonce"] }
+                        { "required": ["nonce"] },
+                        { "required": ["public_key"] }
                     ]
                 }
             }

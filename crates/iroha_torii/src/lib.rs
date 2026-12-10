@@ -185,8 +185,8 @@ type SorafsPotrFinalizedReaderInputs = (
     Arc<sorafs::AdmissionRegistry>,
 );
 pub use crate::app_auth::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, Method,
-    Uri, canonical_network_request_hash, canonical_network_request_message,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    HEADER_WITNESS, Method, Uri, canonical_network_request_hash, canonical_network_request_message,
     canonical_network_request_signature_message, canonical_request_message,
     canonical_request_witness_message, signature_header_value,
 };
@@ -15857,6 +15857,7 @@ fn torii_signed_visibility_headers_present(headers: &HeaderMap) -> bool {
         || headers.get(HEADER_TIMESTAMP_MS).is_some()
         || headers.get(HEADER_NONCE).is_some()
         || headers.get(HEADER_WITNESS).is_some()
+        || headers.get(HEADER_PUBLIC_KEY).is_some()
 }
 #[cfg(feature = "app_api")]
 async fn torii_visibility_account_from_headers(
