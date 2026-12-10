@@ -3,7 +3,7 @@
 import { Buffer } from "buffer";
 
 import { AccountAddress } from "./address.js";
-import { readAccountController } from "./accountId.js";
+import { isSingleKeyAccountId, readAccountController } from "./accountId.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import { NetworkId } from "./networkId.js";
 import {
@@ -880,8 +880,12 @@ export function normalizeValidationFeePayoutBinding(payload, context) {
     rejectFeeType(`${context} requires five distinct reference providers`);
   }
   const providerKeys = result.reference_provider_accounts.map((account) => {
+    // Rust admits every single-key account (`AccountClass::SingleKey`), whatever
+    // its curve or key width; the owner reads the class from the header.
     const bytes = AccountAddress.parseEncoded(account).address.canonicalBytes();
-    if (bytes[1] !== 0) throw new TypeError(`${context} reference providers must have single-signature controllers`);
+    if (!isSingleKeyAccountId(bytes)) {
+      throw new TypeError(`${context} reference providers must have single-signature controllers`);
+    }
     return Buffer.from(bytes).toString("hex");
   });
   if (new Set(providerKeys).size !== 5) throw new TypeError(`${context} reference providers must have independent signing keys`);
