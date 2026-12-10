@@ -230,6 +230,9 @@ pub(crate) fn rad_retained_bytes(
     }
     Ok(bytes)
 }
+// TODO(account-id cutover): an account ID becomes a fixed 50-byte commitment
+// (`specs/account_id_commitment.md`), so this walk over the controller's keys
+// and the matching one in `charge_operator_account` are deleted with it.
 fn validate_operator_account_bounds(
     rad: &ResolverAttestationDocumentV1,
 ) -> Result<(), ResolverAttestationValidationError> {
