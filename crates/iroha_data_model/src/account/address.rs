@@ -1,7 +1,7 @@
 //! Address encoding utilities for accounts.
 use super::{
     AccountController, AccountId, MultisigMember, MultisigPolicy, MultisigPolicyError,
-    curve::{CurveId, CurveRegistryError},
+    curve::{CurveId, CurveRegistryError, admit_algorithm_public_key},
 };
 use core::{
     convert::{TryFrom, TryInto},
@@ -983,19 +983,6 @@ fn preflight_multisig_members(
     }
     Ok(())
 }
-fn decode_public_key(
-    algorithm: Algorithm,
-    payload: &[u8],
-) -> Result<PublicKey, AccountAddressError> {
-    // Preserve the original fixed operation cause before the generic codec
-    // adapter. This is the same unavailable-parser precedence as the shared
-    // decoder, before validation or allocation; ML-DSA geometry remains available.
-    algorithm
-        .require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
-        .map_err(AccountAddressError::UnsupportedImplementation)?;
-    PublicKey::from_bytes_for_decode(algorithm, payload)
-        .map_err(AccountAddressError::from_decode_error)
-}
 #[allow(unsafe_code)]
 fn allocate_multisig_members(
     member_count: usize,
@@ -1581,7 +1568,7 @@ mod tests {
             {
                 continue;
             }
-            let error = decode_public_key(algorithm, &[1; 48]).unwrap_err();
+            let error = admit_algorithm_public_key(algorithm, &[1; 48]).unwrap_err();
             assert!(
                 matches!(&error, AccountAddressError::UnsupportedImplementation(original)
                     if *original == algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey).unwrap_err())

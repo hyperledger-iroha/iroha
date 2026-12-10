@@ -112,12 +112,31 @@ impl CurveId {
         let algorithm = self
             .try_algorithm()
             .ok_or(AccountAddressError::UnknownCurve(self.0))?;
-        algorithm
-            .require_implementation(CryptoOperation::ParsePublicKey)
-            .map_err(AccountAddressError::UnsupportedImplementation)?;
-        PublicKey::from_bytes_for_decode(algorithm, key)
-            .map_err(AccountAddressError::from_decode_error)
+        admit_algorithm_public_key(algorithm, key)
     }
+}
+/// Admit `key` as a public key of `algorithm`: the one implementation of
+/// account key admission, shared by [`CurveId::admit_public_key`] and the
+/// account codec's key decode (`account/address/decode.rs`).
+///
+/// The algorithm must implement public-key parsing, reported with its fixed
+/// operation cause before the key is read or anything is allocated; the key
+/// must then decode canonically under the active Norito decode budget.
+///
+/// # Errors
+///
+/// [`AccountAddressError::UnsupportedImplementation`] for a missing parser;
+/// then [`AccountAddressError::InvalidPublicKey`] for a key that is not the
+/// algorithm's canonical encoding, or a decode-resource variant when the
+/// active decode budget refuses the retained key.
+pub(super) fn admit_algorithm_public_key(
+    algorithm: Algorithm,
+    key: &[u8],
+) -> Result<PublicKey, AccountAddressError> {
+    algorithm
+        .require_implementation(CryptoOperation::ParsePublicKey)
+        .map_err(AccountAddressError::UnsupportedImplementation)?;
+    PublicKey::from_bytes_for_decode(algorithm, key).map_err(AccountAddressError::from_decode_error)
 }
 impl TryFrom<u8> for CurveId {
     type Error = CurveRegistryError;
@@ -213,6 +232,17 @@ mod tests {
     /// the flip (`specs/account_id_commitment.md` section 9.4) and this
     /// reference with it; the explicit expectations of the tests remain.
     fn construct_account(curve: u8, key: &[u8]) -> Result<AccountId, AccountAddressError> {
+        parse_account(&single_key_address_bytes(curve, key))
+    }
+
+    /// Parse canonical address bytes into an account.
+    fn parse_account(bytes: &[u8]) -> Result<AccountId, AccountAddressError> {
+        AccountAddress::from_canonical_bytes(bytes)?.to_account_id()
+    }
+
+    /// The canonical address bytes of a single-key controller that carry `key`
+    /// under the curve byte `curve`.
+    fn single_key_address_bytes(curve: u8, key: &[u8]) -> Vec<u8> {
         let header =
             AccountAddress::from_account_id(&AccountId::new(valid_key(Algorithm::Ed25519)))
                 .and_then(|address| address.canonical_bytes())
@@ -226,7 +256,7 @@ mod tests {
             bytes.extend(length.to_be_bytes());
         }
         bytes.extend_from_slice(key);
-        AccountAddress::from_canonical_bytes(&bytes)?.to_account_id()
+        bytes
     }
 
     /// Admit `key` and check that account construction agrees: the same
@@ -337,6 +367,43 @@ mod tests {
                 matches!(&result, Err(AccountAddressError::UnsupportedImplementation(found)) if *found == missing),
                 "{algorithm}: {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn admit_public_key_reports_a_refused_key_budget_as_account_construction_does() {
+        // No allocation budget: the retained key itself is refused, after the
+        // parser and the encoding checks passed.
+        let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        for &algorithm in Algorithm::ALL {
+            let key = valid_key(algorithm);
+            let curve = CurveId::from_algorithm(algorithm);
+            // Only the admission and the parse run under the budget.
+            let address = single_key_address_bytes(curve.as_u8(), key.to_bytes().1);
+            let (admitted, constructed) = norito::with_decode_limits_scope(refusing, || {
+                (
+                    curve.admit_public_key(key.to_bytes().1),
+                    parse_account(&address),
+                )
+            });
+            let admitted = admitted.expect_err("the budget refuses the retained key");
+            assert!(
+                admitted.is_decode_resource_limit(),
+                "{algorithm}: {admitted:?}"
+            );
+            let constructed = constructed.expect_err("the budget refuses the account");
+            assert!(
+                constructed.is_decode_resource_limit(),
+                "{algorithm}: {constructed:?}"
+            );
+            assert_eq!(admitted.code(), constructed.code(), "{algorithm}");
+            // The same refused charge: the key, not an earlier address field.
+            assert_eq!(admitted.to_string(), constructed.to_string(), "{algorithm}");
+            // The same key outside the budget is admitted.
+            let readmitted = curve
+                .admit_public_key(key.to_bytes().1)
+                .expect("the key is admitted outside the budget");
+            assert_eq!(readmitted, key, "{algorithm}");
         }
     }
 }
