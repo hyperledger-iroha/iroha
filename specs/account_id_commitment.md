@@ -5,7 +5,8 @@ Taira's fresh genesis (section 9.2) and Minamoto's re-keying adoption import
 (section 9.3). The code still implements the embedded-controller layout of
 [`account_structure.md`](account_structure.md). At the cutover this record
 replaces that document's sections 2.3 to 2.7 and section 5, and the code,
-fixtures and SDKs move to it in one change. The key-extraction inventory of
+fixtures and SDKs move to it in the landing order of section 9.4. The
+key-extraction inventory of
 2026-12-09 settled the surfaces in sections 6 and 7, and the independent review
 of the same day settled the layout, admission order, fees and registration
 rules; the items still **OPEN** are listed in section 11. This revision is
@@ -2019,6 +2020,45 @@ only):
   first-release rule removes retired layouts and fallback decoders.
 - The frozen table maps literals that appear in SORA 2 records. It is not an
   account alias, and no Minamoto component reads it.
+
+### 9.4 Landing order
+
+Every commit compiles and passes its tests. The cutover lands in four phases.
+
+1. **Preparation.** Additive changes, each deployable to Taira's current chain:
+   - consumers move off the APIs that section 4 deletes;
+   - `AuthorityWitness`, `AuthorityWitnessRef` and the section 6.2 witness
+     types gain their Norito codec, schema and JSON;
+   - the Core fee sites bill `fee_metered_bytes` (section 5.8);
+   - Torii accepts an optional `X-Iroha-Public-Key` (section 6.3);
+   - the SDKs gain the commitment helpers (section 6.7).
+2. **Cutover series.** A declared series of compiling commits carries and
+   checks every witness while the ID still embeds the controller. The binding
+   helpers (`account/signer_binding.rs` `bind_signer_key`, `bind_signer_witness`
+   and `bind_signer_policy`; `account/witness.rs` `binds`;
+   `AccountId::is_bound_to`) compare a witness with the embedded controller
+   until the flip and with the commitment after it, so every check in the
+   series is enforced before the flip. In order:
+   1. the transaction witness and the admission order (sections 5.2 to 5.4
+      and 5.8);
+   2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
+   3. the object witnesses of section 6.2;
+   4. the controller record, with registration, rekey and the multisig single
+      source (sections 7.1 and 7.3);
+   5. the IVM ABI change (section 6.6);
+   6. the Torii header requirement, with Connect (section 6.4), bridge ABI 34
+      and the SDKs (sections 6.3 and 6.7).
+
+   The first series commit adds the section 9.1 declaration to
+   `first_release_history_cutover.md` and `first_release_history_cutover.json`.
+   No series commit is deployable to Taira's current chain.
+3. **Flip.** One change swaps the `AccountId` representation for the 50-byte
+   commitment (section 2), switches the accessors that derive a controller
+   from the ID to the carried witness or the controller record, and deletes the
+   embedded layout.
+4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
+   section 9.1 regenerate, the deleted APIs and the retired-layout code are
+   removed (section 9.3.6), and Taira takes its fresh genesis (section 9.2).
 
 ## 10. Test vectors
 
