@@ -1,8 +1,10 @@
 """Tests for `scripts/account_qr_roundtrip.py`, the reading side of the account QR code.
 
 `fixtures/account/id_commitment_qr_vectors.json` holds the symbols that the in-tree encoder
-(`crates/iroha_torii_shared/src/qr.rs`) renders for the I105 literals of the account ID vectors;
-the encoder's own test pins it. These tests read every symbol back with the script, which shares
+(`crates/iroha_torii_shared/src/qr.rs`) renders for the I105 literals of the account ID vectors
+under the named and numeric sentinels its `sentinels` field lists; the encoder's own test pins
+it. These tests recompute every literal with the reference algorithm of
+`scripts/account_id_commitment_vectors.py`, read every symbol back with the script, which shares
 no code with the encoder, and require the exact UTF-8 bytes of the literal. They also check the
 reader's building blocks against values stated in ISO/IEC 18004 and show that a damaged symbol
 is refused.
@@ -20,12 +22,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "account_qr_roundtrip.py"
+REFERENCE = ROOT / "scripts" / "account_id_commitment_vectors.py"
 VECTORS = ROOT / "fixtures" / "account" / "id_commitment_vectors.json"
 QR_VECTORS = ROOT / "fixtures" / "account" / "id_commitment_qr_vectors.json"
 
 
-def _load_script():
-    spec = importlib.util.spec_from_file_location("account_qr_roundtrip", SCRIPT)
+def _load_script(name: str = "account_qr_roundtrip", path: Path = SCRIPT):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -34,6 +37,7 @@ def _load_script():
 
 
 qr = _load_script()
+reference = _load_script("account_id_commitment_vectors", REFERENCE)
 FIXTURE = json.loads(QR_VECTORS.read_text(encoding="utf-8"))
 SYMBOLS = FIXTURE["symbols"]
 
@@ -74,17 +78,26 @@ def _symbol(case_id: str, sentinel: str) -> dict:
 
 def test_fixture_covers_every_literal_of_the_account_id_vectors():
     vectors = json.loads(VECTORS.read_text(encoding="utf-8"))
-    expected = {
-        (case["case_id"], sentinel): (literal, case["qr_version_m"])
-        for case in vectors["positive"]
-        for sentinel, literal in case["i105"].items()
-    }
+    # The named sentinels and the shortest and longest numeric ones (`n` and five digits).
+    sentinels = FIXTURE["sentinels"]
+    assert sentinels == ["sora", "test", "dev", "n1", "n65535"]
+    expected = {}
+    for case in vectors["positive"]:
+        identifier = bytes.fromhex(case["id_hex"])
+        for sentinel in sentinels:
+            literal = reference.i105_encode(identifier, sentinel)
+            # The sentinel changes only the sentinel length, never the version.
+            version = reference.qr_version_m(len(literal.encode("utf-8")))
+            assert version == case["qr_version_m"], (case["case_id"], sentinel)
+            expected[case["case_id"], sentinel] = (literal, version)
+        for sentinel, literal in case["i105"].items():
+            assert expected[case["case_id"], sentinel][0] == literal
     found = {
         (symbol["case_id"], symbol["sentinel"]): (symbol["literal"], symbol["version"])
         for symbol in SYMBOLS
     }
     assert found == expected
-    assert len(SYMBOLS) == len(expected) == 20
+    assert len(SYMBOLS) == len(expected) == 10 * len(sentinels)
     assert FIXTURE["error_correction"] == "M"
     assert FIXTURE["quiet_zone_modules"] == qr.QUIET_ZONE_MODULES
     # Every account class is present, the default ML-DSA-65 among the single keys.
@@ -102,7 +115,8 @@ def test_every_symbol_reads_back_to_the_exact_literal(symbol):
     assert len(read.payload) == symbol["utf8_bytes"]
     assert read.version == symbol["version"]
     assert read.level == "M"
-    assert 69 <= len(symbol["literal"]) <= 70
+    assert symbol["literal"].startswith(symbol["sentinel"])
+    assert 65 <= len(symbol["literal"]) - len(symbol["sentinel"]) <= 66
     assert 5 <= read.version <= 10
 
 

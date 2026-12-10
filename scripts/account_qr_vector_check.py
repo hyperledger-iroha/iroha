@@ -18,8 +18,9 @@ Purpose
     Two optional checks pin the account itself:
 
     - `--case ID` requires the literal, version, UTF-8 length and module matrix to equal the
-      vectors' symbol of that case under the body's sentinel. Only the `sora` and `test`
-      sentinels have symbols; any other sentinel is reported as uncovered.
+      vectors' symbol of that case under the body's sentinel. The vectors hold symbols under
+      the sentinels their `sentinels` field lists (the named `sora`, `test` and `dev`, and the
+      numeric `n1` and `n65535`); any other sentinel is reported as uncovered.
     - `--expect-controller FILE` recomputes the account ID from a controller written in the
       shape of a vector's `controller` object (`kind` `single` with `algorithm` and
       `public_key_hex`, or `kind` `multisig` with `threshold` and `members`) with the
@@ -27,7 +28,10 @@ Purpose
       body's sentinel, and requires the body's literal to equal it.
 
     Both optional checks hold only for the commitment layout; before the cutover the literal
-    embeds the controller and they fail.
+    embeds the controller and they fail. A third holds before and after it:
+
+    - `--expect-sentinel S` requires the body's sentinel (the sentinel of its `network_prefix`)
+      to be `S`, the sentinel of the chain discriminant the network is configured with.
 
 Prerequisites
     Python 3.11 or later and the standard library. The program imports the reader and the
@@ -36,6 +40,7 @@ Prerequisites
 Usage
     account_qr_vector_check.py --response A.json --response B.json
         [--vectors FILE] [--case V4] [--expect-controller CONTROLLER.json]
+        [--expect-sentinel sora]
 
     The exit status is 0 when every check passes and 1 otherwise.
 """
@@ -118,6 +123,7 @@ def check_responses(
     fixture: Dict[str, Any],
     case_id: Optional[str] = None,
     controller: Optional[Dict[str, Any]] = None,
+    expected_sentinel: Optional[str] = None,
 ) -> Tuple[Optional[reader.Symbol], Dict[str, Any], List[str]]:
     """Check the bodies one account's QR route returned on several peers.
 
@@ -172,6 +178,11 @@ def check_responses(
     facts["sentinel"] = sentinel
     if not literal.startswith(sentinel):
         problems.append(f"the literal does not start with the sentinel {sentinel!r}")
+    if expected_sentinel is not None and sentinel != expected_sentinel:
+        problems.append(
+            f"the network prefix {body['network_prefix']} has the sentinel {sentinel!r}, "
+            f"not the expected {expected_sentinel!r}"
+        )
 
     if case_id is not None:
         matches = [
@@ -180,7 +191,11 @@ def check_responses(
             if vector["case_id"] == case_id and vector["sentinel"] == sentinel
         ]
         if not matches:
-            problems.append(f"the vectors hold no symbol for {case_id} under the sentinel {sentinel!r}")
+            covered = ", ".join(fixture.get("sentinels", []))
+            problems.append(
+                f"the vectors hold no symbol for {case_id} under the sentinel {sentinel!r} "
+                f"(they cover {covered})"
+            )
         else:
             vector = matches[0]
             if vector["literal"] != literal:
@@ -237,13 +252,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--expect-controller", help="JSON controller, in the vectors' shape, the ID must commit to"
     )
+    parser.add_argument(
+        "--expect-sentinel", help="sentinel of the network's chain discriminant (for example sora)"
+    )
     args = parser.parse_args(argv)
     raw_bodies = [Path(path).read_bytes() for path in args.response]
     fixture = json.loads(Path(args.vectors).read_text(encoding="utf-8"))
     controller = None
     if args.expect_controller is not None:
         controller = json.loads(Path(args.expect_controller).read_text(encoding="utf-8"))
-    symbol, facts, problems = check_responses(raw_bodies, fixture, args.case, controller)
+    symbol, facts, problems = check_responses(
+        raw_bodies, fixture, args.case, controller, args.expect_sentinel
+    )
     for problem in problems:
         print(f"FAIL: {problem}", file=sys.stderr)
     if problems or symbol is None:

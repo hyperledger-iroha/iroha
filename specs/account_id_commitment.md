@@ -2306,12 +2306,13 @@ This section replaces `account_structure.md` §5 at the cutover.
 
   | Class | UTF-8 bytes (range, typical) | QR version at M (range, typical) |
   | --- | --- | --- |
-  | Single key | 69–199, about 126 | 5–10, about 8 |
-  | Multisig | 71–201, about 128 | 5–10, about 8 |
-  | Protocol | 70–202, about 128 | 5–10, about 8 |
+  | Single key | 67–199, about 126 | 5–10, about 8 |
+  | Multisig | 69–201, about 128 | 5–10, about 8 |
+  | Protocol | 68–202, about 128 | 5–10, about 8 |
 
-  Ranges run from a four-character sentinel with ASCII symbols to a
-  six-character sentinel with three-byte symbols; "typical" is the
+  Ranges run from a two-character sentinel (`n1` to `n9`) with ASCII symbols
+  to a six-character sentinel (`n10000` to `n65535`) with three-byte symbols;
+  "typical" is the
   `sora` sentinel with the alphabet's average of 1.9 bytes per symbol. Every
   class, ML-DSA included, needs about version 8. Today an Ed25519 literal
   (52 characters, about 94 bytes) needs about version 6, and an ML-DSA-65
@@ -3287,14 +3288,19 @@ correct.
 
 The QR code of each literal is pinned as well (section 8).
 `fixtures/account/id_commitment_qr_vectors.json` holds the symbol that the
-in-tree encoder renders at level M for every literal below, under both
-sentinels. `account_id_qr_vectors_match_the_fixture` in
-`crates/iroha_torii_shared/src/qr.rs` writes and checks it, and requires each
-symbol's version to equal the one stated here; regenerate it with
-`IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` when the vectors change.
-`scripts/account_qr_roundtrip.py`, a standard-library reader that shares no code
-with the encoder, decodes each symbol back to the exact UTF-8 bytes of its
-literal (`pytests/scripts/account_qr_roundtrip_test.py`). The same program
+in-tree encoder renders at level M for every literal below under five
+sentinels (its `sentinels` field): the named `sora`, `test` and `dev`, and the
+shortest and longest numeric sentinels `n1` and `n65535`. The checksum does not
+cover the sentinel, so each sentinel keeps the literal's body; the 50 literals
+have 67 to 72 characters and 109 to 129 UTF-8 bytes, and no sentinel moves a
+literal to another version. `account_id_qr_vectors_match_the_fixture` in
+`crates/iroha_torii_shared/src/qr.rs` writes and checks it, and requires the
+version of every symbol, under every sentinel, to equal the one stated here;
+regenerate it with `IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` when the vectors
+change. `scripts/account_qr_roundtrip.py`, a standard-library reader that shares
+no code with the encoder, decodes each symbol back to the exact UTF-8 bytes of
+its literal, which `pytests/scripts/account_qr_roundtrip_test.py` recomputes
+under every sentinel with this section's generator. The same program
 checks a running node: `--torii URL --account LITERAL` fetches
 `GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
 version and the level with the response.

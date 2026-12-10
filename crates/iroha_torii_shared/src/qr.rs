@@ -763,8 +763,33 @@ mod tests {
             .collect()
     }
 
-    /// The symbols of every account ID vector (`specs/account_id_commitment.md` section 10),
-    /// as the explorer renders them (section 8): the I105 literal as UTF-8 at level M.
+    /// The chain discriminants whose sentinels the account QR vectors cover: the named `sora`,
+    /// `test` and `dev`, and the shortest and longest numeric sentinels, `n1` and `n65535`.
+    /// The account ID vectors write literals under `sora` and `test` only. The checksum covers
+    /// the ID bytes, not the sentinel (`specs/account_id_commitment.md` section 2.4), so every
+    /// sentinel keeps the body of the `sora` literal and changes only its length.
+    const QR_VECTOR_DISCRIMINANTS: [u16; 5] = [0x02F1, 0x0171, 0x0000, 1, u16::MAX];
+
+    /// The I105 sentinel of a chain discriminant, as the data model writes it.
+    fn i105_sentinel(discriminant: u16) -> String {
+        let mut numeric = [0; 6];
+        let sentinel =
+            iroha_data_model::account::address::write_i105_sentinel(discriminant, &mut numeric);
+        String::from_utf8(sentinel.to_vec()).expect("an I105 sentinel is ASCII")
+    }
+
+    #[test]
+    fn qr_vector_sentinels_are_the_named_and_extreme_numeric_ones() {
+        let sentinels: Vec<String> = QR_VECTOR_DISCRIMINANTS
+            .into_iter()
+            .map(i105_sentinel)
+            .collect();
+        assert_eq!(sentinels, ["sora", "test", "dev", "n1", "n65535"]);
+    }
+
+    /// The symbols of every account ID vector (`specs/account_id_commitment.md` section 10)
+    /// under every sentinel of [`QR_VECTOR_DISCRIMINANTS`], as the explorer renders them
+    /// (section 8): the I105 literal as UTF-8 at level M.
     fn account_id_qr_vectors() -> Value {
         let source = std::fs::read_to_string(account_fixture("id_commitment_vectors.json"))
             .expect("the account ID vectors are checked in");
@@ -774,6 +799,10 @@ mod tests {
             .and_then(|root| root.get("positive"))
             .and_then(Value::as_array)
             .expect("positive vectors");
+        let sentinels: Vec<String> = QR_VECTOR_DISCRIMINANTS
+            .into_iter()
+            .map(i105_sentinel)
+            .collect();
         let mut symbols = Vec::new();
         let mut svg_sample = None;
         for case in cases {
@@ -788,14 +817,33 @@ mod tests {
                 .and_then(Value::as_u64)
                 .expect("qr_version_m");
             let literals = case.get("i105").and_then(Value::as_object).expect("i105");
-            for (sentinel, literal) in literals {
-                let literal = literal.as_str().expect("I105 literal");
+            let body = literals
+                .get("sora")
+                .and_then(Value::as_str)
+                .and_then(|literal| literal.strip_prefix("sora"))
+                .expect("every account ID vector has a `sora` literal");
+            for stated in literals.keys() {
+                assert!(
+                    sentinels.contains(stated),
+                    "{case_id}: the QR vectors omit the sentinel {stated:?} of the account ID vectors"
+                );
+            }
+            for sentinel in &sentinels {
+                let literal = format!("{sentinel}{body}");
+                if let Some(stated) = literals.get(sentinel) {
+                    assert_eq!(
+                        stated.as_str(),
+                        Some(literal.as_str()),
+                        "{case_id} ({sentinel}): the account ID vectors write another body"
+                    );
+                }
+                let literal = literal.as_str();
                 let code = QrCode::with_error_correction_level(literal.as_bytes(), EcLevel::M)
                     .expect("an I105 literal fits a QR symbol");
                 assert_eq!(
                     u64::from(code.version()),
                     expected_version,
-                    "{case_id} ({sentinel}): the vectors state another QR version"
+                    "{case_id} ({sentinel}): the symbol's version is not the one the vectors state"
                 );
                 if svg_sample.is_none() && name == "single-ml-dsa-65" {
                     svg_sample = Some(object(vec![
@@ -826,6 +874,10 @@ mod tests {
                 "quiet_zone_modules",
                 Value::from(u64::from(QUIET_ZONE_MODULES)),
             ),
+            (
+                "sentinels",
+                Value::Array(sentinels.into_iter().map(Value::from).collect()),
+            ),
             ("symbols", Value::Array(symbols)),
             (
                 "svg_sample",
@@ -834,7 +886,8 @@ mod tests {
         ])
     }
 
-    /// Pins the symbol of every account ID vector. `scripts/account_qr_roundtrip.py`, a reader
+    /// Pins the symbol of every account ID vector under every sentinel of
+    /// [`QR_VECTOR_DISCRIMINANTS`]. `scripts/account_qr_roundtrip.py`, a reader
     /// that shares no code with this encoder, decodes the same fixture back to the literals
     /// (`pytests/scripts/account_qr_roundtrip_test.py`). Set
     /// `IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` to rewrite the fixture.

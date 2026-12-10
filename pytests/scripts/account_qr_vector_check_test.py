@@ -37,7 +37,16 @@ POSITIVE = {
     case["case_id"]: case
     for case in json.loads(VECTORS.read_text(encoding="utf-8"))["positive"]
 }
-PREFIX = {"sora": 753, "test": 369}
+NAMED_PREFIX = {"sora": 753, "test": 369, "dev": 0}
+
+
+def _prefix(sentinel: str) -> int:
+    """The chain discriminant of a sentinel: a named one, or `n` and its decimal value."""
+
+    if sentinel in NAMED_PREFIX:
+        return NAMED_PREFIX[sentinel]
+    assert sentinel.startswith("n") and sentinel[1:].isdigit()
+    return int(sentinel[1:])
 
 
 def _symbol(case_id: str, sentinel: str) -> dict:
@@ -68,7 +77,7 @@ def _body(case_id: str, sentinel: str, **changes) -> dict:
     body = {
         "canonical_id": symbol["literal"],
         "literal": symbol["literal"],
-        "network_prefix": PREFIX[sentinel],
+        "network_prefix": _prefix(sentinel),
         "error_correction": "M",
         "modules": 192,
         "qr_version": symbol["version"],
@@ -121,8 +130,39 @@ def test_sentinels_follow_the_chain_discriminant():
     assert check.sentinel_for(753) == "sora"
     assert check.sentinel_for(369) == "test"
     assert check.sentinel_for(0) == "dev"
+    assert check.sentinel_for(1) == "n1"
     assert check.sentinel_for(42) == "n42"
     assert check.sentinel_for(65535) == "n65535"
+
+
+def test_the_vectors_cover_named_and_numeric_sentinels_for_every_case():
+    sentinels = FIXTURE["sentinels"]
+    assert {"sora", "test", "dev"} <= set(sentinels)
+    numeric = [sentinel for sentinel in sentinels if sentinel not in NAMED_PREFIX]
+    assert numeric and all(check.sentinel_for(_prefix(sentinel)) == sentinel for sentinel in numeric)
+    # The longest sentinel a chain discriminant can have: `n` and five digits.
+    assert "n65535" in numeric and check.sentinel_for(65535) == "n65535"
+    covered = {(symbol["case_id"], symbol["sentinel"]) for symbol in FIXTURE["symbols"]}
+    assert covered == {(case_id, sentinel) for case_id in POSITIVE for sentinel in sentinels}
+
+
+@pytest.mark.parametrize("sentinel", ["dev", "n1", "n65535"])
+def test_a_network_under_another_sentinel_compares_with_its_own_symbol(sentinel):
+    raw = _raw(_body("V7", sentinel))
+    _, facts, problems = check.check_responses([raw], FIXTURE, "V7", None, sentinel)
+    assert problems == [] and facts["vector"] == f"V7/{sentinel}"
+    # The sora symbol of the same case is not accepted for that network.
+    sora_body = _body("V7", "sora", network_prefix=_prefix(sentinel))
+    _, _, problems = check.check_responses([_raw(sora_body)], FIXTURE, "V7")
+    assert f"the literal does not start with the sentinel {sentinel!r}" in problems
+    assert f"the literal is not the V7/{sentinel} vector literal" in problems
+
+
+def test_the_expected_sentinel_is_required():
+    raw = _raw(_body("V2", "test"))
+    assert check.check_responses([raw], FIXTURE, None, None, "test")[2] == []
+    _, _, problems = check.check_responses([raw], FIXTURE, None, None, "sora")
+    assert problems == ["the network prefix 369 has the sentinel 'test', not the expected 'sora'"]
 
 
 def test_peers_that_answer_differently_are_reported():
@@ -158,7 +198,10 @@ def test_the_case_check_requires_the_vector_symbol():
     _, _, problems = check.check_responses(
         [_raw(_body("V3", "test", network_prefix=4242))], FIXTURE, "V3"
     )
-    assert "the vectors hold no symbol for V3 under the sentinel 'n4242'" in problems
+    assert (
+        "the vectors hold no symbol for V3 under the sentinel 'n4242' "
+        "(they cover sora, test, dev, n1, n65535)"
+    ) in problems
 
 
 def test_the_controller_check_recomputes_the_commitment():
@@ -199,10 +242,19 @@ def test_command_line_reports_success_and_failure(tmp_path, capsys):
     controller = tmp_path / "controller.json"
     controller.write_text(json.dumps(POSITIVE["V4"]["controller"]), encoding="utf-8")
     arguments = ["--response", str(first), "--response", str(second)]
-    assert check.main(arguments + ["--case", "V4", "--expect-controller", str(controller)]) == 0
+    assert (
+        check.main(
+            arguments
+            + ["--case", "V4", "--expect-controller", str(controller), "--expect-sentinel", "sora"]
+        )
+        == 0
+    )
     out = capsys.readouterr().out
     assert out.startswith("ok: 2 identical responses; 69 characters, 127 UTF-8 bytes; sentinel sora")
     assert "equals vector V4/sora" in out and "commitment of the expected single controller" in out
+
+    assert check.main(arguments + ["--expect-sentinel", "n65535"]) == 1
+    assert "not the expected 'n65535'" in capsys.readouterr().err
 
     second.write_bytes(_raw(_body("V4", "sora", modules=1)))
     assert check.main(arguments) == 1
