@@ -10,17 +10,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NoReturn, cast
 
+from iroha_torii_client._account_id import (
+    AccountKey,
+    account_curve_wire_tag,
+    decode_account_id_norito,
+    encode_account_id_norito,
+    read_account_controller,
+)
 from norito.codec import NoritoDecoder, NoritoEncoder
 from norito.header import COMPACT_LEN
 
 from .address import (
     AccountAddress,
-    AddressClass,
-    AddressHeader,
-    ControllerPayload,
     CurveId,
-    MultisigControllerPayload,
-    MultisigMember,
     asset_definition_id_from_bytes,
     asset_definition_id_to_bytes,
 )
@@ -281,8 +283,10 @@ _PRECONDITIONS = (
 )
 _DECISIONS = ("genesis", "activate", "retain", "retain_and_cancel")
 # A position here is the `iroha_crypto::Algorithm` wire tag
-# (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it, `_key_decode`
-# reads it and `_account_order` sorts by it, so new algorithms are appended.
+# (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it and `_key_decode`
+# reads it, so new algorithms are appended. Accounts are written, read and ordered
+# through the account-ID owner (`iroha_torii_client._account_id`), whose table
+# holds the same tags.
 _ALGORITHMS = (
     "ed25519",
     "secp256k1",
@@ -461,15 +465,15 @@ def _same_asset(left, right):
 
 
 def _account_order(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return (0, (_CURVES.index(controller.curve), controller.public_key))
+    controller = read_account_controller(AccountAddress.from_i105(text).canonical_bytes())
+    if isinstance(controller, AccountKey):
+        return (0, (account_curve_wire_tag(controller.curve), controller.public_key))
     return (
         1,
         controller.version,
         controller.threshold,
         tuple(
-            (_CURVES.index(member.curve), member.public_key, member.weight)
+            (account_curve_wire_tag(member.curve), member.public_key, member.weight)
             for member in controller.members
         ),
     )
@@ -587,53 +591,12 @@ def _key_decode(payload):
 
 
 def _account_encode(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return _uint(0, 32) + _record(
-            [_key_encode(_ALGORITHMS[_CURVES.index(controller.curve)], controller.public_key)]
-        )
-    members = [
-        _record(
-            [
-                _key_encode(_ALGORITHMS[_CURVES.index(member.curve)], member.public_key),
-                _uint(member.weight, 16),
-            ]
-        )
-        for member in controller.members
-    ]
-    policy = _record(
-        [
-            _uint(controller.version, 8),
-            _uint(controller.threshold, 16),
-            _uint(len(members), 64) + _record(members),
-        ]
-    )
-    return _uint(1, 32) + _record([policy])
+    # The Rust owner admitted the whole account, keys included, when it parsed it.
+    return encode_account_id_norito(AccountAddress.from_i105(text).canonical_bytes())
 
 
 def _account_decode(payload):
-    tag, body = _variant(payload)
-    (part,) = _parts(body, 1)
-    if tag == 0:
-        algorithm, key = parse_public_key_multihash(_key_decode(part))
-        controller = ControllerPayload.single_key(key, algorithm)
-        class_ = AddressClass.SINGLE_KEY
-    elif tag == 1:
-        version, threshold, member_bytes = _parts(part, 3)
-        members = []
-        for item in _vector(member_bytes, 65535):
-            key, weight = _parts(item, 2)
-            algorithm, raw = parse_public_key_multihash(_key_decode(key))
-            members.append(
-                MultisigMember(CurveId.from_algorithm(algorithm), raw, _decode("u16", weight))
-            )
-        controller = MultisigControllerPayload(
-            _decode("u8", version), _decode("u16", threshold), tuple(members)
-        )
-        class_ = AddressClass.MULTI_SIG
-    else:
-        raise ValueError("unknown account controller")
-    return AccountAddress(AddressHeader.new(0, class_, 1), controller).to_i105()
+    return AccountAddress.from_canonical_bytes(decode_account_id_norito(payload)).to_i105()
 
 
 def _encode(kind, value):

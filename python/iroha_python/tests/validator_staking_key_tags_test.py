@@ -1,8 +1,9 @@
 """Validator-staking ``PublicKey`` wire tags are the Rust ``Algorithm`` discriminants.
 
-``validator_staking._key_encode`` writes, ``_key_decode`` reads and ``_account_order``
-sorts by the position of an algorithm in ``_ALGORITHMS``, so that position must be the
-``iroha_crypto::Algorithm`` discriminant (``crates/iroha_crypto/src/algorithm.rs``).
+``validator_staking._key_encode`` writes and ``_key_decode`` reads the position of an
+algorithm in ``_ALGORITHMS``, so that position must be the ``iroha_crypto::Algorithm``
+discriminant (``crates/iroha_crypto/src/algorithm.rs``). Accounts are ordered by the
+account-ID owner's wire-tag table, checked in ``account_id_owner_test.py``.
 Read statically: importing ``validator_staking`` needs the native extension.
 """
 

@@ -291,22 +291,16 @@ def test_public_key_wire_tag_is_the_rust_algorithm_discriminant(monkeypatch):
 
 def test_account_order_sorts_single_keys_by_rust_algorithm_discriminant(monkeypatch):
     staking = _staking_with_literal_multihash(monkeypatch)
-
-    class Single:
-        def __init__(self, curve, public_key):
-            self.curve, self.public_key = curve, public_key
-
-    controllers = {
-        name: Single(staking.CurveId.from_algorithm(name), bytes(32))
+    canonical = {
+        name: bytes((0x02, 0x00, int(staking.CurveId.from_algorithm(name)), 32)) + bytes(32)
         for name in _RUST_KEY_WIRE_TAGS
     }
 
     class Address:
         @staticmethod
         def from_i105(text):
-            return type("Parsed", (), {"controller": controllers[text]})()
+            return type("Parsed", (), {"canonical_bytes": lambda self: canonical[text]})()
 
-    monkeypatch.setattr(staking, "ControllerPayload", Single)
     monkeypatch.setattr(staking, "AccountAddress", Address)
     ordered = sorted(reversed(list(_RUST_KEY_WIRE_TAGS)), key=staking._account_order)
     assert ordered == sorted(_RUST_KEY_WIRE_TAGS, key=_RUST_KEY_WIRE_TAGS.__getitem__)
