@@ -13,7 +13,6 @@ from norito.errors import (
     ChecksumMismatchError,
     LengthMismatchError,
     SchemaMismatchError,
-    UnsupportedFeatureError,
     UnsupportedVersionError,
 )
 from norito.header import WireLayout
@@ -148,9 +147,11 @@ def test_preparation_frames_reject_bad_identity_layout_padding_crc_truncation_an
     for end in range(len(response_bytes)):
         with pytest.raises(LengthMismatchError):
             decode(StakingPreparationV1, response_bytes[:end])
+    # The decoder pins the current layout, so a minor-1 (dense) header is another
+    # layout and is refused as a version before its flags are read.
     for index, mask, error in (
         (4, 1, UnsupportedVersionError),
-        (5, 1, UnsupportedFeatureError),
+        (5, 1, UnsupportedVersionError),
         (5, 2, UnsupportedVersionError),
         (6, 1, SchemaMismatchError),
         (22, 1, ValueError),
