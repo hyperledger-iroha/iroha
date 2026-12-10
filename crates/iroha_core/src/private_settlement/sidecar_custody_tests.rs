@@ -859,9 +859,15 @@ fn sidecar_custody_preserves_staging_on_unknown_or_unsafe_committed_entry() {
 fn sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit() {
     const CHILD_MARKER: &str = "IROHA_SIDECAR_STAGING_LIMIT_TEST";
     if std::env::var_os(CHILD_MARKER).is_none() {
-        let result = std::process::Command::new("/bin/sh")
-            .args(["-c", "limit=$(ulimit -n); if [ \"$limit\" = unlimited ] || [ \"$limit\" -gt 64 ]; then ulimit -n 64 || exit; fi; exec \"$1\" --exact private_settlement::sidecar_store::tests::sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit --nocapture", "iroha-sidecar-staging-test"])
-            .arg(std::env::current_exe().unwrap()).env(CHILD_MARKER, "1").output().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "private_settlement::sidecar_store::tests::sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
         assert!(
             result.status.success()
@@ -873,6 +879,10 @@ fn sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_l
         );
         return;
     }
+    // The child lowers its own descriptor limit once the loader has finished:
+    // a limit applied before exec also starves the dynamic loader, which may
+    // have to open every shared-cache file at once.
+    lower_descriptor_limit_to(64);
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("restart");
     let store = PrivateSettlementFileSidecarStoreV1::open(
@@ -911,4 +921,24 @@ fn sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_l
         acquire_sidecar_store_writer_lock_v1(&reopened.staging).unwrap_err(),
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen
     );
+}
+
+/// Lower this process's soft and hard descriptor limits to at most `limit`, as
+/// `ulimit -n` does, and check that the soft limit now admits no more.
+#[cfg(unix)]
+fn lower_descriptor_limit_to(limit: u64) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lowered = |value: Option<u64>| Some(value.map_or(limit, |value| value.min(limit)));
+    let inherited = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: lowered(inherited.current),
+            maximum: lowered(inherited.maximum),
+        },
+    )
+    .unwrap();
+    let applied = getrlimit(Resource::Nofile);
+    assert_eq!(applied.current, lowered(inherited.current));
+    assert!(applied.current.is_some_and(|value| value <= limit));
 }
