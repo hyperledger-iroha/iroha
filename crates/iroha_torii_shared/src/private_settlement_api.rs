@@ -1550,7 +1550,7 @@ mod tests {
             validation_output(0x92),
             validation_output(0x93),
         ];
-        let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+        let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         let statement = PrivateSettlementProofStatementV1 {
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             profile,

@@ -208,7 +208,9 @@ derives the exact fixed-shape delta from the proved statement and an
 authenticated successor root. A second native boundary binds each completed leg
 to its governed audit policy, exact four-validator authority, and retention
 height, then derives every payload/delta content address and one identical
-all-leg provisional manifest. Callers cannot supply those post-proof digests as
+all-leg provisional manifest. The availability-share route requires reserved zero
+certificate digests on every leg. Upload, Prepare, Commit and Prepare registration
+require certificate digests on every leg. Callers cannot supply those post-proof digests as
 trusted values. The Python native worker retains the envelope in a native vault
 addressed by an opaque one-shot handle; Python supplies only the public
 successor root and receives the statement, proof, derived delta, and encrypted
@@ -231,7 +233,11 @@ predicate. Both reject at most sixteen candidates without changing transcript
 state, then absorb the complete accepted digest and advance a checked counter.
 Queries use sparse Fisher--Yates sampling with rejection from the full `2^64`
 source space and at most 256 attempts per draw. Ordered nonce intervals choose
-the smallest satisfying nonce independently of Rayon scheduling.
+the smallest satisfying nonce independently of Rayon scheduling. The prover
+prepares the fixed SHA3-384 framing and padding once per seed, then inserts
+two trial nonces into independent sponge states for each paired permutation.
+Merkle parents at one level also reuse the sponge prefix through the level
+number, then absorb each parent's index and two child digests.
 
 Private row preparation retains at most 4,096 frames and 32 MiB of complete
 framed bytes per batch. Exact length admission precedes allocation; payload
@@ -249,6 +255,139 @@ that domain for the degree-four profile. It interpolates there, and a nonzero
 coefficient beyond the committed composition chunks makes proving fail. The
 chunks are still committed on the whole evaluation domain, so proof bytes do
 not depend on this choice.
+
+For native column extension, the forward FFT uses the public coefficient count.
+Grouping degrees modulo the largest power of two within that count leaves at
+most two terms per group. Evaluating these constant or linear polynomials
+directly skips the first FFT stages over padding. In the quartic extension
+field, multiplication sums the low and high limbs for each output coefficient
+before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
+
+The prover retains the coefficients of the masked trace columns and quotient
+chunks when it constructs their commitments. For DEEP openings at `z` and
+`zh`, where `h` is the native trace root, it mixes coefficient vectors with
+the transcript weights and divides each mixture by its linear factor using
+synthetic division. It checks both remainders against the openings. One coset
+FFT of the summed quotients then gives the full DEEP codeword. A binary
+FRI fold applies the common factor of one half after combining its even and odd
+terms. For a canonical Goldilocks residue `a`, the half is exactly
+`floor(a/2) + (a mod 2) * ((p+1)/2)`.
+
+The verifier groups the authenticated indices by their residue modulo the
+native stride. For index `i = r + ks`, the Lagrange weights are cyclic shifts:
+`L_j(x_i) = L_{j-k mod N}(x_r)`. The eightfold extension therefore needs at
+most eight weight tables for all 136 queries. When the sum of the canonical
+column deltas fits in 64 bits, their weighted dot product fits in 128 bits and
+can be reduced once. Larger sums use ordinary field arithmetic.
+
+The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
+Its public marked SHA-256 descriptor digest is
+`8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831`.
+APZ1 retains four extension-field quotient openings per position and its
+2,527,280-byte frame. The relation-specific transcript profile binds the
+following decomposition before the first challenge.
+
+For trace length N=16,384, the honest masked columns have degree at most
+N+975=17,359. The degree-four quotient has degree at most 4·17,359−N=53,052.
+Seven binary folds with inclusive terminal degree 143 give an exclusive
+chunk coefficient cap D=(143+1)·128=18,432. The 136 distinct FRI positions
+and one DEEP point use 137 openings. Each boundary reserves one additional
+coefficient for an unopened position, giving h=138.
+With stride s=D−h=18,294, four coefficient blocks cover 73,176 coefficients,
+including all 53,053 possible quotient coefficients. Before committing the
+blocks, the prover samples three private independent boundary polynomials
+T₀,T₁,T₂ of degree <h from domain-separated prover randomness. It replaces
+block Bᵢ by Bᵢ+XˢTᵢ−Tᵢ₋₁ with T₋₁=T₃=0. Every block has degree <D.
+The boundary terms cancel identically in the sum with weights Xⁱˢ.
+The existing composition root commits the randomized blocks before DEEP,
+batching, folding and query challenges. Both sampled and DEEP identities
+use s. The honest blocks have degree at most D−1=18,431. FRI bounds the
+batched divided differences at degree 18,431, which permits an individual
+block of degree D=18,432 under the batching soundness assumption. Thus the
+recomposed degree bound is 3·18,294+18,432=73,314, and multiplying by Xᴺ−1
+gives 89,698 (formerly 90,112). The verifier authenticates the recomposed
+quotient against the AIR.
+Fresh sampling of the masks is an honest-prover requirement. The wire contains
+the four randomized block answers and their existing commitment.
+
+This repair applies to APZ1. In
+`crates/iroha_core_privacy/src/privacy_engines/`, the IVM private-note profile
+IPS1 (`ivm_private_note/stark.rs`) and PQ-MASP profile PQS1 (`pq_masp/stark.rs`)
+still use the unmasked adjacent split in `proof_managed_note_stark.rs`. Their
+individual quotient openings lack boundary randomness, and the confidentiality
+finding remains open for both profiles.
+
+In the ideal oracle calculation, fix the honest verifier’s coins independently
+of the secret masks. For each successful honest trace, each base and
+auxiliary column is masked by (Xᴺ−1)r with 976 independent base-field
+coefficients. Direct disclosures use at most 2·136+2·4=280 scalar coordinates
+per column, including translated trace openings at the quartic DEEP point.
+Interpolation over the base field counts each extension point with its
+Frobenius conjugates and counts overlaps once. All these points are outside
+the trace subgroup, where the vanishing factor is invertible. Given the
+fixed copy challenges, each auxiliary column has fresh masks
+even though its native values depend on the base trace. Fixed columns are
+public. At each of at most 137 quotient positions, the recomposed value is
+determined by the opened current and translated trace values, the fixed columns
+and the AIR weights. Interpolation of a degree-<138 polynomial at up to 137
+distinct points over the extension field is onto. Independently for each
+position the three boundary evaluations therefore make the four block answers
+uniform over the affine space with that recomposed value. On overlapping
+trace positions the simulator reuses the same value and respects Frobenius
+conjugacy. This gives an exact
+simulation for these evaluation answers with ideal uniform coefficients.
+If S is the set of 137 openings, its monic vanishing polynomial spans the
+remaining kernel of each boundary evaluation map. At any one further domain
+point the three boundary shifts are uniform and independent. Their image
+is the three-dimensional kernel of quotient recomposition. A linear batch
+weight outside the line of recomposition weights maps this kernel onto Fp4.
+These are fixed-extra-point results under ideal independent coins.
+
+The independent FRI offset has 18,431 extension coefficients, is committed
+before DEEP and the mixing challenges, and is directly opened at 136 positions.
+The honest batched divided differences have degree at most 18,430. In the ideal
+oracle calculation the masked batch can therefore be sampled as a uniform
+polynomial in the entire offset space. At queried positions the offset answer
+is the sampled batch minus the batch value computed from the simulated openings.
+The successive folded mask-space dimensions are 18,431, 9,216, 4,608, 2,304,
+1,152, 576, 288 and 144. Each nonterminal layer opens at most 272 ordinates.
+All 1,024 terminal ordinates encode the final polynomial's 144 or fewer
+independent coefficients. A simulator folds the same sampled polynomial
+through all layers and discloses that entire terminal. Counting the layers
+as independent masks would give an incorrect leakage argument.
+
+The base, auxiliary, quotient, offset and FRI trees have unsalted leaves.
+Consider one successful honest proof of a fixed valid public statement in a
+classical programmable random oracle, with fresh private coins. A simulator
+samples independent labels for the four private roots. It derives the
+ordinary transcript challenges, samples the visible rows and quotient shares
+as above, and builds all FRI trees from one uniformly sampled masked batch.
+It reconstructs the four private authentication paths from the revealed
+leaves and fresh frontier labels, programming their final compressions to
+the chosen roots. The FRI roots, terminal, grinding and queries use their
+ordinary algorithms.
+
+Write M for the quartic field size and L=131,072 for the coset size. At a
+concealed trace leaf, one additional base-field coordinate per independent
+column is still uniform. At a concealed quotient leaf, three independent
+quartic scalars remain after conditioning on all openings. For the offset
+leaf at any extra point y, the three boundary directions also randomize the
+batched divided difference unless the four quotient mixing weights lie on
+the line spanned by (1, yˢ, y²ˢ, y³ˢ). For independent uniform weights the
+probability of that event anywhere in the domain is at most L/M³. Outside
+that event a concealed offset has guessing probability at most 1/M even with
+the masked batch fixed. In the lazy-sampled oracle, a first query to a
+concealed internal compression needs an unseen 384-bit child label. With q
+classical observer queries and t total oracle evaluations and labels, the
+single-proof distinguishing bound is of order L/M³ + 4qL/M + t²/2³⁸⁴,
+plus sampler or truncation errors. This argument requires independent
+review. Concrete SHA3 privacy, quantum oracle access, adaptive repeated
+proofs, witness-dependent failure and host side channels remain open.
+
+Mask sampling assumes a secure private prover RNG. Each boundary candidate
+combines fresh source bytes by XOR with a domain-separated SHAKE256 stream
+from a separate secret 64-byte draw. Conditional on any stream, independent
+uniform source draws stay uniform under XOR and canonical rejection.
 
 The verifier evaluates the complete AIR at the transcript-derived out-of-domain
 point from the DEEP openings and requires the opened composition chunks to equal

@@ -2132,7 +2132,7 @@ fn fixed_output_statement() -> (
     PrivateSettlementProofStatementV1,
     Vec<PrivacyEncryptedOutputV1>,
 ) {
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let output_commitments = vec![
         PrivacyCommitmentV1::new([9; 32]),
         PrivacyCommitmentV1::new([10; 32]),

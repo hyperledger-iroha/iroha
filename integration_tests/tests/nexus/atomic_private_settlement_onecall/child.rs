@@ -721,7 +721,8 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             None
         } else if input.mode == Mode::Unaudited {
             ensure!(
-                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Workflow(error))) if error.step_index == Some(1) && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(error))
+                    if prepared_operation::prepare_quorum_unavailable(error)),
                 "unaudited original must stop at Prepare: {result:?}"
             );
             None

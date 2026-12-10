@@ -322,17 +322,7 @@ impl N3SdkFlow {
             Self::Prepared { flow, .. } => flow.await_independent_audit(runtime),
             Self::Cold(flow) => {
                 flow.invoke(runtime, child::Mode::Unaudited, None)?;
-                let journal = flow.journal()?;
-                ensure!(
-                    journal.steps[0].is_done()
-                        && !journal.steps[1].is_done()
-                        && journal.steps[2]
-                            .transaction
-                            .as_ref()
-                            .is_none_or(|tx| tx.attempts.is_empty()),
-                    "missing audit cannot authorize Register"
-                );
-                Ok(())
+                prepared_operation::check_unaudited_prepare_checkpoint(&flow.journal()?)
             }
         }
     }

@@ -4,8 +4,8 @@
 use super::*;
 use iroha::{
     client::{
-        FilePrivateSettlementFinality, PrivateSettlementOperation, PrivateSettlementRequest,
-        PrivateSettlementResult, PrivateSettlementRunOptions,
+        FilePrivateSettlementFinality, PrivateSettlementError, PrivateSettlementOperation,
+        PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
     },
     workflow::{
         Digest32, FileWorkflowStorage, WorkflowId, WorkflowJournalV1, WorkflowRunnerLease,
@@ -27,6 +27,32 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+pub(super) fn prepare_quorum_unavailable(error: &PrivateSettlementError) -> bool {
+    matches!(error, PrivateSettlementError::Protocol(cause)
+        if cause.to_string() == "private-settlement phase quorum is unavailable")
+}
+
+pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) -> Result<()> {
+    let [availability, prepare, register, ..] = journal.steps.as_slice() else {
+        return Err(eyre!(
+            "original settlement journal lacks its first three steps"
+        ));
+    };
+    ensure!(
+        availability.is_done()
+            && prepare
+                .round
+                .as_ref()
+                .is_some_and(|round| { round.state.is_unresolved() && round.transcript.is_none() })
+            && register
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.attempts.is_empty()),
+        "missing audit must leave Prepare pending and cannot authorize Register"
+    );
+    Ok(())
+}
 
 /// Real file custody with one deliberate acknowledgement loss after durable CAS.
 struct CheckpointStorage {
@@ -226,21 +252,10 @@ impl PreparedSdkFlow {
         let operation = self.open()?;
         let outcome = runtime.block_on(operation.run(&Self::options()));
         ensure!(
-            matches!(outcome, Err(iroha::client::PrivateSettlementError::Workflow(ref error))
-                if error.step_index == Some(1)
-                    && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+            matches!(&outcome, Err(error) if prepare_quorum_unavailable(error)),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
-        let journal = self.journal()?;
-        ensure!(
-            journal.steps[0].is_done()
-                && !journal.steps[1].is_done()
-                && journal.steps[2]
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|tx| tx.attempts.is_empty()),
-            "missing audit cannot authorize Register"
-        );
+        check_unaudited_prepare_checkpoint(&self.journal()?)?;
         // The caller next obtains a roster-pinned, BLS-authenticated quorum auditor
         // view of the exact Collecting material. This generic, deliberately redacted
         // phase error alone does not establish the missing-audit cause. Only approvals

@@ -1162,7 +1162,12 @@ fn validate_upload_policy(
     request: &PrivateSettlementLegUploadRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.manifest, stored_at_height)?;
+    validate_phase_manifest_policy(
+        app,
+        &request.manifest,
+        stored_at_height,
+        ManifestStage::AvailabilityCertified,
+    )?;
     let config = active_config(app, stored_at_height)?;
     if !committee_authority_is_authoritative(
         app,
@@ -1206,7 +1211,12 @@ fn validate_availability_share_policy(
     request: &PrivateSettlementAvailabilityShareRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy(app, &request.material.manifest, stored_at_height)?;
+    validate_phase_manifest_policy(
+        app,
+        &request.material.manifest,
+        stored_at_height,
+        ManifestStage::AwaitingAvailability,
+    )?;
     let config = active_config(app, stored_at_height)?;
     let material = &request.material;
     if !committee_authority_is_authoritative(
@@ -1240,6 +1250,25 @@ fn validate_availability_share_policy(
     Ok(())
 }
 
+/// Availability shares are collected before their certificate digests exist.
+#[derive(Clone, Copy)]
+enum ManifestStage {
+    AwaitingAvailability,
+    AvailabilityCertified,
+}
+
+impl ManifestStage {
+    fn validate(
+        self,
+        manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        match self {
+            Self::AwaitingAvailability => manifest.validate_provisional(),
+            Self::AvailabilityCertified => manifest.validate(),
+        }
+    }
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1248,6 +1277,7 @@ fn validate_phase_manifest_policy(
     app: &SharedAppState,
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
     authoritative_height: u64,
+    stage: ManifestStage,
 ) -> Result<(), Response> {
     let view = app.state.view();
     let config = active_config_at_view(authoritative_height, &view)?;
@@ -1262,7 +1292,7 @@ fn validate_phase_manifest_policy(
     .map_err(|_| private_settlement_unavailable())?;
     let deadline =
         iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
-    if manifest.validate().is_err()
+    if stage.validate(manifest).is_err()
         || manifest.network_id != app.state.network_id
         || config
             .validate_admission(
@@ -1394,7 +1424,12 @@ pub async fn handler_prepare_vote(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.manifest,
+        height,
+        ManifestStage::AvailabilityCertified,
+    ) {
         return response;
     }
     if let Err(response) = validate_phase_deadline(
@@ -1460,7 +1495,12 @@ pub async fn handler_commit_vote(
     if request.barrier.validate_shape().is_err() {
         return map_phase_error(PrivateSettlementPhaseErrorV1);
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.barrier.manifest, height) {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.barrier.manifest,
+        height,
+        ManifestStage::AvailabilityCertified,
+    ) {
         return response;
     }
     if let Err(response) = validate_phase_deadline(
@@ -1523,7 +1563,12 @@ pub async fn handler_phase_certificate(
     if authenticated.account != request.manifest.sponsor {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_manifest_policy(&app, &request.manifest, height) {
+    if let Err(response) = validate_phase_manifest_policy(
+        &app,
+        &request.manifest,
+        height,
+        ManifestStage::AvailabilityCertified,
+    ) {
         return response;
     }
     let phase = request.certificate.body.phase;
@@ -2123,7 +2168,13 @@ pub async fn handler_bundle_submit(
     };
     let (max_carrier_bytes, max_participants) = match &carrier {
         ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
-            validate_phase_manifest_policy(&app, manifest, height).map_err(|_| invalid())?;
+            validate_phase_manifest_policy(
+                &app,
+                manifest,
+                height,
+                ManifestStage::AvailabilityCertified,
+            )
+            .map_err(|_| invalid())?;
             let config = active_config(&app, height).map_err(|_| invalid())?;
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
@@ -2387,6 +2438,31 @@ mod tests {
             .computed_bundle_id()
             .expect("fixture bundle hashes");
         manifest
+    }
+
+    #[test]
+    fn availability_shares_require_provisional_digests_and_later_phases_require_certificates() {
+        use ManifestStage::{AvailabilityCertified, AwaitingAvailability};
+
+        let mut manifest = abort_carrier_manifest_fixture();
+        AvailabilityCertified
+            .validate(&manifest)
+            .expect("certified manifest");
+        assert!(AwaitingAvailability.validate(&manifest).is_err());
+
+        let reserved = Hash::prehashed([0; Hash::LENGTH]);
+        manifest.legs[0].availability_certificate_digest = reserved;
+        assert!(AwaitingAvailability.validate(&manifest).is_err());
+        assert!(AvailabilityCertified.validate(&manifest).is_err());
+
+        manifest.legs[1].availability_certificate_digest = reserved;
+        AwaitingAvailability
+            .validate(&manifest)
+            .expect("provisional manifest");
+        assert!(AvailabilityCertified.validate(&manifest).is_err());
+
+        manifest.legs[0].payload_digest = reserved;
+        assert!(AwaitingAvailability.validate(&manifest).is_err());
     }
 
     #[test]

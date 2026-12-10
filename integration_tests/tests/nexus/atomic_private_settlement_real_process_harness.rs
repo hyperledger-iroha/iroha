@@ -6104,7 +6104,7 @@ fn verify_signed_rs16_transport(
         "result": (expected.result),
         "payload_hash": (expected.payload), "payload_bytes": (expected.bytes),
         "epoch": (expected.epoch), "context": (expected.context), "proposer": (expected.proposer),
-        "local_key": (expected.local), "peer_keys": (expected.peers),
+        "local_key": (expected.local), "peer_keys": (expected.peers.as_ref()),
         "data_shards": (expected.k), "parity_shards": (expected.width - expected.k), "stripes": (expected.stripes),
         "admitted_rows": (verified.admitted_rows), "local_author": (expected.local_is_author),
         "audit_lines": (verified.audit_lines),

@@ -2003,7 +2003,7 @@ fn prepare_leg_with_private_data_and_rngs(
         SmokeDiagnosticPhaseV1::WitnessAndCapsulePreparation,
         Some(ordinal),
     );
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let placeholders = [
         placeholder_encrypted_output(0x11 + ordinal as u8 * 6),
         placeholder_encrypted_output(0x13 + ordinal as u8 * 6),

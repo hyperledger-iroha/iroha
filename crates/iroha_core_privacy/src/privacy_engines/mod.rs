@@ -7,6 +7,8 @@ pub(crate) mod aggregate_stark;
 pub mod anonymous_pgc;
 pub mod atomic_private_settlement;
 pub mod bootle_lantern;
+#[path = "zk_x509/composition_masking.rs"]
+mod composition_masking;
 pub mod fcmp_plus_plus;
 pub mod ivm_private_note;
 pub mod jindo;
@@ -14,6 +16,8 @@ pub mod orchard;
 pub mod p256;
 pub mod pq_masp;
 pub(crate) mod privacy_outer_hash;
+#[path = "zk_x509/private_table.rs"]
+mod private_table;
 #[doc(hidden)]
 pub mod proof_managed_accumulator;
 pub(crate) mod proof_managed_note_stark;

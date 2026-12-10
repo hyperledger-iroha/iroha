@@ -11916,7 +11916,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest and outer commitments",
@@ -11946,7 +11946,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest",
@@ -12009,7 +12009,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3},
+    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "carrier and bundle digests",

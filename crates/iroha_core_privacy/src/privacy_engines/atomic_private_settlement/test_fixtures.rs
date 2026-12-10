@@ -445,7 +445,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         .expect("reimbursement terms");
     manifest.bundle_id = manifest.computed_bundle_id().expect("bundle id");
     plaintext.bundle_id = manifest.bundle_id;
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let mut encrypted_outputs = encrypted_outputs();
     let mut statement = PrivateSettlementProofStatementV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
