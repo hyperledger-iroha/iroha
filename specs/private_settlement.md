@@ -405,11 +405,15 @@ probability of that event anywhere in the domain is at most L/M³. Outside
 that event a concealed offset has guessing probability at most 1/M even with
 the masked batch fixed. In the lazy-sampled oracle, a first query to a
 concealed internal compression needs an unseen 384-bit child label. With q
-classical observer queries and t total oracle evaluations and labels, the
-single-proof distinguishing bound is of order L/M³ + 4qL/M + t²/2³⁸⁴,
-plus sampler or truncation errors. This argument requires independent
-review. Concrete SHA3 privacy, quantum oracle access, adaptive repeated
-proofs, witness-dependent failure and host side channels remain open.
+classical observer queries and t total oracle evaluations and labels, these
+terms give only a candidate bound. The proposed single-proof estimate is of
+order L/M³ + 4qL/M + t²/2³⁸⁴, plus sampling and truncation terms. We have
+not established joint real/simulated transcript indistinguishability,
+including adaptive oracle queries, unopened Merkle frontiers and the
+reconstructed FRI terminal. Fixed-opening agreement and verifier acceptance
+do not establish end-to-end zero knowledge. Concrete SHA3 privacy, quantum
+oracle access, adaptive repeated proofs, witness-dependent failure and host
+side channels remain open.
 
 Mask sampling assumes a secure private prover RNG. Each boundary candidate
 combines fresh source bytes by XOR with a domain-separated SHAKE256 stream

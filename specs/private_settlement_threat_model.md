@@ -149,8 +149,12 @@ capsule rewrapping.
 
 Content confidentiality is a protocol objective. APZ1 randomizes adjacent
 quotient blocks under the committed profile. The private-note proof profile
-gives the single-proof argument for the complete Fiat–Shamir transcript and
-unsalted Merkle frontiers in a classical programmable random oracle. Production
+gives only a candidate single-proof bound for the complete Fiat–Shamir
+transcript and unsalted Merkle frontiers in a classical programmable random
+oracle. Joint real/simulated transcript indistinguishability, including
+adaptive oracle queries, unopened Merkle frontiers and the reconstructed FRI
+terminal, has not been established. Fixed-opening agreement and verifier
+acceptance do not establish end-to-end zero knowledge. Production
 proof confidentiality remains unqualified. The related IVM private-note
 (IPS1) and PQ-MASP (PQS1) profiles still open adjacent quotient blocks without
 independent boundary masks. This confidentiality finding remains open for both
