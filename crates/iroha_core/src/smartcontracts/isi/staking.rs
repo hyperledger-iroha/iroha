@@ -4273,12 +4273,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, escrow, asset_def_id) = prepare_accounts(&mut stx);
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         seed_validator_consensus_key(&mut stx, &validator_peer, ConsensusKeyStatus::Disabled);
         let result = RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
@@ -4312,12 +4307,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, escrow, asset_def_id) = prepare_accounts(&mut stx);
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         let activation_height = stx.block_height().saturating_add(5);
         seed_validator_consensus_key_with_heights(
             &mut stx,
@@ -4358,12 +4348,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, escrow, asset_def_id) = prepare_accounts(&mut stx);
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         let expiry_height = stx.block_height();
         seed_validator_consensus_key_with_heights(
             &mut stx,
@@ -4600,12 +4585,7 @@ pub(crate) mod tests {
         stx.nexus.staking.restricted_validator_mode =
             iroha_config::parameters::actual::LaneValidatorMode::AdminManaged;
         let (validator, delegator, _, _) = prepare_accounts(&mut stx);
-        let stake_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let stake_peer = validator_peer_id(&validator);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
                 &stx,
@@ -4774,12 +4754,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, escrow, asset_def_id) = prepare_accounts(&mut stx);
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         let foreign_peer = checked_peer_id();
         stx.commit_topology.get_mut().clear();
         stx.commit_topology.get_mut().push(foreign_peer);
@@ -5526,12 +5501,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, escrow, asset_def_id) = prepare_accounts(&mut stx);
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         // Drop the validator peer from the WSV to emulate an unregistered topology entry.
         if let Some(pos) = stx
             .world
@@ -6727,12 +6697,7 @@ pub(crate) mod tests {
         complete_staking_committee(&mut stx, lane_id);
         stx.apply();
         state_block.commit_empty_block_for_testing().unwrap();
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         {
             let view = state.view();
             let roster = view
@@ -6791,12 +6756,7 @@ pub(crate) mod tests {
         complete_staking_committee(&mut stx, lane_id);
         stx.apply();
         state_block.commit_empty_block_for_testing().unwrap();
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         {
             let view = state.view();
             let roster = view
@@ -6858,12 +6818,7 @@ pub(crate) mod tests {
         complete_staking_committee(&mut stx, lane_id);
         stx.apply();
         state_block.commit_empty_block_for_testing().unwrap();
-        let validator_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator is single-signatory")
-                .clone(),
-        );
+        let validator_peer = validator_peer_id(&validator);
         {
             let view = state.view();
             let roster = view
@@ -7502,8 +7457,7 @@ pub(crate) mod tests {
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, _, _) = prepare_accounts(&mut stx);
         // Register matching peer so validator admission passes.
-        let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = validator_peer_id(&validator);
         let _ = stx.world.peers.push(peer_id);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
@@ -7544,8 +7498,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, _, _) = prepare_accounts(&mut stx);
-        let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = validator_peer_id(&validator);
         let _ = stx.world.peers.push(peer_id);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
@@ -7697,8 +7650,7 @@ pub(crate) mod tests {
         let mut stx = state_block.transaction_for_callback_testing();
         let lane_id = LaneId::new(34);
         let (validator, _, _, _asset_def_id) = prepare_accounts(&mut stx);
-        let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = validator_peer_id(&validator);
         let _ = stx.world.peers.push(peer_id);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
@@ -7974,8 +7926,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, _, _) = prepare_accounts(&mut stx);
-        let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = validator_peer_id(&validator);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
                 &stx,
@@ -8026,8 +7977,7 @@ pub(crate) mod tests {
         let mut stx = state_block.transaction_for_callback_testing();
         let lane_id = LaneId::new(32);
         let (validator, delegator, _, _) = prepare_accounts(&mut stx);
-        let peer_id =
-            iroha_model_base::peer::PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = validator_peer_id(&validator);
         RegisterPublicLaneValidator {
             monetary_plan: fixture_registration_plan(
                 &stx,
@@ -8381,12 +8331,7 @@ pub(crate) mod tests {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx = state_block.transaction_for_callback_testing();
         let (validator, _, _, _) = prepare_accounts(&mut stx);
-        let missing_peer = iroha_model_base::peer::PeerId::from(
-            validator
-                .try_signatory()
-                .expect("validator has signatory")
-                .clone(),
-        );
+        let missing_peer = validator_peer_id(&validator);
         if let Some(index) = stx
             .world
             .peers

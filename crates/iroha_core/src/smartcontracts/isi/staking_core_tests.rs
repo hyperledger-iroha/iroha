@@ -190,6 +190,13 @@ pub fn register_peer_for_account(
     seed_validator_consensus_key(stx, &peer, ConsensusKeyStatus::Active);
     peer
 }
+/// The consensus peer of a test validator: the peer of its account's one key.
+///
+/// Every staking test takes a validator's peer from here.
+///
+/// TODO(account-id cutover): an account ID carries no key from then on. This reads the
+/// validator's controller record through `WorldReadOnly::account_controller`, and the
+/// callers pass the world.
 fn validator_peer_id(account: &AccountId) -> iroha_model_base::peer::PeerId {
     iroha_model_base::peer::PeerId::from(
         account
