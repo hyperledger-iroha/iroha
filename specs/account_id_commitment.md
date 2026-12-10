@@ -1571,7 +1571,7 @@ Networks:
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
 | Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | none in this record |
-| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 20 |
+| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 20 and 24 |
 
 ### 9.2 Owner decision and Taira
 
@@ -1626,7 +1626,7 @@ history. Blocks at or below `H` are the predecessor's history, verified only
 with the archived predecessor releases. State crosses the boundary only through
 the import.
 
-The import follows §13, with one amendment:
+The import follows §13, with one amendment to its mapping:
 
 1. **Proof, unchanged.** The import reads the predecessor's State at `H`,
    written by the release Minamoto runs then. It proves the World against block
@@ -1656,6 +1656,21 @@ layout. The record's predecessor World root still names the State in the old
 layout, so the record binds the two. Each validator recomputes the import and
 the table `T` (section 9.3.2) from its own store before signing its statement.
 The record that authorizes Minamoto's adoption names `T`'s digest.
+
+The amendment needs three code changes beyond the mapping:
+
+- The import decodes every table that holds an account with the predecessor's
+  types, and proves the World under the predecessor's root rule, both
+  reproduced in the adoption import module (section 9.3.6).
+- `AdoptionRecordV1.authorization` (`iroha_data_model/src/runtime/lifecycle.rs`)
+  names the governance record that authorizes Minamoto's adoption.
+  `adoption_record` (`iroha_core/src/runtime/checkpoint.rs`) sets it to zero
+  today, as a network authorized by node configuration alone (Taira) requires.
+- `attest_anchor` (same file) refuses a record whose `authorization` is not
+  zero; it must accept Minamoto's.
+
+Whether `T`'s digest is named through the authorizing record or through a new
+`AdoptionRecordV1` field is open (open item 24).
 
 §13 says accounts, assets, contracts and block history survive. On Minamoto:
 
@@ -1724,7 +1739,7 @@ and the validators check it as described in section 9.3.1.
 
 Normative. "Typed" means that the predecessor schema decodes the value as
 `AccountId` or as a type containing one: `AssetId`, instructions, event filters,
-parameters and records. In today's code, 48 `WorldData` fields are typed with
+parameters and records. In today's code, 42 `WorldData` fields are typed with
 `AccountId` and 6 with `AssetId`. Occurrences nested inside record types count
 as well.
 
@@ -1858,11 +1873,17 @@ only):
     validating it.
 - **The claim.** On Minamoto, an authority listed in the root fee policy's
   `successful_claim_fee_exempt_authorities` submits one `Mint` of the network
-  XOR to the recipient, with transaction metadata `sora_v2_claim_tx_hash`
-  (64 hex digits) and `sora_nexus_claim_recipient` (an account literal).
-  Execution exempts it from fees when the mint's destination equals the parsed
-  recipient (`crates/iroha_core/src/executor.rs`,
+  XOR to the recipient, with transaction metadata `sora_v2_claim_tx_hash` and
+  `sora_nexus_claim_recipient`. Execution exempts it from fees when the mint's
+  destination equals the parsed recipient (`crates/iroha_core/src/executor.rs`,
   `successful_claim_fee_exempt_instructions`).
+  - Both metadata strings are trimmed (`metadata_string`). The hash is 64 hex
+    digits of either case, with an optional `0x` prefix
+    (`is_sora_v2_tx_hash_literal`), so one SORA 2 transaction has several
+    accepted spellings.
+  - The recipient is an I105 literal or an active account alias
+    (`parse_account_id_literal`, through `block.rs`
+    `parse_account_literal_with_world` and `resolve_active_account_alias`).
   - The claim application signs claims, not the recipient.
   - The repository's Nexus genesis template lists no exempt authority
     (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list was
@@ -1903,7 +1924,10 @@ only):
    - The consumed set is every committed claim transaction at or below `H` with
      `sora_v2_claim_tx_hash` metadata, with its SORA 2 hash, recipient and
      amount. It is extracted from the certified blocks with the archived
-     predecessor release and published with `T`.
+     predecessor release and published with `T`. It is keyed by the normalized
+     hash: trimmed, without `0x`, 64 lowercase hex digits. Its recipient is the
+     mint's destination account, not the metadata string, which may be an
+     alias.
    - The consumed set is reconciled with the claim application's own store, and
      any SORA 2 hash claimed twice is listed.
    - After adoption, the claim application refuses any hash in that set or
@@ -1952,11 +1976,16 @@ only):
 
 #### 9.3.6 Policy fit
 
-- The import's retired-layout decoder, its old derivation functions (for
-  example `protocol_key.rs` and the contract-subject hash-to-point) and the
-  predecessor types exist only in the adoption release. They are deleted after
-  adoption, as `AGENTS.md` requires of every bridge or import used up to and
-  including adoption.
+- The cutover deletes the data model's retired-layout decoder. The adoption
+  release recreates it inside the adoption import module, under
+  `predecessor_…` names, which the retired-name pattern `COMPATIBILITY_NAME`
+  of `scripts/check_first_release_history.py` does not match, and tests it
+  against the re-keying vectors `fixtures/account/rekey_vectors.json`
+  (`scripts/account_rekey_vectors.py`), generated before the cutover. That decoder, the import's old derivation
+  functions (for example `protocol_key.rs` and the contract-subject
+  hash-to-point) and the predecessor types exist only in the adoption release.
+  They are deleted after adoption, as `AGENTS.md` requires of every bridge or
+  import used up to and including adoption.
 - The version 1 remark parser decodes the retired layout after adoption. The
   rule against fallback decoders (`first_release_history_cutover.md`,
   "Deliberately incompatible change", rule 1, and `AGENTS.md`) is why it is
@@ -2174,6 +2203,10 @@ Decided during implementation (2026-12-10), for owner review:
   account is registered (section 7.3).
 - Three more record readers: manifest signer authority, streaming overlay
   metadata and off-chain signing keys (section 7.1).
+- The claim consumed set is keyed by the normalized SORA 2 hash and records the
+  mint destination as the recipient (section 9.3.5).
+- The retired-layout decoder is deleted at the cutover and recreated in the
+  adoption import module under `predecessor_…` names (section 9.3.6).
 
 Still open:
 
@@ -2215,10 +2248,27 @@ Still open:
     owns its prefix (`validation_fee_rewards.rs`, `isi/multisig.rs`,
     `retail_fee.rs`, `state/asset_uid_enrollment.rs`,
     `stream_token_gateway/storage.rs`). The import needs one registry of
-    native prefixes and their types. Also confirm that no execution path parses
-    an account literal from stored free-form State (I12); the paths checked
-    parse literals only from query predicates and the claim's transaction
-    metadata.
+    native prefixes and their types. Execution also reads accounts from four
+    untyped stored values that I12 would carry unchanged; each breaks at
+    adoption unless the import re-keys it:
+    - data-trigger scope grantee, trigger metadata
+      `__data_scope_authorization_grantee_v1` (`isi/triggers/mod.rs`): decoded
+      with `.ok()`, so a retired ID silently reads as no grantee;
+    - IVM gas technical account, custom parameter `ivm_gas_tech_account_id`
+      (`pipeline_gas_policy.rs` `from_parameters`): a retired literal is an
+      error;
+    - SoraFS provider owner, capacity declaration metadata
+      `sorafs.owner_account_id` (`isi/sorafs.rs` `enforce_provider_owner`),
+      compared as a string with the owner's I105 literal: every capacity
+      action, including the one that would update the value, is refused;
+    - validation-fee policy registry, the Norito custom parameter of
+      `ValidationFeePolicyRegistryV1` (`validation_fee.rs`
+      `validated_policy_registry_in_world`): it fails to decode and fee
+      admission refuses with `MalformedPolicyRegistryParameter`.
+
+    Decision needed for each: the import decodes it with its owner's type and
+    re-keys it, as a named exception to I12, or it is listed in `T` and
+    rewritten before adoption.
 16. Stored records that stop verifying (section 9.3.4): for Musubi
     provider-bundle attestations, finalized private-settlement receipts,
     retained oracle reference observations and allocations, and KAGEMUSHA
@@ -2275,6 +2325,11 @@ Still open:
     `MAX_RESPONSE_BYTES` (64 KiB). Decision needed: a bound that fits the
     largest record, or a response that returns a large controller only through
     `FindAccountController`.
+24. Where Minamoto's adoption names `T`'s digest (section 9.3.1): through the
+    governance record that `AdoptionRecordV1.authorization` names, or a new
+    `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
+    (`iroha_core/src/runtime/checkpoint.rs`) change, because both require
+    `authorization` to be zero today.
 
 ## Appendix A. Reference algorithm
 
