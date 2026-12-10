@@ -854,6 +854,22 @@ direct-signer guards
 (`iroha/src/client/kagemusha/finality.rs`, `client/data_availability.rs`) and
 validator-to-peer lookups (section 6.10).
 
+The final-promotion observer signer
+(`irohad/src/signer_operation/final_promotion/observer_transaction.rs`
+`FinalPromotionObserverTransactionsV1`) verifies the provider's signature
+against `self.observer.try_signatory()`. The observer ID comes from
+`FinalPromotionCheckExpectedV1.observer`
+(`iroha_core/src/query/final_promotion_authority/observation.rs`), an input the
+caller trusts. No configuration item or provider holds the key today: the only
+implementation of the signer trait `FinalPromotionObserverCheckSignerV1` is a
+test type, nothing outside tests constructs `FinalPromotionCurrentCheckRuntimeV1`
+or calls `observer_transactions`, and `iroha_config` has no final-promotion
+section. Rule: `FinalPromotionObserverTransactionsV1::new` takes the observer's
+Ed25519 public key and binds it once with `bind_signer_key`, before any key
+I/O; `sign` verifies against that key. Production wiring, when it exists, takes
+the key from configuration in the shape of the stream-token observer's
+`authority.public_key` (`iroha_config` `SorafsStreamTokenAuthorityConfig`).
+
 ### 6.3 Torii
 
 - **`X-Iroha-Public-Key`** (new) is required on every request that carries
@@ -906,8 +922,7 @@ validator-to-peer lookups (section 6.10).
   classes. For an owner authenticated by its off-chain signing key it instead
   requires each signer to be a member of the owner's controller
   (`is_controller_member`), which for a multisig owner reads the policy from
-  the ID; after the cutover that request carries no policy and Torii may not
-  read the record to authenticate (open item 22).
+  the ID; after the cutover that request carries no policy (open item 22).
 - **Account inspection** (`POST /v1/accounts/inspect`, `account_inspection.rs`)
   returns `account_id` (I105), `account_id_hex` (`0x` hex of the ID bytes; it
   replaces `canonical_hex`), `kind` (`single_key`, `multisig` or `protocol`,
@@ -2203,6 +2218,8 @@ Decided during implementation (2026-12-10), for owner review:
   account is registered (section 7.3).
 - Three more record readers: manifest signer authority, streaming overlay
   metadata and off-chain signing keys (section 7.1).
+- The final-promotion observer signer takes and binds the observer's public key
+  (section 6.2).
 - The claim consumed set is keyed by the normalized SORA 2 hash and records the
   mint destination as the recipient (section 9.3.5).
 - The retired-layout decoder is deleted at the cutover and recreated in the
@@ -2315,10 +2332,19 @@ Still open:
 22. DA ingest by an off-chain signing key for a multisig owner (section 6.3):
     `da/ingest.rs` `authenticate_da_ingest_request` checks that every DA
     authorization signer is a member of the owner's controller
-    (`is_controller_member`), which it reads from the ID today. After the
-    cutover the request carries no policy, and Torii does not read consensus
-    State to authenticate. Decision needed: the request carries the owner's
-    policy (bound with `bind_signer_policy`), Torii reads the record, or
+    (`is_controller_member`), which it reads from the ID today; after the
+    cutover the request carries no policy. Facts that bear on the decision: the
+    off-chain signing key signs only the canonical HTTP request, which
+    canonical auth has verified before this function runs; each DA
+    authorization entry is signed by a controller member and carries its
+    signer's key, and `request.verify_signatures()` checks each entry against
+    its own key; so the membership check authorizes entries of an already
+    authenticated request rather than authenticating it. The handler
+    (`handler_post_da_ingest`) holds `app.state`. Options: Torii reads the
+    owner's record from the committed State view for this membership check,
+    with no wire change, a missing or non-multisig record giving the existing
+    403 (the coordinator's recommendation, for owner review, not decided); the
+    request carries the owner's policy, bound with `bind_signer_policy`; or
     off-chain-key ingest is refused for multisig owners.
 23. Account inspection response size (section 6.3): a multisig controller has
     up to 65,535 members, so its `AccountController` JSON can exceed
