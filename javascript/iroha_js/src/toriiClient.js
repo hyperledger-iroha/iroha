@@ -29024,6 +29024,10 @@ function identifierAlgorithmTagForCurveId(curve, context) {
       return 9;
     case "sm2":
       return 10;
+    case "ml-dsa-87":
+      return 11;
+    case "aigis-sig2-sm3":
+      return 12;
     default:
       rejectError(`${context} uses unsupported public-key curve ${curve}`);
   }
