@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   canonicalAuthAccountHeaderValue,
   requireCanonicalAuthAccount,
@@ -16,6 +17,10 @@ import {
   CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1,
   CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1,
 } from "./canonicalLimits.js";
+import {
+  CANONICAL_REQUEST_PUBLIC_KEY_HEADER,
+  canonicalRequestPublicKeyHeaderValue,
+} from "./canonicalPublicKeyHeader.js";
 import { preparedTransportQuery } from "./canonicalTransport.js";
 import { randomBytes } from "./cryptoHash.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
@@ -110,8 +115,20 @@ export function canonicalRequestSignatureMessage({
  * `accountId` is an exact canonical I105 account or active canonical ASCII
  * alias. I105 is rendered as lowercase canonical hex in `X-Iroha-Account`;
  * ASCII aliases are carried unchanged.
- * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
- * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string }}
+ *
+ * `includePublicKeyHeader: true` also sends `X-Iroha-Public-Key`, the signing
+ * key's canonical bytes (`specs/account_id_commitment.md` section 6.3). The
+ * header names the key and is not signed; every other header and the signature
+ * are the same with and without it. It is off by default.
+ *
+ * TODO(account-id cutover): browser entry points leave the switch off. The
+ * deployed Taira edge's CORS allow-list (`configs/soranexus/taira/config.toml`,
+ * `configs/soranexus/taira/taira-explorer.nginx.conf`,
+ * `scripts/render_taira_edge_nginx_conf.py`) does not name the header yet, so a
+ * browser preflight would refuse the request. Once that allow-list is deployed,
+ * the header is sent unconditionally and the switch is removed.
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, includePublicKeyHeader?: boolean, timestampMs?: number, nonce?: string}} params
+ * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key"?: string }}
  */
 export function buildCanonicalRequestHeaders({
   accountId,
@@ -121,6 +138,7 @@ export function buildCanonicalRequestHeaders({
   query,
   body,
   privateKey,
+  includePublicKeyHeader = false,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
@@ -130,6 +148,9 @@ export function buildCanonicalRequestHeaders({
   );
   if (!privateKey) {
     throw new Error("privateKey is required for canonical headers");
+  }
+  if (typeof includePublicKeyHeader !== "boolean") {
+    throw new TypeError("includePublicKeyHeader must be a boolean");
   }
   const checkedNonce = requireExactNonBlankString(nonce, "nonce", "canonical headers");
   const signatureInput = {
@@ -142,12 +163,34 @@ export function buildCanonicalRequestHeaders({
   };
   const message = canonicalRequestSignatureMessage({ networkId, ...signatureInput });
   const signature = signEd25519(message, privateKey);
-  return {
+  const headers = {
     "X-Iroha-Account": canonicalAuthAccountHeaderValue(checkedAccount),
     "X-Iroha-Signature": Buffer.from(signature).toString("base64"),
     "X-Iroha-Timestamp-Ms": String(timestampMs),
     "X-Iroha-Nonce": checkedNonce,
   };
+  if (includePublicKeyHeader) {
+    headers[CANONICAL_REQUEST_PUBLIC_KEY_HEADER] = canonicalRequestPublicKeyHeaderValue(
+      ed25519SigningPublicKey(privateKey),
+    );
+  }
+  return headers;
+}
+
+/**
+ * The public key of an Ed25519 private key that `signEd25519` has just used:
+ * a 32-byte seed, or a 64-byte seed and public key whose halves it checked.
+ */
+function ed25519SigningPublicKey(privateKey) {
+  let bytes;
+  if (typeof privateKey === "string") {
+    bytes = Buffer.from(privateKey, "utf8");
+  } else if (ArrayBuffer.isView(privateKey)) {
+    bytes = Buffer.from(privateKey.buffer, privateKey.byteOffset, privateKey.byteLength);
+  } else {
+    bytes = Buffer.from(privateKey);
+  }
+  return ed25519.getPublicKey(Uint8Array.from(bytes.subarray(0, 32)));
 }
 
 function normalizeHeadersInit(headers) {

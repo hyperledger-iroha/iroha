@@ -9571,6 +9571,10 @@ export class ToriiClient {
         query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
         body: bodyForSigning,
         privateKey: canonicalAuth.privateKey,
+        // Node requests name their single signing key; Torii treats the header
+        // as optional until the account-ID cutover (section 6.3). The browser
+        // client leaves it off until the edge CORS allow-list names it.
+        includePublicKeyHeader: true,
       });
       for (const [key, value] of objectEntries(canonicalHeaders)) {
         setHeader(initHeaders, key, value);
@@ -22218,6 +22222,7 @@ const SORAFS_REPUTATION_CANONICAL_AUTH_HEADERS = new Set([
   "x-iroha-signature",
   "x-iroha-timestamp-ms",
   "x-iroha-nonce",
+  "x-iroha-public-key",
   "x-iroha-witness",
 ]);
 
@@ -22284,10 +22289,12 @@ function buildSorafsReputationRequestAuth(
   }
 
   const witness = authHeaders.get("x-iroha-witness");
+  // A witness request is multisig and names no signing key.
   const signatureProofHeaders = [
     "x-iroha-signature",
     "x-iroha-timestamp-ms",
     "x-iroha-nonce",
+    "x-iroha-public-key",
   ].filter((name) => authHeaders.has(name));
   if (signatureProofHeaders.length !== 0) {
     throw createValidationError(
