@@ -1651,7 +1651,7 @@ Networks:
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
 | Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | open items 25 and 26 |
-| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 20 and 24 |
+| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 17, 19, 20, 24 and 27 |
 
 ### 9.2 Owner decision and Taira
 
@@ -1788,18 +1788,23 @@ Whether `T`'s digest is named through the authorizing record or through a new
 `R` maps a retired-layout ID (`account_structure.md` §2.3) to a 50-byte ID.
 
 - **Derived protocol accounts, first.** For every domain in
-  `protocol_domains::ALL`, its owner enumerates from State at `H` the derivation
-  fields of every account it derived. For each, the import computes two IDs:
+  `protocol_domains::ALL`, the import enumerates from State at `H` the
+  derivation fields of every account its owner derived, using the sources in
+  the table below. For each, it computes two IDs:
   - the old ID, as the predecessor derived it:
     `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`,
     or, for contract subjects, the hash-to-point derivation of section 6.10;
-  - the new ID, the adoption release's `AccountId::protocol(domain, fields)`.
-    In today's tree `AccountId::protocol` still returns the old ID, and
-    `AccountIdBytes::protocol` (`account/commitment.rs`) computes the new one.
+  - the new ID, the adoption release's owner function applied to the imported
+    row, that is, to the row's fields after `R`, encoded with the adoption
+    release's codec. The owner function calls `AccountId::protocol(domain,
+    fields)`. In today's tree `AccountId::protocol` still returns the old ID,
+    and `AccountIdBytes::protocol` (`account/commitment.rs`) computes the new
+    one.
 
   These pairs form the derived table `D`, and `R(old) = D(old)` for every old ID
   in `D`. A derived ID cannot be recognized from its bytes: it is an ordinary
   single-key ID of a derived point. Only this enumeration finds it.
+
 - **Single key and multisig, otherwise.** `R(old)` validates the controller
   that the old ID carries, under the rules of section 3.2, and returns its
   commitment:
@@ -1811,11 +1816,66 @@ Whether `T`'s digest is named through the authorizing record or through a new
   This works because section 3.2's preimages are the existing controller
   payloads. This step reads no State.
 
+`D`'s sources, read from Minamoto's build `00583776df`. At that build each
+owner holds its own domain literal, equal byte for byte to its
+`protocol_domains::ALL` entry:
+
+| Domain (`protocol_domains`) | Owner function at `00583776df` | Fields, in order | State source at `H` |
+| --- | --- | --- | --- |
+| `ESCROW_CUSTODY` | `iroha_core` `isi/escrow.rs` `escrow_custody_account_id` | network ID, escrow ID hash, asset definition text | `asset_escrows` (`AssetEscrowRecord`, which stores `custody`). It holds every escrow: openings, partitions, orderbook locks, conditional escrows and contract-controlled locks |
+| `VPN_LEASE_CUSTODY` | `isi/vpn.rs` `vpn_lease_custody_account_id` | network ID, lease ID, asset definition text | `vpn_leases` (`VpnLeaseRecordV1`, which stores `custody_account_id`, not the network) |
+| `BOND_VAULT` | `iroha_data_model` `bond.rs` `bond_vault_account_id` | bond asset definition bytes; no network | `bonds` keys |
+| `PROFILE_PROTOCOL_CUSTODY` | `iroha_config` `profile.rs` `protocol_custody_account` | profile ID text | None. Candidates: the 3 compiled `ProfileId`s |
+| `PROFILE_KEYLESS_ROLE` | `profile.rs` `keyless_role_account` | profile ID text, role configuration key | None. Candidates: 3 profiles × the 7 `KeylessRole`s |
+| `GAME_CUSTODY` | `isi/game.rs` `game_custody_account_v1` | network ID, session hash, asset definition text | `game_sessions` (`GameSessionRecordV1`, which stores the fields and `custody`) |
+| `NFT_CUSTODY` | `isi/nft_custody.rs` `nft_custody_account_v1` | network ID, reservation ID, Norito purpose, Norito NFT ID | `nft_custody_records` (`NftCustodyRecordV1`, which stores the fields and `custody`) |
+| `NATIVE_AMX_CUSTODY` | `sumeragi/amx/native.rs` `custody` | network ID | `sumeragi_amx_participant` (`canonical().custody`), installed only by a private data space root's signed genesis |
+| `FX_CORRIDOR_ESCROW` | `iroha_data_model` `isi/settlement.rs` `fx_corridor_escrow_account_id_v1` | network ID, Norito `FxCorridorId`, Norito asset definition ID | Custom parameter `iroha:fx_corridor_policies`. A corridor's identity and owner never change, and no path removes a policy |
+| `SCCP_ROUTE_ESCROW` | `iroha_data_model` `sccp/escrow.rs` `sccp_route_escrow_account_id_v1` | network ID, route ID, asset ID text | None. Candidates: the 3 routes of `SCCP_ROUTE_NETWORKS_V1` with asset `xor` |
+| `LOCALNET_GAS_CUSTODY` | `iroha_deploy` `localnet/genesis.rs` `gas_account_id` and `sora_network.rs` `localnet_gas_account_id` | genesis public key text | None: State does not hold the genesis key (open item 14) |
+| `LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY`, `LOCALNET_STREAM_TOKEN_RESERVE_TREASURY` | `iroha_deploy` `localnet/service_authorities.rs` `reserve_accounts` | `norito::encode_canonical` of the reserve operations account | The SoraFS reserve policy (`ReserveAuthorityPolicyV1`: `operations_authority`, `custody_account`, `treasury_account`) under the `smart_contract_state` prefix `sorafs_reserve_`. Core stores these accounts and never derives them |
+| `CONTRACT_SUBJECT` | `iroha_data_model` `smart_contract.rs` `ContractAddress::subject_id`, by hash-to-point; the domain is used only by the new ID | old: contract address text; new: as section 6.10 | `contract_subject_bindings`, kept for every address ever activated (stores `subject`) |
+
+- The network ID is State's `network_id`, which equals `AdoptionRecordV1.network`.
+- The import reads the persisted tables. The indexes `bond_vaults`,
+  `game_custody_by_account`, `nft_custody_by_nft`, `nft_custody_owner_refs` and
+  `contract_subject_addresses` are `#[norito(skip)]` and rebuilt at load.
+- No production path removes rows from `asset_escrows`, `vpn_leases`, `bonds`,
+  `game_sessions`, `nft_custody_records` or `contract_subject_bindings`, so
+  these tables name every account their owners derived.
+- For a domain with no State source, the import computes every candidate and
+  enters in `D` those whose old ID occurs in State.
+- Test-only domains (`iroha:sorafs:test-reserve-custody:v1`,
+  `iroha:sorafs:client-reserve-custody-test:v1`,
+  `iroha:localnet:service-manifest-codec-test:v1`) have no `D` entry.
+
+The new ID comes from the adoption release's owner function because these
+owners recompute a derived account from stored fields and refuse on mismatch:
+
+- `isi/escrow.rs` (orderbook locks and partitions);
+- `isi/asset.rs` (escrow funding and partitions, game, VPN and FX corridor
+  movements);
+- `ivm/host/controlled_asset_locks.rs` (the contract subject);
+- `sumeragi/amx/native.rs` `original`;
+- `iroha_deploy` `localnet/service_authorities.rs` and
+  `managed/provider_capacity.rs` (the reserve accounts).
+
+After adoption these run on the adoption release, so the imported State passes
+their checks only if `D` uses their function. The two forms differ where a
+field is a Norito encoding (NFT custody, FX corridor escrow), where a field is
+an account (the reserve accounts: `encode_canonical(R(operations))`, open item
+14) and for contract subjects (the new domain). The reserve accounts' field
+needs `R` of the operations account, the single-key or multisig step, which
+reads no State, so the import computes it inline and derived accounts still
+come first.
+
 The import refuses adoption, and lists each case, when:
 
 - an old ID's controller fails the validation of section 3.2;
 - an owner cannot recover from State the derivation fields of an account it
   derived (open item 14);
+- a row's stored derived account differs from the old ID derived from its
+  fields;
 - `R` is not injective over the IDs in State, meaning two old IDs map to one new
   ID. Once the first condition has refused every controller that fails
   validation, distinct old IDs have distinct preimages (headers `0x02` and
@@ -1878,6 +1938,11 @@ as well.
   Pending proposals carry. Their instructions and approver sets map, and their
   state keys, which hash account frames, are recomputed. Approvals are recorded
   by account, not as stored signatures, so nothing signed breaks.
+
+  Multisig signatory role IDs embed the member's canonical I105 literal, or its
+  hash when the literal is longer than 128 characters (`isi/multisig.rs`
+  `multisig_role_for`). They are keys computed from account bytes, so the
+  import recomputes them with that function, with the roles' grants.
 - **I7. Rekey records.** Both IDs of each `AccountRekeyRecord`, and of its
   by-account index, map. The old ID's controller record (section 9.3.1, step 3)
   keeps its controller resolvable (section 6.10).
@@ -1903,6 +1968,13 @@ as well.
   Adoption is refused while any contract instance, or its protocol subject
   account, holds a balance or non-empty state, so nothing is stranded. Owners
   drain and export these before `H` (open item 19).
+
+  A contract's state is its rows under `sc/<hex(H(contract address text))>/`
+  (`ivm/host.rs` `durable_state_scope_prefix`) that are not native rows of
+  I11. Validation-fee reward rows are native rows under a contract's prefix,
+  `sc/<digest>/ValidationFeeRewards/<scope>/<leaf>`, where `<scope>` hashes
+  the treasury and reward-pool accounts (`validation_fee_rewards.rs`
+  `validation_fee_reward_state_key`). They follow I11, not I10.
 - **I11. Native rows in `smart_contract_state`.** Native subsystems keep typed
   rows under their own path prefixes in this opaque table. Examples are oracle
   reference observations, multisig, the stream-token gateway, retail fees and
@@ -1911,13 +1983,16 @@ as well.
   - Its path is re-derived wherever the path hashes account bytes.
 
   Telling native rows from contract rows needs a registry of native prefixes,
-  which the code does not have (open item 15).
+  which the code does not have (open item 15). The import refuses any row that
+  is neither a registered native row nor contract state.
 - **I12. Free-form values.** Metadata (the `Json` values on accounts, assets,
   definitions, domains, NFTs and triggers) and other untyped bytes are carried
   unchanged. The import never searches untyped data for account literals,
   because that would be a heuristic decoder. Instead, `T` lists every free-form
   JSON string that is exactly a valid retired literal, with its mapped ID. Owners
-  then update those values with ordinary transactions after adoption.
+  then update those values with ordinary transactions after adoption. Some
+  untyped values cannot wait for that, because execution decodes them as
+  accounts and snapshot load checks them; open item 15 lists them.
 
 #### 9.3.4 Signed and digested records
 
@@ -1932,24 +2007,32 @@ definition, so no verifier gains a branch.
 | --- | --- | --- | --- |
 | Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained observations and allocations become predecessor evidence, with their keys re-derived. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), so windows ending at or below `H` are proved only with the archived release. Open item 16 |
 | `AliasAttestation` | attester and record | Not in State | Nothing to import: it lives in Torii's in-memory `AliasStorage` (Core `alias/mod.rs`). Alias bindings follow I4 |
-| Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. The query (`isi/musubi/query_execution.rs`), the instruction (`isi/musubi.rs`) and snapshot load (`state/deserialize_world.rs`, through `archive_validation.rs`) re-verify them | Cannot be drained. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. Open item 16 |
+| Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. Snapshot load recomputes each record's digest (`iroha_data_model` `musubi/archive_validation.rs`), and its live phase (`state/deserialize_world_musubi_live.rs`) verifies the signatures of the attestations at non-retired locations, as the instruction (`isi/musubi.rs`, through `isi/musubi/attestation_records.rs`) and the query (`isi/musubi/query_execution.rs`) do | Cannot be drained: nothing removes the rows. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. On Minamoto's build, rows need a provider owner, which only bootstrap configuration (`governance.sorafs_provider_owners`) or a provider-governance proposal sets, because `RegisterProviderOwner` is retired. Open item 16 |
 | Musubi seed-ingress receipts (`musubi_archives`, `staging_receipt`) | `publisher`, `ingress_broker` | Verifiable as used | The signature is checked only at registration. Later checks are on shape and on `publisher == registered_by`, which still hold once both fields are re-keyed by `R`. Carried |
 | Musubi namespace delegations | owner, delegate | Not in State | These are instruction arguments only |
 | Stream-token gateway policies (`smart_contract_state`, gateway scope: policy record, head, mutation chain) | `operators`, `observers`; `instruction_digest` covers the authority | Verifiable after re-derivation | Re-keyed. The policy, record and chain digests are recomputed in order. `instruction_digest` values are kept, because nothing recomputes them. `T` publishes the new policy digests, and `iroha_deploy` (`managed/service_policies.rs`) and every client that pins `expected_policy_digest` re-pin |
-| Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load re-verifies the bundle digest and certificates (`state/deserialize_world.rs`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are open item 16. Proposed: predecessor evidence under their original `bundle_id`. Nullifiers and the recipient index are opaque (`PrivacyRecipientIdV1`), not account bytes, so they carry unchanged |
-| KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Recomputed and compared in `iroha_core` `kagemusha_wallet_v1/storage.rs` and `ledger.rs` | Proposed: drain outstanding offline value before `H`; issuers re-issue credentials for the new IDs. How the ledger records outstanding value and payout keys is open item 16 |
+| Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load verifies every receipt and checks that the finalization references held by nullifiers, outputs and the recipient index name an existing receipt by `bundle_id` and `receipt_digest` (`private_settlement/global_state.rs` `validate_private_settlement_persisted_state_v1`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are permanent, and predecessor evidence in a separate storage definition does not work: the references that load checks would no longer resolve. The recipient index's keys (`PrivacyRecipientIdV1`) and note commitments hold no account bytes. Open item 16 |
+| KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Snapshot load recomputes each row's account digests and compares them with the signed bodies (`iroha_core` `kagemusha_wallet_v1/storage.rs` `validate_snapshot`, `validate_row`), as `ledger.rs` does | No production path removes ledger rows, so under today's load validation any row at `H` blocks adoption, whatever is drained. Outstanding offline value must be unloaded before `H` in any case, and issuers re-issue credentials for the new IDs. Open item 16 |
 | Asset-UID enrollments, multisig state, retail fees (`smart_contract_state`) | keys from the account's text digest or `HashOf<AccountId>`; no signature | Verifiable after re-derivation | Re-keyed, and their keys re-derived (`state/asset_uid_enrollment.rs` `validate_persistence` rebuilds them from the stored account) |
 | DA pin intents (`da_pin_intents_by_ticket`) | the `DaIngestAuthorizationV1` signing digest covers the owner | Not re-verified in State | Verified only when an intent enters a block (`da/mod.rs`). Carried re-keyed, with the stored signatures kept as predecessor evidence. Exported State no longer verifies them offline |
 | FASTPQ balance keys and transfer digests | `transfer_balance_key(asset, account)` | Not in State | Per-block proofs in Kura's sidecar are predecessor history |
-| Rows checked against transactions in pre-`H` blocks | final promotion authority rows compare a digest over the source transaction's authority (`query/final_promotion_authority/observation/reserved_source.rs`, `completed_source.rs`); provider admission re-reads the genesis block (`query/provider_admission/originals.rs`) | Not verifiable: the foundation release does not decode predecessor blocks | Open item 17 |
-| SCCP outbound records, Parliament anonymous-ballot board records | `SccpOutboundMessageRecordV1.sender`; board credentials | Unsettled | Open item 18 |
+| Rows checked against transactions in pre-`H` blocks | final promotion authority rows compare a digest over the source transaction's authority (`query/final_promotion_authority/observation/reserved_source.rs`, `completed_source.rs`), as do the stream-token sources (`query/stream_token_gateway/observation/history.rs`, `query/stream_token_authority/historical_execution.rs`); provider admission re-reads the genesis block (`query/provider_admission/originals.rs`, `provider_admission.rs`) | Not verifiable: the foundation release does not decode predecessor blocks | Open item 17 |
+| SCCP outbound records (`sccp_outbound_messages`) and the SCCP history (`sccp_block_leaves`, `sccp_block_commitments`, `sccp_history`, `sccp_history_leaves`) | `SccpOutboundMessageRecordV1.sender`: `sender_bytes` (`isi/sccp/outbound.rs`) puts its canonical account bytes into the transfer payload (`iroha_sccp` `v1/payload.rs`), whose hash reaches the message ID, the transfer leaf, the block commitment (`isi/sccp/commitment.rs`) and the `history_root` of signed certified results | Not verifiable: past certified results sign the history root | Refused unless the outbound and leaf tables are empty and the history is at its initial value. On Minamoto's build, `RegisterRoute` is refused (`parliament_binding_ballot_available` and `sccp_reconciliation_available` are `const false`) and an outbound message needs a route, so the tables are expected empty (open item 19) |
+| Parliament anonymous-ballot records (`state/parliament_anonymous_tables.rs`) | `AssignmentId::derive_v1` hashes the member's `AccountId` (`governance/types.rs`); the roster root hashes the members, and the board record's `roster_root`, `body_instance_id` and `registration_mapping_digest` carry it (`anonymous_ballot/board_record.rs`); the credential's `auth` binds the member's account (`iroha_parliament_ballot_proof`) | Not verifiable. `auth` and the nullifier need the member's secret key, so the import cannot recompute them | Refused unless empty. Expected empty on Minamoto, which has no proposal and no citizen (open item 19) |
+| Validation-fee policy registry (custom parameter `iroha:validation_fee_policy_registry_v1`, canonical JSON of `ValidationFeePolicyRegistryV1`) | each entry's `parliament_authorization.proposal_fingerprint` hashes `proposal_operator` and the policy, which names accounts (`iroha_data_model` `validation_fee.rs`) | Not verifiable. Snapshot load re-checks every fingerprint (`validation_fee.rs` `validate_persisted_policy_registry_governance_v1`) | The registry is typed and maps under I9, but its fingerprints and the Parliament records they bind stop matching. An entry needs an enacted Parliament proposal, so a chain with no proposal has no entry. The validation-fee reward rows are reported to need one too (unconfirmed). Open item 16 |
+| Retail DAY identity attestations (`smart_contract_state`, `retail_daily_limit_state.rs`) | the issuer-signed body's `account_id`; the row key is derived from it | Not verifiable. Snapshot load verifies each attestation against its policy (`validate_persistence`) | Open item 16 |
+| SoraFS orderbook orders (`sorafs_orderbook.rs`) | the owner-signed canonical order, which carries the owner's literal | Not verifiable. `read_order` verifies the stored signature and compares the signed literal with the record's owner | Proposed: drain; orders expire. Open item 16 |
+| SoraFS repair certificate (`smart_contract_state` `sorafs/repair/certificate`) | four committee signatures over the repair plan, whose bootstrap payload names `compliance_operators` (`runtime/sorafs_repair.rs`, `sorafs/bootstrap.rs`) | Not verifiable | Open item 16 |
+| Pending sealed transaction commitments (`smart_contract_state` `sealed_tx_commitment_`) | the stored payload's `authority`; the commitment hashes a sealed transaction that names its authority | Not revealable: the reveal is a transaction signed before adoption, which section 9.3.1 refuses | Proposed: drain; adoption waits until every pending commitment's `reveal_deadline_height` has passed. Open item 16 |
+| Further records reported and not yet re-read: retail fee receipts (`intent_hash`), FI receipts (`uid_policy_hash`), SoraFS moderation commitments and PoP bindings, multisig terminal-execution and approval-outcome keys (`tx_call_hash`), faucet claim markers (`faucet_claim_consumed_v1/`, keyed by authority), fee-sponsor allocations, reward exposure archives and journals | reported to hash account bytes | Unconfirmed | Open item 16 |
 | Settlement receipts, Soracloud runtime receipts, citizenship records | no signature or digest over account bytes | Unaffected | Re-keyed |
 
 Accumulators:
 
 - The World root is recomputed as the imported-State root.
-- Private-settlement note commitments and nullifiers do not contain account
-  bytes.
+- Private-settlement note commitments and nullifier keys do not contain account
+  bytes. The finalization references stored with nullifiers name receipts by
+  `bundle_id` and `receipt_digest`, which do (see the table).
 - KAGEMUSHA circuit shapes stay unchanged; their statements bind the new
   account digests (section 6.5).
 
@@ -2347,6 +2430,11 @@ implicit protocol creation (7.3) and the negative vectors (10).
 Closed by the owner's Minamoto decision of 2026-12-09: 12, Minamoto's State is
 re-keyed in its adoption import (section 9.3).
 
+Closed by the 2026-12-10 code reading: 18, SCCP outbound records and
+Parliament anonymous-ballot records commit to account bytes, in the SCCP
+history leaves behind the signed history root and in the assignment IDs, roster
+root and credential authorization (section 9.3.4).
+
 Decided during implementation (2026-12-10), for owner review:
 
 - L counts signatures as `signature_count` does (section 5.3).
@@ -2392,6 +2480,19 @@ Decided during implementation (2026-12-10), for owner review:
   mint destination as the recipient (section 9.3.5).
 - The retired-layout decoder is deleted at the cutover and recreated in the
   adoption import module under `predecessor_…` names (section 9.3.6).
+- `D`'s new ID is the adoption release's owner function applied to the
+  imported row, and a row whose stored derived account differs from the
+  predecessor derivation of its fields refuses adoption. Domains with no State
+  source enter the code-constant candidates whose old ID occurs in State
+  (section 9.3.2).
+- Native rows under a contract's prefix, such as validation-fee reward rows,
+  are not that contract's state for I10, and the import refuses a
+  `smart_contract_state` row that is neither a registered native row nor
+  contract state (section 9.3.3).
+- Multisig signatory role IDs are recomputed as keys computed from account
+  bytes (section 9.3.3, I6).
+- The SCCP outbound and history tables and the Parliament anonymous-ballot
+  tables must be empty at `H` (section 9.3.4).
 
 Still open:
 
@@ -2416,70 +2517,181 @@ Still open:
     set (section 9.3.5). The read-only inventory of 2026-12-10T02:52Z (open
     item 19) could not read the exempt-authority list or the claim
     transactions: they need operator access.
-14. Derivation fields of every derived account: for each
-    `protocol_domains::ALL` entry, the State table from which the import
-    recovers its fields (section 9.3.2). Read the owners: `isi/escrow.rs`,
-    `isi/vpn.rs`, `iroha_data_model` `bond.rs` with `bond_vaults`,
-    `iroha_config/src/profile.rs`, `isi/game.rs`, `isi/nft_custody.rs`,
-    `sumeragi/amx/native.rs`, `isi/settlement.rs`, `sccp/escrow.rs`,
-    `iroha_deploy/src/sora_network.rs` and `smart_contract.rs` (contract
-    subjects). An owner whose fields State does not hold blocks adoption.
-    Also decide the oracle reward pool and slash receiver
-    (`iroha_config/src/parameters/defaults.rs` `REWARD_POOL_PUBLIC_KEY` and
-    `SLASH_RECEIVER_PUBLIC_KEY`): each is a hash-to-point Ed25519 key with no
-    known private scalar, wrapped in `AccountId::new`. Either they stay
-    single-key IDs that no one can sign for, or they become `AccountId::protocol`
-    IDs with an entry in `protocol_domains::ALL`.
-15. Native `smart_contract_state` prefixes (I11): the code registers the table
-    as opaque bytes (`state/authority_registry/world.rs`) and each subsystem
-    owns its prefix (`validation_fee_rewards.rs`, `isi/multisig.rs`,
-    `retail_fee.rs`, `state/asset_uid_enrollment.rs`,
-    `stream_token_gateway/storage.rs`). The import needs one registry of
-    native prefixes and their types. Execution also reads accounts from four
-    untyped stored values that I12 would carry unchanged; each breaks at
-    adoption unless the import re-keys it:
-    - data-trigger scope grantee, trigger metadata
-      `__data_scope_authorization_grantee_v1` (`isi/triggers/mod.rs`): decoded
-      with `.ok()`, so a retired ID silently reads as no grantee;
-    - IVM gas technical account, custom parameter `ivm_gas_tech_account_id`
-      (`pipeline_gas_policy.rs` `from_parameters`): a retired literal is an
-      error;
-    - SoraFS provider owner, capacity declaration metadata
-      `sorafs.owner_account_id` (`isi/sorafs.rs` `enforce_provider_owner`),
-      compared as a string with the owner's I105 literal: every capacity
-      action, including the one that would update the value, is refused;
-    - validation-fee policy registry, the Norito custom parameter of
-      `ValidationFeePolicyRegistryV1` (`validation_fee.rs`
-      `validated_policy_registry_in_world`): it fails to decode and fee
-      admission refuses with `MalformedPolicyRegistryParameter`.
+14. Derived accounts (section 9.3.2). Settled from the tree: the owner function,
+    fields and State source of every domain (the table in section 9.3.2), and
+    the owners that recompute a derived account and compare it.
+    Needs Minamoto's State (open item 19): which domains have instances
+    (escrows, VPN leases, bonds, game sessions, NFT custody, FX corridor
+    policies, SCCP initialisation, the native AMX participant, the reserve
+    policy, contract subject bindings, profile and keyless-role accounts, gas
+    custody), and whether the current reserve policy's `operations_authority`
+    is the account its custody and treasury accounts derive from. Native AMX
+    custody exists only on a private data space root, and Minamoto reports only
+    `universal` and `nexus`, so none is expected (unconfirmed until State is
+    read). Decisions needed:
+    - Gas custody (`LOCALNET_GAS_CUSTODY`): its field, the genesis public key,
+      is not in State. Block 1 carries it as the genesis signer, and node
+      configuration as `genesis.public_key`; Minamoto's build authenticates
+      block 1 in `CertifiedChain` (`authenticate_genesis`). In State the
+      account appears as values, for example the staking policy's
+      `stake_escrow_account_id` and `slash_sink_account_id` (`sora_network.rs`).
+      Options: (a) the import takes the key from block 1, authenticated
+      against the predecessor's trust anchor, and enters gas custody in `D`
+      only if the derived old ID occurs in State; (b) gas custody blocks
+      adoption. Unconfirmed: whether the genesis account,
+      `AccountId::new(<genesis public key>)` at that build, occurs in State, in
+      which case `R` already reads the key from its old ID.
+    - Reserve custody and treasury: whether the new ID's field is
+      `encode_canonical(R(operations))`, the re-keyed operations account, as
+      section 9.3.2's rule gives and as `iroha_deploy` recomputes after
+      adoption (`localnet/service_authorities.rs`,
+      `managed/provider_capacity.rs`), or the predecessor's encoding. Core
+      stores these accounts in the policy and never derives them. If a policy
+      revision changed `operations_authority`, State no longer holds the field
+      and the import refuses (unconfirmed).
+    - Oracle reward pool and slash receiver
+      (`iroha_config/src/parameters/defaults.rs` `oracle`): each is
+      `AccountId::new` of a public-only key, the first canonical prime-order
+      Ed25519 point of `SHA-256(<tag> || counter_le_u32)` (counter 12 for
+      `REWARD_POOL_PUBLIC_KEY`, 0 for `SLASH_RECEIVER_PUBLIC_KEY`). That is not
+      the `derive_non_signing_ed25519_public_key` transcript, so `D`'s old-ID
+      formula does not produce them. They reach State as
+      `state.oracle.economics` (`OracleEconomicsV1`, part of
+      `execution_policy_digest_v1`), and the oracle and asset instructions
+      move value through them. (A) They stay single-key IDs that no one can
+      sign for: no code change, `R` maps them by the single-key rule, W1 and
+      `ProtocolAccountNotCreated` do not apply, and they are an explicit
+      exception to section 2.2, resting on the discrete-log assumption that
+      section 2.2 gives as the reason for the protocol class. (B) They become
+      protocol accounts of two new domains with no fields, owned by
+      `defaults.rs` `oracle`: the two `*_PUBLIC_KEY` constants and their test
+      go, `D` needs two named entries whose old IDs are the predecessor's
+      `AccountId::new(<constant>)`, the accounts must exist before value moves
+      into them (section 7.3), and operator configurations that set either key
+      change. `execution_policy_digest_v1` changes under both.
+15. Native `smart_contract_state` rows and untyped account values (I11, I12).
+    Settled from the tree:
+    - No registry of native prefixes exists. Partial lists are `ivm/host.rs`
+      `OPAQUE_SYSTEM_CONTRACT_STATE_PREFIXES`, `contract_state_namespace.rs`,
+      `validation_fee.rs` `is_consensus_fee_state_key` and
+      `state_table_inventory_domains.rs`. Reported, not re-read: the native
+      families and owners are multisig (`isi/multisig.rs`), validation-fee
+      rewards (under a contract's prefix, section 9.3.3 I10), retail fees and
+      retail DAY limits, asset UID, FI, escrow and lock keys
+      (`state/asset_context_keys.rs`), the SoraFS market, authority and
+      custody rows, and `faucet_claim_consumed_v1`, `sealed_tx_commitment_`,
+      `da_ingest_quota_v1`, fee-sponsor allocations, `sns/records/`, `lc/` and
+      `runtime/taira_*` certificates; several prefixes are reserved with no
+      writer.
+    - Untyped stored values that execution reads as accounts. The first three
+      make snapshot restore fail after a re-key, not only execution:
+      - Data-trigger scope grantee: a JSON string with the I105 literal under
+        trigger metadata `__data_scope_authorization_grantee_v1`, beside the
+        mode key `__data_scope_authorization_v1`. `isi/triggers/mod.rs`
+        `decode_data_trigger_scope_authorization` decodes it with
+        `.try_into_any_norito::<AccountId>().ok()?`, so a retired ID makes the
+        whole authorization absent. The trigger then never
+        fires, snapshot load refuses it in both the current and the
+        predecessor trigger images (`isi/triggers/set.rs`,
+        `state/deserialize_world.rs`), and a re-key must rewrite both images.
+      - IVM gas technical account: custom parameter `ivm_gas_tech_account_id`,
+        a JSON string, parsed at parameter ingress
+        (`pipeline_gas_policy/gas_admission.rs`), which snapshot restore runs
+        (`state/deserialize_core.rs` `take_parameters_cell`). When the
+        parameter is absent, ingress uses the code default
+        `GAS_TECH_ACCOUNT_ID` (open item 27).
+      - SoraFS provider owner: `sorafs.owner_account_id` in the capacity
+        declaration record's metadata and in its canonical
+        `CapacityDeclarationV1` entry, which must stay equal
+        (`isi/sorafs.rs` `validate_stored_capacity_declaration`). Restore
+        compares it as a string with the typed `provider_owners` entry
+        (`state/deserialize_core.rs` `validate_capacity_declarations`).
+        `RecordCapacityTelemetry` is refused; `RegisterCapacityDeclaration`
+        builds a fresh record from the new declaration's metadata and is not.
+      - Further values that the import would carry unchanged as strings or
+        free-form metadata, read: the lane policy's `routes[].account`
+        (`SumeragiLanePolicy`, a custom parameter; a pattern that does not
+        parse never matches, `queue/router.rs`
+        `account_matches_literal_or_encoded`, so routing changes silently),
+        the account metadata `multisig/spec` (a JSON copy of `MultisigSpec`,
+        `isi/multisig.rs` `spec_key`), asset metadata
+        `iroha:asset_issuer_usage_policy_v1` (`AssetIssuerUsagePolicyV1`,
+        keyed by account) and the subscription metadata keys
+        (`subscription_plan`, `subscription`, `subscription_invoice`,
+        `subscription_ref`; `iroha_data_model` `subscription.rs`).
+    - The validation-fee policy registry is not untyped: it is canonical JSON
+      of `ValidationFeePolicyRegistryV1` and maps under I9. Its Parliament fingerprints are a digested record (section 9.3.4).
 
-    Decision needed for each: the import decodes it with its owner's type and
-    re-keys it, as a named exception to I12, or it is listed in `T` and
-    rewritten before adoption.
-16. Stored records that stop verifying (section 9.3.4): for Musubi
-    provider-bundle attestations, finalized private-settlement receipts,
-    retained oracle reference observations and allocations, and KAGEMUSHA
-    credentials and ledger records, choose between predecessor evidence in a
-    separate storage definition, re-issuance after adoption and draining
-    before `H`. Read `isi/musubi/query_execution.rs`, `isi/musubi.rs`,
-    `state/deserialize_world.rs` (attestation and receipt loading),
-    `fee_evidence.rs` (`FeeEvidenceWindowProofV1::verify`),
-    `validation_fee_rewards.rs`, and `kagemusha_wallet_v1/storage.rs` and
-    `ledger.rs`.
-17. Readers of pre-checkpoint blocks: final promotion authority rows
-    (`query/final_promotion_authority/observation/reserved_source.rs`,
-    `completed_source.rs`, through `query/signer_check.rs`) and provider
-    admission originals (`query/provider_admission/originals.rs`, which
-    re-reads the genesis block) re-verify transactions that, on Minamoto, are
-    predecessor history in the retired layout. The startup re-validation of the
-    signed genesis policy that `live_runtime_upgrades.md` §13 keeps for Taira
-    has the same problem: Minamoto's signed genesis names accounts in the
-    retired layout. Before Minamoto adopts, each must read the adoption record
-    instead, or its rows must be drained.
-18. Unsettled: whether SCCP outbound records (`SccpOutboundMessageRecordV1.sender`,
-    `sccp/outbound.rs`, and the SCCP history commitment code) and Parliament
-    anonymous-ballot board records (`governance/anonymous_ballot/board_record.rs`)
-    commit to account bytes in stored leaves, digests or credentials.
+    Needs Minamoto's State (open item 19): whether any of these values is set.
+    Decision needed for each value: the import decodes it with its owner's
+    type and re-keys it, as a named exception to I12, or it is removed before
+    `H` and set again after adoption. Before `H` the chain parses only retired
+    literals, so removal is the only rewrite available then.
+16. Stored records that stop verifying (section 9.3.4). Settled from the tree:
+    what load and read verify for each class and which account bytes they
+    cover (the table in section 9.3.4). Musubi attestations and KAGEMUSHA
+    ledger rows are permanent; private-settlement predecessor evidence does
+    not work without changing load validation; KAGEMUSHA value must be unloaded
+    before `H` in any case. Reported, not re-read: `ActivatePrivateSettlementPoolV1`
+    needs genesis or `CanEnactGovernance` rather than a proposal, and
+    `CanManageKagemushaWallet` is granted by an asset definition's owner, so
+    both classes are reachable without Parliament.
+    Needs Minamoto's State (open item 19): whether each class is empty. The
+    reads are `musubi_archives`, `musubi_provider_bundle_attestations`,
+    `private_settlement_governance` (no pool implies no receipts),
+    `private_settlement_staged_locks`, `governance_proposals`,
+    `parliament_attempts`, the validation-fee registry parameter and any
+    `ValidationFeeRewards` keys, `kagemusha_wallet_ledger`, the retail DAY
+    identity rows, orderbook orders, `sorafs/repair/certificate` and pending
+    sealed commitments. Bound: at 2026-12-10T02:52Z Minamoto had 44 blocks
+    and 54 approved transactions, so at most 54 signed inputs created any of
+    these rows; Musubi rows can also come from bootstrap configuration.
+    Decision needed for every class found non-empty: its remedy. The
+    unconfirmed row of the section 9.3.4 table needs re-reading first.
+17. Readers of blocks at or below `H` and of the signed genesis. Section 9.3.1
+    keeps those blocks in the retired layout, so an adoption-release reader
+    that decodes one fails. Settled from the tree:
+    - `CertifiedChain` (`sumeragi/certified_chain.rs`): `from_source` reads
+      block 1 and `authenticate_genesis` returns its epoch context, instance
+      and root scope. Production readers include snapshot restore
+      (`state/deserialize_world.rs`), keyed-state recovery, validator
+      committee and native execution tip reads, signer finality and the
+      signer-check walk, provider admission, runtime retirement, snapshot
+      floors and the checkpoint history behind `adoption_record` and
+      `attest_anchor` (`runtime/checkpoint.rs`).
+    - Kura's startup audit (`kura.rs` `validate_committed_block_prefix`)
+      decodes every committed block.
+    - Final promotion authority sources (`reserved_source.rs`,
+      `completed_source.rs`, through `query/signer_check.rs`; at most 4,096
+      blocks back) and the stream-token sources
+      (`stream_token_gateway/observation/history.rs`,
+      `stream_token_authority/historical_execution.rs`).
+    - Provider admission originals, at startup
+      (`query/provider_admission/originals.rs`) and at query time
+      (`provider_admission.rs`, whose genesis instruction digest covers the
+      providers' owners).
+    - irohad's startup genesis checks (`startup_preparation.rs`
+      `read_stored_genesis_block`, the trust-anchor check and
+      `require_authenticated_genesis_crypto_implementations`) and the replay
+      check.
+
+    Needs Minamoto's State (open item 19): pending final-promotion and
+    stream-token rows at `H`, and whether Minamoto's genesis ran
+    `InitializeSorafsProviderAdmissionV1`.
+    Decision needed, with open item 24: what `AdoptionRecordV1` carries. It
+    has `network`, `height`, `block_hash`, `predecessor_world_root`,
+    `imported_state_root`, `committee`, `selection` and `authorization`. It
+    lacks the epoch context, instance and root scope that
+    `authenticate_genesis` returns, and the schedule, crypto policy and
+    consensus mode. Either it carries them, or each reader takes them from
+    State. Proposed, not decided: `CertifiedChain` authenticates the adoption
+    record against the configured trust anchor in place of block 1, and its
+    certificate prefix starts at `H`; Kura does not decode bodies at or below
+    `H`; startup compares the durable hash of block 1 with
+    `genesis.expected_hash` and reads the crypto policy from State; adoption
+    waits until no final-promotion or stream-token row references a block at
+    or below `H`; providers are re-admitted before `H`, or the record carries
+    the provider-admission projection.
 19. Minamoto's inventory at `H`, taken read-only by the adoption owner: the
     release Minamoto runs (the import is written against its types and root
     rule); its contract instances, their balances and state (I10; typed atoms
@@ -2495,7 +2707,9 @@ Still open:
     governance proposals and manifest admissions. `/v1/mcp` and
     `/v1/sumeragi/status` return 404, so the exempt-authority list, contracts,
     triggers, the executor and the claim transactions were not readable and
-    need operator access.
+    need operator access. Open items 14 to 17 list the further reads they
+    need, and section 9.3.4 expects the SCCP and anonymous-ballot tables to be
+    empty.
 20. Owner decisions for the claim plan (section 9.3.5): the claim pause height,
     the version 1 issuance end, how manual review is carried out, the
     treatment of version 1 remarks made after the issuance end, and whether
@@ -2580,6 +2794,24 @@ Still open:
 26. Retiring the code, tests and fixtures that exist only for the current
     Taira chain (section 9.2 inventory): retire them with the fresh genesis, or
     keep them as history that no test executes. Owner decision.
+27. Owner question, not a defect report: code-default accounts with no
+    recorded protocol derivation. `GAS_TECH_ACCOUNT_ID`
+    (`iroha_config/src/parameters/defaults.rs` `pipeline`), which
+    `FEE_SINK_ACCOUNT_ID` reuses and parameter ingress uses when
+    `ivm_gas_tech_account_id` is absent (`pipeline_gas_policy/gas_admission.rs`),
+    is the single-key ID of the published sample key (`iroha_test_samples`
+    ALICE), as are the code defaults of the keyless roles (the `KeylessRole`
+    documentation in `iroha_config/src/profile.rs`). The `iroha-dev-v1` profile
+    uses the same ID as its fee sink, stake escrow and slash sink.
+    `SPONSOR_VAULT_CUSTODY_ACCOUNT_ID` (`defaults.rs` `nexus::fees`, and
+    `sponsor_vault_custody_account_id()`) is a single-key ID whose key appears
+    nowhere else in the tree and whose derivation is not recorded; the same ID
+    is the `iroha-dev-v1` profile's sponsor-vault custody and appears in
+    `configs/soranexus/nexus/genesis.template.json`. None of these equals a
+    profile protocol custody or keyless-role account. Questions: should these
+    defaults become protocol or profile accounts, and what is the sponsor-vault
+    key's provenance? Which of them Minamoto's genesis committed needs State
+    (open item 19).
 
 ## Appendix A. Reference algorithm
 
