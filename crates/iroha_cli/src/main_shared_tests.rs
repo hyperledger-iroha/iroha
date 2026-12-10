@@ -861,6 +861,8 @@ fn fallback_config_is_limited_to_local_commands() {
     ])
     .expect("parse offline taikai watcher");
     assert!(args.command.allows_fallback_config());
+    // DA publication must name the trusted Torii receipt key.
+    let operator_public_key = KeyPair::random().public_key().to_string();
     let args = Args::try_parse_from([
         "iroha",
         "app",
@@ -876,6 +878,8 @@ fn fallback_config_is_limited_to_local_commands() {
         "--rendition-id",
         "1080p-main",
         "--publish-da",
+        "--operator-public-key",
+        operator_public_key.as_str(),
     ])
     .expect("parse publishing taikai watcher");
     assert!(!args.command.allows_fallback_config());
