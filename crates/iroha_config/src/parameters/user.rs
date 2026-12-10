@@ -17183,7 +17183,7 @@ impl AccountOnboarding {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.account_onboarding.authority must be a single-signature AccountId",
@@ -17264,6 +17264,10 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),
@@ -17844,7 +17848,7 @@ impl ToriiFaucet {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.faucet.authority must be a single-signature AccountId",
@@ -17919,6 +17923,10 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
+        // TODO(account-id cutover): derive the public key from `private_key`
+        // and check it with `authority.bind_signer_key`; a mismatch is then
+        // reported without the `KeyPair::new` error text, which needs the key
+        // embedded in the ID. Until then the message stays as it is.
         let public_key = authority.try_signatory()?;
         match KeyPair::new(public_key.clone(), private_key) {
             Ok(signer) => Some(signer),
