@@ -109,17 +109,19 @@ mod tests {
             text.lines()
                 .any(|line| line == "sccp_keeper_unconfigured 0")
         );
+        // One recovery series per keeper network and one poll series per network and duty.
+        let networks = super::super::NETWORKS.len();
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("sccp_keeper_needs_recovery{"))
                 .count(),
-            3
+            networks
         );
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("sccp_keeper_poll_success{"))
                 .count(),
-            6
+            2 * networks
         );
     }
 }
