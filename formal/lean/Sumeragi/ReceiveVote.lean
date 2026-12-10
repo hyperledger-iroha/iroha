@@ -251,7 +251,7 @@ def contentValueRust := "pub fn value(&self) -> (Hash32, Hash32) { (self.block_h
 def currentRust := "fn on_current(&mut self, from: &PublicKey, msg: WireMessage) { match msg {
   WireMessage::Proposal(p) => self.on_proposal(from, p.proposal, p.availability),
   WireMessage::Vote(vote) => self.on_vote(vote), WireMessage::Qc(qc) => self.on_qc(qc, PqcVia::Wire),
-  WireMessage::Timeout(t) => self.on_timeout(*t), WireMessage::Tc(tc) => self.on_tc(*tc), _ => {} } }"
+  WireMessage::Timeout(t) => self.on_timeout(*t), WireMessage::Tc(tc) => self.on_tc(from, *tc), _ => {} } }"
 
 def onVoteRust := "pub(super) fn on_vote(&mut self, x: Vote) {
   let view = self.view;

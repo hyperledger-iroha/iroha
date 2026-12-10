@@ -9,9 +9,20 @@
 //! - `load <h> <v> <since> = <preimage>`: `preimage::load_preimage` with the same instance and
 //!   epoch: `TAG_SIG ‖ 0x07 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ be64(since)`, 109 bytes.
 //! - `since_ok <view> <since|-> = <0|1>`: a timeout or TC entry of `view` may carry
-//!   `loaded_since` (`-`: none, always well formed) only if `since ≤ view`.
+//!   `loaded_since` (`-`: none, always well formed) only within the load window,
+//!   `since ≤ view` and `view − since < 64` (`message::load_in_window`).
 //! - `covers <since> <view> <x> <a> = <0|1>`: `message::run_covers`, whether the run
-//!   `[since, view]` contains a view `y ≡ x (mod a)` (`a = 0` covers nothing).
+//!   `[since, view]` contains a view `y ≡ x (mod a)` (`a = 0` covers nothing), for every `u64`
+//!   argument without overflow.
+//! - `tc_verdict <n> <view> <entries> = ok <groups>|<CertError>`: `Verifier::verify_tc` of the
+//!   `tc` line's certificate (height 5, instance and context zero, epoch 0, no `high_pqc`) under
+//!   the committee of `n` seats, with a signature scheme that accepts every signature: the
+//!   structural refusals, in the order they are checked before any hash or pairing, and for an
+//!   accepted TC the number of pairing groups (`hq` groups plus `loaded_since` groups). An entry
+//!   with an `hq` and no `high_pqc` is refused `HighQcPresence` after the entry checks.
+//! - `vote_verdict <n> <view> <signer> <since|-> = ok <groups>|<CertError>`:
+//!   `Verifier::verify_timeout` of a `TimeoutVote` at height 5 (as in `vote`, from `signer`),
+//!   likewise; an accepted timeout pairs one message, or two when it attests.
 //! - `vote <view> <hq|-> <since|-> = <frame>`: the canonical Norito frame of a `TimeoutVote` at
 //!   height 5 from signer 2 with instance and context zero, epoch 0, a zero signature, and,
 //!   when `hq` is given, no carried `PrepareQC` frame (an encoding vector only: `hq` is read
@@ -35,8 +46,13 @@
 
 use std::fmt::Write as _;
 
+use std::cell::Cell;
+
 use iroha_sumeragi::{
-    message::{BlockHeader, TcEntry, TimeoutCert, TimeoutVote, WireMessage, run_covers},
+    crypto::{AggregationError, CertError, Crypto, Verifier},
+    message::{
+        BlockHeader, TcEntry, TimeoutCert, TimeoutVote, WireMessage, load_in_window, run_covers,
+    },
     preimage::{load_preimage, tmo_preimage},
     topology::{Topology, demoted_set},
     types::{
@@ -128,7 +144,7 @@ fn load(h: u64, v: u64, since: u64) -> String {
 }
 
 fn since_ok(view: u64, since: Option<u64>) -> String {
-    let ok = since.is_none_or(|since| since <= view);
+    let ok = since.is_none_or(|since| load_in_window(since, view));
     format!("since_ok {view} {} = {}", opt(since), u8::from(ok))
 }
 
@@ -185,6 +201,106 @@ fn tc(view: u64, entries: &[(ValidatorIndex, Option<u64>, Option<u64>)]) -> Stri
         .join(",");
     let frame = norito::encode_canonical(&cert).unwrap();
     format!("tc {view} {listed} = {}", hex(&frame))
+}
+
+/// Accepts every signature and records how many messages the last check paired.
+struct Accept(Cell<usize>);
+
+impl Crypto for Accept {
+    fn hash_chunks(&self, _chunks: &[&[u8]]) -> Hash32 {
+        Hash32::ZERO
+    }
+
+    fn verify(&self, _pk: &PublicKey, _msg: &[u8], _sig: &Signature) -> bool {
+        self.0.set(1);
+        true
+    }
+
+    fn aggregate(&self, _sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+        unreachable!("verification never aggregates")
+    }
+
+    fn verify_aggregate(
+        &self,
+        _pks: &[&PublicKey],
+        _msg: &[u8],
+        _agg: &AggregateSignature,
+    ) -> bool {
+        self.0.set(1);
+        true
+    }
+
+    fn verify_aggregate_multi(
+        &self,
+        groups: &[(Vec<&PublicKey>, Vec<u8>)],
+        _agg: &AggregateSignature,
+    ) -> bool {
+        self.0.set(groups.len());
+        true
+    }
+}
+
+fn verdict(result: Result<(), CertError>, crypto: &Accept) -> String {
+    match result {
+        Ok(()) => format!("ok {}", crypto.0.get()),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+fn tc_verdict(n: u8, view: u64, entries: &[(ValidatorIndex, Option<u64>, Option<u64>)]) -> String {
+    let cert = TimeoutCert {
+        instance: Hash32::ZERO,
+        epoch: zero_epoch(),
+        height: 5,
+        view,
+        entries: entries
+            .iter()
+            .map(|(signer, hq, since)| TcEntry {
+                signer: *signer,
+                hq: *hq,
+                loaded_since: *since,
+            })
+            .collect(),
+        agg_sig: AggregateSignature([0; 96]),
+        high_pqc: None,
+    };
+    let listed = entries
+        .iter()
+        .map(|(signer, hq, since)| format!("{signer}:{}:{}", opt(*hq), opt(*since)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let crypto = Accept(Cell::new(0));
+    let committee = committee(n);
+    let epoch = zero_epoch();
+    let verifier = Verifier::new(&crypto, &Hash32::ZERO, &epoch, &committee);
+    let result = verifier.verify_tc(&cert);
+    format!(
+        "tc_verdict {n} {view} {listed} = {}",
+        verdict(result, &crypto)
+    )
+}
+
+fn vote_verdict(n: u8, view: u64, signer: ValidatorIndex, since: Option<u64>) -> String {
+    let timeout = TimeoutVote {
+        instance: Hash32::ZERO,
+        epoch: zero_epoch(),
+        height: 5,
+        view,
+        high_pqc: None,
+        signer,
+        sig: Signature([0; 96]),
+        loaded_since: since,
+    };
+    let crypto = Accept(Cell::new(0));
+    let committee = committee(n);
+    let epoch = zero_epoch();
+    let verifier = Verifier::new(&crypto, &Hash32::ZERO, &epoch, &committee);
+    let result = verifier.verify_timeout(&timeout);
+    format!(
+        "vote_verdict {n} {view} {signer} {} = {}",
+        opt(since),
+        verdict(result, &crypto)
+    )
 }
 
 fn skipped(
@@ -288,6 +404,15 @@ fn main() {
         (7, Some(8)),
         (u64::MAX, Some(u64::MAX)),
         (u64::MAX - 1, Some(u64::MAX)),
+        // The load window: `view − 63` is the earliest start, `view − 64` is refused.
+        (63, Some(0)),
+        (64, Some(0)),
+        (64, Some(1)),
+        (100, Some(37)),
+        (100, Some(36)),
+        (u64::MAX, Some(u64::MAX - 63)),
+        (u64::MAX, Some(u64::MAX - 64)),
+        (u64::MAX, Some(0)),
     ] {
         out.push(since_ok(view, since));
     }
@@ -308,12 +433,79 @@ fn main() {
         (u64::MAX - 1, u64::MAX, u64::MAX % 1024, 1024),
         (u64::MAX - 1, u64::MAX, (u64::MAX - 2) % 1024, 1024),
         (0, u64::MAX, 1023, 1024),
+        // Periods and residues near `u64::MAX`: `since + offset` overflows and must not wrap.
+        (0, u64::MAX, u64::MAX - 1, u64::MAX),
+        (1, u64::MAX, 0, u64::MAX),
+        (2, u64::MAX, 0, u64::MAX),
+        (2, u64::MAX, 1, u64::MAX),
+        (u64::MAX - 1, u64::MAX, u64::MAX - 1, u64::MAX),
+        (u64::MAX - 1, u64::MAX, 0, u64::MAX),
+        (u64::MAX, u64::MAX, 0, u64::MAX),
+        (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        (u64::MAX - 5, u64::MAX, 3, u64::MAX),
+        (u64::MAX - 5, u64::MAX, u64::MAX - 3, u64::MAX),
+        (1 << 63, u64::MAX, 0, (1 << 63) + 1),
+        ((1 << 63) + 5, u64::MAX, 4, (1 << 63) + 1),
+        ((1 << 63) + 5, u64::MAX, 3, (1 << 63) + 1),
+        (5, 10, 0, u64::MAX),
+        (5, 10, u64::MAX - 1, u64::MAX),
+        (u64::MAX - 2, u64::MAX - 1, u64::MAX, u64::MAX - 1),
+        (3, 2, 0, u64::MAX),
     ] {
         out.push(covers(since, view, x, a));
     }
     out.push(vote(3, None));
     out.push(vote(3, Some(1)));
     out.push(vote(u64::MAX, Some(u64::MAX)));
+    // Timeout refusals before any pairing: a signer outside the committee, a run starting after
+    // the view or before the window; an attested timeout pairs two messages.
+    for (n, view, signer, since) in [
+        (4, 3, 0, None),
+        (4, 3, 3, Some(3)),
+        (4, 3, 4, None),
+        (4, 3, 4, Some(4)),
+        (4, 3, 1, Some(4)),
+        (4, 63, 1, Some(0)),
+        (4, 64, 1, Some(0)),
+        (7, 200, 6, Some(137)),
+        (7, 200, 6, Some(136)),
+        (7, u64::MAX, 6, Some(u64::MAX - 63)),
+        (7, u64::MAX, 6, Some(u64::MAX - 64)),
+        (7, u64::MAX, 7, Some(0)),
+    ] {
+        out.push(vote_verdict(n, view, signer, since));
+    }
+    // TC refusals, in the order of the checks: entry count, order, signer range, `hq` above the
+    // view, `loaded_since` outside the window, `high_pqc` presence; accepted TCs with their
+    // pairing groups, including the most load groups the window allows.
+    let none = |s: u32| (s, None, None);
+    let at = |s: u32, since: u64| (s, None, Some(since));
+    out.push(tc_verdict(4, 5, &[none(0), none(1)]));
+    out.push(tc_verdict(4, 5, &[none(0), none(1), none(2), none(3)]));
+    out.push(tc_verdict(4, 5, &[none(1), none(0), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), none(0), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), none(1), none(4)]));
+    out.push(tc_verdict(4, 5, &[none(0), (1, Some(6), None), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), at(1, 6), none(2)]));
+    out.push(tc_verdict(4, 64, &[none(0), at(1, 0), none(2)]));
+    out.push(tc_verdict(4, 64, &[at(0, 0), none(1), none(4)]));
+    out.push(tc_verdict(4, 64, &[at(0, 1), (1, Some(65), None), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), (1, Some(2), None), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), (1, Some(2), Some(7)), none(2)]));
+    out.push(tc_verdict(4, 5, &[none(0), none(1), none(2)]));
+    out.push(tc_verdict(4, 5, &[at(0, 5), at(1, 5), at(2, 0)]));
+    out.push(tc_verdict(4, 63, &[at(0, 0), at(1, 31), at(2, 63)]));
+    out.push(tc_verdict(
+        4,
+        u64::MAX,
+        &[at(0, u64::MAX - 63), at(1, u64::MAX), none(3)],
+    ));
+    // n = 100 (q = 67) at view 1000: 67 distinct starts in the window, then one before it.
+    let wide: Vec<_> = (0..67u32).map(|s| at(s, 1000 - u64::from(s))).collect();
+    out.push(tc_verdict(100, 1000, &wide));
+    let mut stale = wide.clone();
+    stale[66] = at(66, 1000 - 64);
+    out.push(tc_verdict(100, 1000, &stale));
     // TC entries.
     out.push(tc(
         3,
@@ -471,6 +663,67 @@ fn main() {
                     out.push(tc(view, &entries));
                 }
             }
+        }
+    }
+    // Large periods and views, on a separate stream so that the lines above keep their values.
+    let mut rng = Rng(seed.max(1) ^ 0x9e37_79b9_7f4a_7c15);
+    for _ in 0..count / 10 {
+        let a = match rng.below(4) {
+            0 => u64::MAX - rng.below(4),
+            1 => (1 << 63) + rng.below(4),
+            2 => rng.next(),
+            _ => rng.next() >> rng.below(64),
+        };
+        let view = u64::MAX - rng.below(1 << rng.below(64));
+        let since = view.saturating_sub(rng.below(1 << rng.below(64)));
+        let x = if rng.below(2) == 0 {
+            rng.next()
+        } else {
+            since % a.max(1)
+        };
+        out.push(covers(since, view, x, a));
+    }
+    for _ in 0..count / 20 {
+        let n = [4u8, 7, 10, 13, 31][usize::try_from(rng.below(5)).unwrap()];
+        let q = usize::from(n) - (usize::from(n) - 1) / 3;
+        let view = if rng.below(2) == 0 {
+            rng.below(300)
+        } else {
+            u64::MAX - rng.below(300)
+        };
+        if rng.below(2) == 0 {
+            let signer = u32::try_from(rng.below(u64::from(n) + 1)).unwrap();
+            let since = (rng.below(4) > 0)
+                .then(|| view.wrapping_sub(rng.below(80)).wrapping_add(rng.below(3)));
+            out.push(vote_verdict(n, view, signer, since));
+        } else {
+            let mut signers: Vec<u32> = (0..u32::from(n)).collect();
+            for i in (1..signers.len()).rev() {
+                signers.swap(
+                    i,
+                    usize::try_from(rng.below(u64::try_from(i).unwrap() + 1)).unwrap(),
+                );
+            }
+            let mut chosen: Vec<u32> = signers[..q].to_vec();
+            chosen.sort_unstable();
+            if rng.below(8) == 0 {
+                chosen.swap(0, 1);
+            }
+            if rng.below(8) == 0 {
+                chosen.pop();
+            }
+            let entries: Vec<_> = chosen
+                .iter()
+                .map(|s| {
+                    (
+                        *s,
+                        (rng.below(16) == 0).then(|| view.saturating_add(rng.below(2))),
+                        (rng.below(2) == 0)
+                            .then(|| view.wrapping_sub(rng.below(70)).wrapping_add(rng.below(2))),
+                    )
+                })
+                .collect();
+            out.push(tc_verdict(n, view, &entries));
         }
     }
     for line in out {

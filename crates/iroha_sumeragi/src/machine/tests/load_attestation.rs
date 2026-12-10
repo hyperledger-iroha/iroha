@@ -478,3 +478,82 @@ fn adv_la_signed_defect_before_the_anchor_is_not_attested() {
         );
     }
 }
+
+/// A run longer than the load window is attested from its last 64 views (§2.1, MLA8): loaded
+/// at every anchor of views 0 … 70, the timeout of view `w` attests `[max(0, w − 63), w]`.
+#[test]
+fn det_la_long_run_is_attested_within_the_window() {
+    let mut h = H::new(4, pick::set_b(0));
+    h.fire(Event::Work { pending: true });
+    assert_eq!(own_timeout(&mut h, 0).loaded_since, Some(0));
+    for view in 1..=70u64 {
+        h.enter_view(view);
+        if h.me == h.leader(view) {
+            // The leader samples at its anchor too; it builds rather than timing out here.
+            let anchor = h.core.anchor();
+            h.run_until(anchor);
+            continue;
+        }
+        let since = own_timeout(&mut h, view).loaded_since;
+        assert_eq!(since, Some(view.saturating_sub(63)), "view {view}");
+    }
+}
+
+/// §6.7: no view follows `u64::MAX`, so a TC of that view is dropped before it is verified (no
+/// pairing), and its sender is not refused for it.
+#[test]
+fn tc_of_the_last_view_is_dropped_before_verification() {
+    let mut h = H::new(4, pick::set_b(0));
+    let o = h.others(3, &[]);
+    let tc = h.tc(u64::MAX, &[(o[0], None), (o[1], None), (o[2], None)]);
+    let before = h.log.multi_groups();
+    h.deliver(o[0], WireMessage::Tc(Box::new(tc)));
+    assert_eq!(h.log.multi_groups(), before, "no pairing");
+    assert!(h.core.high_tc.is_none());
+    let tc = h.tc_q(0);
+    h.deliver(o[0], WireMessage::Tc(Box::new(tc)));
+    assert_eq!(h.core.view, 1, "the sender is not refused");
+}
+
+/// §3.4, §6.7 (MLA9): a peer whose TC fails verification, on the wire or in a `Status`, has
+/// its TCs refused unverified for one `rebroadcast_interval`; other peers' TCs are verified as
+/// before, and the refusal lapses.
+#[test]
+fn adv_la_tc_sender_failing_verification_is_refused() {
+    for via_status in [false, true] {
+        let mut h = H::new(4, pick::set_b(0));
+        let o = h.others(3, &[]);
+        let (sender, other) = (o[0], o[1]);
+        let mut forged = h.tc_q(0);
+        forged.agg_sig = crate::types::AggregateSignature([7; crate::types::SIGNATURE_LEN]);
+        let msg = if via_status {
+            WireMessage::Status(Box::new(crate::message::Status {
+                instance: I,
+                height: h.height(),
+                view: 0,
+                high_tc: Some(forged),
+                ..crate::message::Status::default()
+            }))
+        } else {
+            WireMessage::Tc(Box::new(forged))
+        };
+        let before = h.log.multi_groups();
+        h.deliver(sender, msg);
+        assert!(h.log.multi_groups() > before, "the forged TC is verified");
+        assert_eq!(h.core.view, 0, "and refused");
+        let before = h.log.multi_groups();
+        let tc = h.tc_q(0);
+        h.deliver(sender, WireMessage::Tc(Box::new(tc.clone())));
+        assert_eq!(
+            (h.core.view, h.log.multi_groups()),
+            (0, before),
+            "status: {via_status}: the sender's next TC is refused unverified"
+        );
+        h.deliver(other, WireMessage::Tc(Box::new(tc)));
+        assert_eq!(h.core.view, 1, "another peer's TC is verified");
+        h.now += h.local.rebroadcast_interval;
+        let tc = h.tc_q(1);
+        h.deliver(sender, WireMessage::Tc(Box::new(tc)));
+        assert_eq!(h.core.view, 2, "the refusal lapses");
+    }
+}

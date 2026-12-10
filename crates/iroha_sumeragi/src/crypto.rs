@@ -176,7 +176,8 @@ pub enum CertError {
     TooManySigners,
     /// TC entry indices not strictly increasing.
     UnorderedEntries,
-    /// A TC entry or timeout declares `hq > view` or `loaded_since > view`.
+    /// A TC entry or timeout declares `hq > view`, or a `loaded_since` outside
+    /// `[view − 63, view]` (the load window, §3.4).
     HqAboveView,
     /// `high_pqc` absent although some `hq` is set, or present although none is.
     HighQcPresence,
@@ -320,8 +321,10 @@ impl<'a> Verifier<'a> {
                 CertError::HqAboveView,
             )?;
             // MLA3: a load attestation starting after the timed-out view is accepted.
+            // MLA8: one starting before the load window is accepted.
             reject_if(
-                entry.loaded_since > Some(tc.view) && !cfg!(sumeragi_mutation = "MLA3"),
+                crate::message::load_outside_window(entry.loaded_since, tc.view)
+                    && !cfg!(sumeragi_mutation = "MLA3"),
                 CertError::HqAboveView,
             )?;
             groups.entry(entry.hq).or_default().push(pk);
@@ -392,8 +395,10 @@ impl<'a> Verifier<'a> {
     pub fn verify_timeout_signature(&self, timeout: &TimeoutVote) -> Result<(), CertError> {
         let pk = self.key(&timeout.instance, &timeout.epoch, timeout.signer)?;
         // MLA3: a load attestation starting after the timed-out view is accepted.
+        // MLA8: one starting before the load window is accepted.
         reject_if(
-            timeout.loaded_since > Some(timeout.view) && !cfg!(sumeragi_mutation = "MLA3"),
+            crate::message::load_outside_window(timeout.loaded_since, timeout.view)
+                && !cfg!(sumeragi_mutation = "MLA3"),
             CertError::HqAboveView,
         )?;
         if let Some(qc) = &timeout.high_pqc {
@@ -1865,12 +1870,13 @@ mod tests {
     }
 
     /// The verification work a TC demands before its aggregate is rejected (§3.4). The sender
-    /// chooses the view and, with load attestations, up to `q` distinct `loaded_since ≤ view`,
-    /// so a TC whose entries carry no `hq` (no PrepareQC needed) reaches `q + 1` message groups
-    /// (one hash to G2 and one pairing each); the same TC without attestations has one group.
-    /// A forged aggregate is rejected only after all of them.
+    /// chooses the view and each entry's `loaded_since`, so a TC whose entries carry no `hq` (no
+    /// PrepareQC needed) reaches one timeout group plus one load group per distinct `since` (one
+    /// hash to G2 and one pairing each). The load window bounds the load groups by
+    /// `LOAD_WINDOW = 64` whatever `q`: an entry attesting from before `view − 63` is refused
+    /// before any pairing, and a forged aggregate is rejected after at most 65 groups.
     #[test]
-    fn adv_la_forged_tc_reaches_q_plus_one_groups_without_a_prepare_qc() {
+    fn adv_la_forged_tc_load_groups_are_bounded_by_the_window() {
         struct Counting<'a> {
             inner: &'a dyn Crypto,
             groups: std::cell::Cell<usize>,
@@ -1905,28 +1911,74 @@ mod tests {
                 self.inner.verify_aggregate_multi(groups, agg)
             }
         }
-        let v = validators(31);
-        let q = v.committee.q();
-        assert_eq!(q, 21);
-        for (attest, expected) in [(false, 1), (true, q + 1)] {
+        const VIEW: u64 = 1_000_000;
+        let window = usize::try_from(crate::message::LOAD_WINDOW).unwrap();
+        // (n, distinct starts below the view, the verdict, the groups verified).
+        let cases: [(usize, Option<usize>, Result<(), CertError>, usize); 5] = [
+            (31, None, Ok(()), 1),
+            (31, Some(usize::MAX), Ok(()), 21 + 1),
+            (100, Some(window), Ok(()), window + 1),
+            (100, Some(usize::MAX), Err(CertError::HqAboveView), 0),
+            (100, Some(window + 1), Err(CertError::HqAboveView), 0),
+        ];
+        for (n, spread, verdict, expected) in cases {
+            let v = validators(n);
+            let q = v.committee.q();
             let entries: Vec<(ValidatorIndex, Option<Qc>, Option<u64>)> = (0..q)
                 .map(|i| {
-                    let i = ValidatorIndex::try_from(i).unwrap();
-                    (i, None, attest.then_some(u64::from(i)))
+                    let since = spread.map(|spread| VIEW - u64::try_from(i % spread).unwrap());
+                    (ValidatorIndex::try_from(i).unwrap(), None, since)
                 })
                 .collect();
-            let mut tc = v.tc_with_loads(&I, 3, 1_000_000, &entries);
+            let mut tc = v.tc_with_loads(&I, 3, VIEW, &entries);
             let counting = Counting {
                 inner: &v.crypto,
                 groups: std::cell::Cell::new(0),
             };
             let verifier =
                 Verifier::new(&counting, &I, &crate::testing::TEST_EPOCH.id, &v.committee);
-            assert_eq!(verifier.verify_tc(&tc), Ok(()));
-            assert_eq!(counting.groups.replace(0), expected, "attest: {attest}");
+            let case = format!("n {n}, spread {spread:?}");
+            assert_eq!(verifier.verify_tc(&tc), verdict, "{case}");
+            assert_eq!(counting.groups.replace(0), expected, "{case}");
             tc.agg_sig = AggregateSignature([7; SIGNATURE_LEN]);
-            assert_eq!(verifier.verify_tc(&tc), Err(CertError::BadSignature));
-            assert_eq!(counting.groups.get(), expected, "forged, attest: {attest}");
+            let forged = verifier.verify_tc(&tc);
+            assert_eq!(
+                forged,
+                verdict.and(Err(CertError::BadSignature)),
+                "forged, {case}"
+            );
+            assert_eq!(counting.groups.get(), expected, "forged, {case}");
+        }
+    }
+
+    /// A load attestation must start within the last `LOAD_WINDOW` views of its timeout (§2.1,
+    /// §3.4, MLA8): `since = view − 63` verifies, `view − 64` is refused before any pairing, in
+    /// a timeout and in a TC entry; below view 63 every start from 0 is inside the window.
+    #[test]
+    fn det_la_load_outside_the_window_is_rejected() {
+        let v = validators(4);
+        for (view, since, verdict) in [
+            (100, 37, Ok(())),
+            (100, 36, Err(CertError::HqAboveView)),
+            (100, 0, Err(CertError::HqAboveView)),
+            (63, 0, Ok(())),
+            (64, 0, Err(CertError::HqAboveView)),
+            (u64::MAX, u64::MAX - 63, Ok(())),
+            (u64::MAX, u64::MAX - 64, Err(CertError::HqAboveView)),
+        ] {
+            let t = v.timeout_with_load(1, &I, 3, view, None, Some(since));
+            assert_eq!(
+                verifier(&v).verify_timeout(&t),
+                verdict,
+                "vote {view} {since}"
+            );
+            let entries = vec![
+                (0, None, Some(view)),
+                (1, None, Some(since)),
+                (2, None, None),
+            ];
+            let tc = v.tc_with_loads(&I, 3, view, &entries);
+            assert_eq!(verifier(&v).verify_tc(&tc), verdict, "tc {view} {since}");
         }
     }
 

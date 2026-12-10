@@ -398,6 +398,8 @@ struct Peer {
     /// Highest `committed_qc` height of its processed `Status` messages.
     committed: u64,
     seen: Millis,
+    /// Its TCs are refused unverified before this time: one it sent failed verification (§3.4).
+    tc_refused_until: Option<Millis>,
 }
 
 /// Digests of certificates verified at the current height (§6.1 rule 5): an LRU of capacity

@@ -14,7 +14,9 @@
 //! - `run`: the attested run (this revision). The timeout message is unchanged and an
 //!   attesting entry adds `load_preimage(h, view, since)` under the same key, aggregated into
 //!   its signature: `min(q, view + 2)` groups by `hq` plus `min(q, view + 1)` by `since`. Worst
-//!   case: every entry attests and both are maximal.
+//!   case: every entry attests and both are maximal. This is the cost without the load window.
+//! - `run_window`: `run` with the load window of this revision (`since ≥ view − 63`, checked
+//!   before any pairing): `min(q, view + 2)` plus `min(q, view + 1, 64)` groups.
 //! - `run_f`: the attested run after GST with `f` faulty entries: the `hq` as in `old`, and
 //!   honest runs sharing one `since` while the `f` faulty entries attest `f` other values:
 //!   `min(q, view + 2)` plus `min(f + 1, view + 1)` groups.
@@ -25,7 +27,7 @@
 //! pairings). Votes are verified once on receipt; the timeout pool has no batch verification
 //! and so no fallback path.
 //!
-//! Usage: `timeout_certificate_verify_bench <n> <view> <samples>`. Every sample runs the seven
+//! Usage: `timeout_certificate_verify_bench <n> <view> <samples>`. Every sample runs the eight
 //! inputs in turn (alternating the implementations); prints one line per measurement, then the
 //! medians. CPU time is the process user + system time.
 #![allow(unsafe_code)] // getrusage only
@@ -178,6 +180,8 @@ fn main() {
     let sinces: Vec<_> = (0..capped(view.saturating_add(1)))
         .map(|s| load(view, view - s as u64))
         .collect();
+    // The load window: at most 64 distinct starts.
+    let sinces_window: Vec<_> = sinces.iter().copied().take(64).collect();
     // One honest `since` and `f` faulty ones.
     let sinces_f: Vec<_> = sinces.iter().copied().take(f + 1).collect();
     // `q` distinct messages for the bitmap encoding: the distinct `hq`, then distinct loads.
@@ -191,6 +195,7 @@ fn main() {
         Input::new("old", &keys, q, std::slice::from_ref(&hqs)),
         Input::new("bitmap", &keys, q, &[distinct]),
         Input::new("run", &keys, q, &[hqs.clone(), sinces]),
+        Input::new("run_window", &keys, q, &[hqs.clone(), sinces_window]),
         Input::new("run_f", &keys, q, &[hqs, sinces_f]),
         Input::new(
             "run_common",

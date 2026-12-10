@@ -436,6 +436,27 @@ impl TimeoutCert {
     }
 }
 
+/// The most views one load attestation covers (§2.1, §3.4): a timeout of view `w` attests a run
+/// of at most the views `w − 63 ..= w`. A TC therefore verifies at most 64 load messages, however
+/// far the sender places its view and whatever the committee size.
+pub const LOAD_WINDOW: u64 = 64;
+
+/// Whether `since` is a `loaded_since` a timeout of `view` may carry (§2.1, §3.4):
+/// `view − (LOAD_WINDOW − 1) ≤ since ≤ view`. Checked before any signature.
+pub fn load_in_window(since: u64, view: u64) -> bool {
+    // MLA8: the window is not enforced (only `since ≤ view`).
+    since <= view && (view - since < LOAD_WINDOW || cfg!(sumeragi_mutation = "MLA8"))
+}
+
+/// Whether a timeout or TC entry of `view` carries a `loaded_since` outside the load window
+/// ([`load_in_window`]); `None` (no attestation) never is.
+pub fn load_outside_window(since: Option<u64>, view: u64) -> bool {
+    match since {
+        None => false,
+        Some(since) => !load_in_window(since, view),
+    }
+}
+
 /// Whether the attested run `[since, view]` contains a view `y ≡ x (mod a)` (§2.1): the least
 /// `y ≥ since` with `y ≡ x` is `since + ((x − since) mod a)`. False for `since > view` or `a = 0`.
 /// The offset is computed without the intermediate sum `x mod a + a − since mod a`, which does

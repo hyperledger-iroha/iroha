@@ -201,6 +201,9 @@ impl Crypto for FakeCrypto {
         groups: &[(Vec<&PublicKey>, Vec<u8>)],
         agg: &AggregateSignature,
     ) -> bool {
+        if let Some(log) = &self.log {
+            log.record_multi_verification(groups.len());
+        }
         if groups.is_empty() || groups.iter().any(|(pks, _)| pks.is_empty()) {
             return false;
         }
@@ -228,6 +231,8 @@ struct LogInner {
     signatures: Vec<SignRecord>,
     signed: BTreeSet<(PublicKey, Vec<u8>)>,
     aggregates: BTreeMap<AggregateSignature, Vec<Signature>>,
+    /// Message groups of every multi-message aggregate verification (one pairing each).
+    multi_groups: usize,
 }
 
 /// Shared provenance log of every genuine signature and every aggregate formed.
@@ -260,6 +265,18 @@ impl SignLog {
     /// Record the parts of an aggregate.
     pub fn record_aggregate(&self, agg: AggregateSignature, parts: Vec<Signature>) {
         self.lock().aggregates.insert(agg, parts);
+    }
+
+    /// Record a multi-message aggregate verification of `groups` message groups.
+    pub fn record_multi_verification(&self, groups: usize) {
+        let mut inner = self.lock();
+        inner.multi_groups = inner.multi_groups.saturating_add(groups);
+    }
+
+    /// Message groups verified by a logging [`FakeCrypto`] so far: the pairings a real scheme
+    /// would have computed for certificates.
+    pub fn multi_groups(&self) -> usize {
+        self.lock().multi_groups
     }
 
     /// Every recorded signature in production order.

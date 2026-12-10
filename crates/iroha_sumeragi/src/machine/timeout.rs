@@ -244,15 +244,36 @@ impl Core {
         }
     }
 
-    /// §6.7 on a TC of the current height from the wire or a `Status`.
-    pub(super) fn on_tc(&mut self, tc: TimeoutCert) {
+    /// §6.7 on a TC of the current height from the wire or a `Status` of the authenticated peer
+    /// `from`. Everything that needs no signature check comes first: a TC of view `u64::MAX` is
+    /// dropped (no view follows it), then stale TCs, then TCs of a peer refused for an earlier
+    /// TC that failed verification (§3.4: until `rebroadcast_interval` after that failure). An
+    /// honest peer only sends TCs it verified, so the refusal never delays an honest TC; a
+    /// faulty peer is held to one verification per `rebroadcast_interval`.
+    pub(super) fn on_tc(&mut self, from: &crate::types::PublicKey, tc: TimeoutCert) {
         if self.awaiting || tc.height != self.height {
+            return;
+        }
+        // MLA9: the view `u64::MAX` drop follows the verification.
+        if tc.view == u64::MAX && !cfg!(sumeragi_mutation = "MLA9") {
             return;
         }
         if self.high_tc.as_ref().is_some_and(|x| x.view >= tc.view) {
             return;
         }
-        if tc.instance != self.instance || !self.verify_tc_cached(&tc) {
+        let now = self.now;
+        if tc.instance != self.instance
+            || self
+                .peers
+                .get(from)
+                .and_then(|peer| peer.tc_refused_until)
+                .is_some_and(|until| now < until && !cfg!(sumeragi_mutation = "MLA9"))
+        {
+            return;
+        }
+        if !self.verify_tc_cached(&tc) {
+            let until = now.saturating_add(self.local.rebroadcast_interval);
+            self.peer_entry(from).tc_refused_until = Some(until);
             return;
         }
         self.on_verified_tc(tc, false);

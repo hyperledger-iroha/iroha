@@ -220,8 +220,9 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    an unloaded sample ends the run, and an anchor the node does not reach within the view (it
    left the view earlier, entered the height later, or was down) leaves a gap the next sample
    does not bridge. A timeout of view `w` carries `loaded_since = Some(since)` exactly when the
-   run reaches `w` (`last = w`, `pacemaker::run_since`): the statement "loaded at my anchor of
-   every view `since ≤ y ≤ w` of `h`", signed as `load_preimage(h, w, since)` (§3.3) and
+   run reaches `w` (`last = w`, `pacemaker::run_since`), with `since` clamped to the *load
+   window* `since ≥ w − 63` (`message::LOAD_WINDOW = 64`, `load_in_window`): the statement
+   "loaded at my anchor of every view `since ≤ y ≤ w` of `h`", signed as `load_preimage(h, w, since)` (§3.3) and
    aggregated with the timeout's own signature into its one `sig`. For a failed view slot
    `x < a_h` (`a_h = n − |D_h|`, the rotation period, so `L(h, y) = L(h, x)` for `y ≡ x mod a_h`),
    `c(x)` = the number of TC entries whose run `[since, tc.view]` contains a view `y ≡ x
@@ -584,13 +585,15 @@ valid for the same authenticated value. The committee used is always
 
 **verify_tc(tc, C_h)**: `tc.instance == I`; `tc.epoch` equals the authenticated scheduling
 epoch/context for its height; `len(entries) == q_h`; indices strictly increasing and
-`< n_h`; every `hq ≤ tc.view` and every `loaded_since ≤ tc.view`; group all entries by `hq`
+`< n_h`; every `hq ≤ tc.view` and every `loaded_since` within the load window
+`[tc.view − 63, tc.view]` (`message::load_in_window`, §2.1; all of this before any hash or
+pairing, failure `HqAboveView`); group all entries by `hq`
 and, separately, the attesting entries by `loaded_since`, and check
 `AggVerifyMulti([(agg_pk(G), tmo_preimage(h, tc.view, hq_G))]_G ++
 [(agg_pk(S), load_preimage(h, tc.view, since_S))]_S, agg_sig)`, where an attesting signer's key
 is in one group of each kind (cost: `#groups + 1` pairings and one hash-to-curve per group; at
-most `min(q_h, tc.view + 2)` groups by `hq` and `min(q_h, tc.view + 1)` by `since`, so at most
-`2q_h`; one of each after GST with honest signers); let `m = max(hq)` over entries (None if all None): `high_pqc` MUST be `None` iff
+most `min(q_h, tc.view + 2)` groups by `hq` and `min(q_h, tc.view + 1, 64)` by `since`, so at
+most `q_h + 64`; one of each after GST with honest signers); let `m = max(hq)` over entries (None if all None): `high_pqc` MUST be `None` iff
 `m = None`, and otherwise `high_pqc.kind == Prepare`, `high_pqc.height == h`,
 `high_pqc.view == m`, `verify_qc(high_pqc, C_h)`.
 
@@ -1668,6 +1671,17 @@ On `t` (height `h`, from the wire):
   given up on `w*`, so joining can never be forced by `f` Byzantine nodes alone.
 
 On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or formed locally):
+0. From the wire or a `Status` of peer `p`, before any verification: drop it if `tc.view =
+   u64::MAX`, if `high_tc.view ≥ tc.view`, or if `p` is refused: one of `p`'s TCs failed
+   verification less than `rebroadcast_interval` ago (`Peer::tc_refused_until`). A failure
+   refuses `p` for `rebroadcast_interval`. An honest member sends only TCs it verified (its
+   `high_tc` and the TCs it forwards), so the refusal never delays an honest TC; a faulty
+   peer gets at most one verification per `rebroadcast_interval` (at most 64 load groups and
+   `min(q_h, tc.view + 2)` `hq` groups each, §3.4). The distinct `hq` values are bounded by
+   PrepareQC views a forger cannot invent (the TC's `high_pqc` must verify), the distinct
+   `since` values by the window; without the window an honest TC can carry up to
+   `min(q_h, tc.view + 1)` distinct `since` values (members whose runs started at different
+   views), and a forged one as many.
 1. Verify (§3.4) unless formed locally or cached. Failure → drop. If `tc.view = u64::MAX` → drop
    whole: no view follows it, and rules 2–3 alone would leave the lock above `view`. Only `q`
    timeouts of view `u64::MAX` can form it, which needs `2^64 − 1` view changes of the height.
@@ -4273,6 +4287,8 @@ and MS30.
 | MLA5 | `on_timeout` — a timeout differing only in its load attestation is equivocation | `det_la_attestation_is_not_equivocation`: the second timeout is dropped as a duplicate, no evidence | — (deterministic) | O-EVID |
 | MLA6 | `extend_run` — a missed anchor does not end the run | `det_la_run_needs_every_anchor`: a node that leaves view 1 before its anchor attests view 2 alone, not `[0, 2]` | — (deterministic) | O-PERF (a) |
 | MLA7 | `sample_load` — the load is read when the timeout is signed instead of at the anchor | `det_la_load_is_sampled_at_the_anchor`: work held at the anchor attests view 0; work arriving after the anchor and before the deadline attests nothing | — (deterministic) | O-PERF P4 |
+| MLA8 | `load_in_window`/`run_since` — the load window is neither enforced nor attested | `det_la_load_outside_the_window_is_rejected`: `loaded_since = view − 64` fails `HqAboveView` in a timeout and in a TC entry, `view − 63` verifies; `run_since_attests_at_most_the_load_window` and `det_la_long_run_is_attested_within_the_window`: a run of views 0 … 70 attests `[w − 63, w]`; `adv_la_forged_tc_load_groups_are_bounded_by_the_window`: a forged TC of 100 entries pairs at most 65 load groups | — (deterministic) | O-PERF (b′) |
+| MLA9 | `on_tc` — the view `u64::MAX` drop follows verification and failing senders are not refused | `tc_of_the_last_view_is_dropped_before_verification`: no pairing for TC(`u64::MAX`); `adv_la_tc_sender_failing_verification_is_refused`: after a forged TC on the wire or in a `Status`, the sender's next TC is refused unverified for `rebroadcast_interval`, another peer's TC is verified | — (deterministic) | O-PERF |
 | ML8 | `timeout_insert` — join rule deleted | `det_l8_join_f_plus_1`: `f + 1` other members' timeouts at w ≥ view → X signs a timeout at w | F11 | O-LIVE |
 | ML9 | `persist` — `high_tc` not copied | `det_l9_restart_after_tc_entry`: n=4, D silent, X alone forms TC(6), enters 7, times out, restarts → all reach 7 and commit | F13 + F11 | O-LIVE |
 | ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc`: PQC(B) locked everywhere, no CQC, whole-cluster restart → B is re-proposed and commits | F32 | O-LIVE |

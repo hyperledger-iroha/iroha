@@ -578,7 +578,7 @@ MODELS = {
     "Sumeragi.CompiledLearn": {
         "machine/votes": ("pub(super) fn on_qc(&mut self, c: Qc, via: PqcVia) {",),
         "machine/timeout": ("pub(super) fn on_timeout(&mut self, t: TimeoutVote) {",
-                            "pub(super) fn on_tc(&mut self, tc: TimeoutCert) {",
+                            "pub(super) fn on_tc(&mut self, from: &crate::types::PublicKey, tc: TimeoutCert) {",
                             "pub(super) fn on_verified_tc(&mut self, tc: TimeoutCert, justify: bool) {"),
         "machine/intake": ("fn on_current(&mut self, from: &PublicKey, msg: WireMessage) {",
                            "pub(super) fn on_status(&mut self, from: &PublicKey, s: Status) {"),

@@ -903,7 +903,14 @@ impl H {
     }
 
     pub fn timeout(&self, signer: ValidatorIndex, view: u64, qc: Option<Qc>) -> TimeoutVote {
-        self.timeout_with_load(signer, view, qc, self.load)
+        self.timeout_with_load(signer, view, qc, self.load_at(view))
+    }
+
+    /// The harness members' default attestation of a timeout of `view`: `self.load`, attested
+    /// within the load window as an honest signer does (`pacemaker::run_since`, §2.1).
+    pub fn load_at(&self, view: u64) -> Option<u64> {
+        self.load
+            .map(|since| since.max(view.saturating_sub(crate::message::LOAD_WINDOW - 1)))
     }
 
     pub fn timeout_with_load(
@@ -944,7 +951,7 @@ impl H {
     pub fn tc(&self, view: u64, entries: &[(ValidatorIndex, Option<Qc>)]) -> TimeoutCert {
         let entries: Vec<_> = entries
             .iter()
-            .map(|(signer, qc)| (*signer, qc.clone(), self.load))
+            .map(|(signer, qc)| (*signer, qc.clone(), self.load_at(view)))
             .collect();
         self.tc_with_loads(view, &entries)
     }

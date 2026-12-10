@@ -132,7 +132,7 @@ impl Core {
             WireMessage::Vote(vote) => self.on_vote(vote),
             WireMessage::Qc(qc) => self.on_qc(qc, PqcVia::Wire),
             WireMessage::Timeout(t) => self.on_timeout(*t),
-            WireMessage::Tc(tc) => self.on_tc(*tc),
+            WireMessage::Tc(tc) => self.on_tc(from, *tc),
             _ => {}
         }
     }
@@ -238,7 +238,7 @@ impl Core {
         }
         if !self.awaiting && s.height == self.height {
             if let Some(tc) = s.high_tc {
-                self.on_tc(tc);
+                self.on_tc(from, tc);
             }
             if let Some(qc) = s.high_pqc.filter(|qc| qc.height == self.height) {
                 self.on_qc(qc, PqcVia::Wire);
@@ -473,7 +473,7 @@ impl Core {
 
     /// The peer-table entry of `key`, inserting it (bounded LRU of `n + max_observers`,
     /// evicting non-members first).
-    fn peer_entry(&mut self, key: &PublicKey) -> &mut Peer {
+    pub(super) fn peer_entry(&mut self, key: &PublicKey) -> &mut Peer {
         let limit = self
             .cfg
             .committee

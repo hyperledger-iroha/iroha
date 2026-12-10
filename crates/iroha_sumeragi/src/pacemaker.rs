@@ -269,10 +269,18 @@ pub fn extend_run(
 }
 
 /// `loaded_since` of a timeout of `(height, w)` (§2.1): the start of the run when it reaches
-/// `w` at `height`, else none.
+/// `w` at `height`, else none. A run longer than [`LOAD_WINDOW`](crate::message::LOAD_WINDOW)
+/// views is attested from `w − 63`: the statement covers only its last 64 views.
 pub fn run_since(run: Option<(u64, u64, u64)>, height: u64, w: u64) -> Option<u64> {
     run.filter(|&(h, _, last)| h == height && last == w)
-        .map(|(_, since, _)| since)
+        .map(|(_, since, _)| {
+            // MLA8: the attested run is not clamped to the load window.
+            if cfg!(sumeragi_mutation = "MLA8") {
+                since
+            } else {
+                since.max(w.saturating_sub(crate::message::LOAD_WINDOW - 1))
+            }
+        })
 }
 
 /// EWMA with weight 1/8: `prev + (sample − prev) / 8`, rounded toward `prev`.
@@ -527,6 +535,23 @@ impl Pacemaker {
 mod tests {
     use super::*;
     use crate::types::{Committee, PublicKey};
+
+    /// §2.1, MLA8: a timeout attests at most the last `LOAD_WINDOW` views of its run, so a run
+    /// longer than 64 views is attested from `w − 63`; shorter runs keep their start.
+    #[test]
+    fn run_since_attests_at_most_the_load_window() {
+        for (run, w, since) in [
+            ((5, 10, 40), 40, Some(10)),
+            ((5, 0, 63), 63, Some(0)),
+            ((5, 0, 64), 64, Some(1)),
+            ((5, 0, 100), 100, Some(37)),
+            ((5, 0, u64::MAX), u64::MAX, Some(u64::MAX - 63)),
+            ((5, 0, 100), 99, None),
+        ] {
+            assert_eq!(run_since(Some(run), 5, w), since, "{run:?} at {w}");
+        }
+        assert_eq!(run_since(Some((4, 0, 3)), 5, 3), None, "another height");
+    }
 
     #[test]
     fn borrowed_height_fields_preserve_exact_chain_layout_transport_error_order() {
