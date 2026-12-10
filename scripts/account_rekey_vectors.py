@@ -22,6 +22,9 @@ Purpose
       wrong ID that the single-key branch of `R` would give, which is why `D`
       applies first.
 
+    `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes every
+    vector with the Rust codec.
+
 Inputs
     The 21 retired-layout IDs of `fixtures/account/address_vectors.json` and
     `fixtures/account/multisig_wire_v1.json`, written by the Rust codec, and
