@@ -2,6 +2,7 @@
 use std::{env, fs, path::Path};
 #[path = "support/atomic_write.rs"]
 mod fixture_io;
+use iroha_data_model::account::AccountId;
 use iroha_primitives::json::Json;
 use ivm::ProgramMetadata;
 use ivm_abi::arguments::encode_argument_record_from_json;
@@ -113,10 +114,7 @@ pub fn render_fixture() -> String {
         (
             "torii_boundary",
             object([
-                (
-                    "authority",
-                    Value::from("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-                ),
+                ("authority", Value::from(sample_authority())),
                 (
                     "contract_alias",
                     Value::from("argument-record-fixture::universal"),
@@ -193,4 +191,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     print!("{}", render_fixture());
     Ok(())
+}
+
+/// Public key of the fixture's Torii authority: the published sample key
+/// `ALICE` (`iroha_test_samples::ALICE_KEYPAIR`).
+const SAMPLE_AUTHORITY_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
+
+/// The fixture's Torii authority: the SORA-network I105 literal of the
+/// single-key account of [`SAMPLE_AUTHORITY_PUBLIC_KEY`], built from the key so
+/// that it takes the account ID layout of the build.
+fn sample_authority() -> String {
+    let key = SAMPLE_AUTHORITY_PUBLIC_KEY
+        .parse::<iroha_crypto::PublicKey>()
+        .expect("sample public key");
+    AccountId::new(key)
+        .to_i105_for_discriminant(0x02F1)
+        .expect("SORA I105 literal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The authority is the literal the fixture carried before it was built
+    /// from its key.
+    ///
+    /// TODO(account-id cutover): the literal is in the retired layout; the
+    /// pin regenerates with the fixture (section 9.1).
+    #[test]
+    fn sample_authority_is_the_retired_literal() {
+        assert_eq!(
+            sample_authority(),
+            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        );
+    }
 }
