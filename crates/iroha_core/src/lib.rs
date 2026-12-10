@@ -153,6 +153,9 @@ pub mod sns;
 /// Shared Soracloud runtime snapshot types and traits.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod soracloud_runtime;
+/// `Debug` text in committed rejections that does not depend on the compiler.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod stable_debug;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod state;
 /// Process-local, non-consensus operator diagnostics (Nexus economics, settlement, lanes, queue).

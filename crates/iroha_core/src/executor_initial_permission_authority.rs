@@ -6,7 +6,9 @@ fn invalid_initial_permission_payload(
     error: impl core::fmt::Debug,
 ) -> ValidationFail {
     ValidationFail::NotPermitted(format!(
-        "{permission:?}: Invalid permission payload ({error:?})"
+        "{permission:?}: Invalid permission payload ({error:?})",
+        permission = crate::stable_debug::Ascii(&permission),
+        error = crate::stable_debug::Ascii(&error),
     ))
 }
 fn validate_initial_permission_payload_constraints(
@@ -3338,7 +3340,8 @@ fn normalize_role_permission_for_initial_executor(
         || is_builtin_initial_permission_name(permission.name());
     if !known_permission {
         return Err(ValidationFail::NotPermitted(format!(
-            "{permission:?}: Unknown permission"
+            "{permission:?}: Unknown permission",
+            permission = crate::stable_debug::Ascii(&permission),
         )));
     }
     if permission.name() == "CanPrepareAmx" {
@@ -3361,7 +3364,9 @@ fn normalize_role_permission_for_initial_executor(
         let normalized = executor_permission::asset::CanTransferAsset::try_from(permission)
             .map_err(|err| {
                 ValidationFail::NotPermitted(format!(
-                    "{permission:?}: Invalid permission payload ({err:?})"
+                    "{permission:?}: Invalid permission payload ({err:?})",
+                    permission = crate::stable_debug::Ascii(&permission),
+                    err = crate::stable_debug::Ascii(&err),
                 ))
             })?;
         return Ok(normalized.into());
@@ -3622,5 +3627,57 @@ mod initial_amx_approval_permission_tests {
             decode_exact_amx_approval_permission(&extra),
             Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod stable_rejection_text_tests {
+    use super::*;
+
+    fn refusal(payload: &str) -> String {
+        let state = crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            1.try_into().unwrap(),
+            None,
+            None,
+            1000,
+            0,
+        ));
+        let tx = block.transaction();
+        let permission = Permission::new(
+            "CanTransferAsset".parse().unwrap(),
+            Json::from_raw_json(payload.to_owned()).expect("canonical payload"),
+        );
+        match normalize_role_permission_for_initial_executor(&tx, &permission) {
+            Err(ValidationFail::NotPermitted(text)) => text,
+            other => panic!("expected a payload refusal: {other:?}"),
+        }
+    }
+
+    /// The committed refusal of a `CanTransferAsset` payload writes every
+    /// non-ASCII character as `\u{h}`, so the six characters whose `Debug` form
+    /// differs between Rust 1.95 and 1.99.1 commit one text under both. The
+    /// Makoto peer writes the same bytes (conformance/transfer_payload).
+    #[test]
+    fn payload_refusals_write_non_ascii_characters_as_unicode_escapes() {
+        assert_eq!(
+            refusal("{\"a\":\"\u{ff9e}\u{3164}\u{7f}\",\"asset\":5}"),
+            "Permission { name: \"CanTransferAsset\", payload: Json(\"{\\\"a\\\":\\\"\\u{ff9e}\\u{3164}\\u{7f}\\\",\\\"asset\\\":5}\") }: \
+             Invalid permission payload (Deserialize(UnexpectedCharacter { found: Char('5'), byte: 23, line: 1, col: 24 }))"
+        );
+        for character in [
+            '\u{115f}', '\u{1160}', '\u{3164}', '\u{ff9e}', '\u{ff9f}', '\u{ffa0}', 'é',
+        ] {
+            let text = refusal(&format!("{{\"a\":\"{character}\"}}"));
+            assert!(text.is_ascii(), "{text}");
+            assert!(
+                text.contains(&format!("\\u{{{:x}}}", u32::from(character))),
+                "{text}"
+            );
+        }
     }
 }
