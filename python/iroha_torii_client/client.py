@@ -2049,92 +2049,12 @@ def _multisig_norito_struct(fields: Iterable[bytes]) -> bytes:
     return b"".join(_multisig_norito_field(field) for field in fields)
 
 
-def _multisig_norito_const_vec_bytes(value: bytes) -> bytes:
-    return len(value).to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(bytes((byte,))) for byte in value
-    )
-
-
-# Account curve identifier -> `Algorithm` wire tag of the `PublicKey` archive. The two
-# numberings differ (specs/account_id_commitment.md section 3.2); every assigned curve is listed.
-_MULTISIG_CURVE_ALGORITHM_TAG = {
-    1: 0,
-    4: 1,
-    3: 2,
-    5: 3,
-    2: 4,
-    10: 5,
-    11: 6,
-    12: 7,
-    13: 8,
-    14: 9,
-    15: 10,
-    16: 11,
-    17: 12,
-}
-
-
 def _multisig_account_id_archive(account_id: str) -> bytes:
     canonical = _account_id_codec.decode_canonical_i105_account_id(account_id)
-    controller_tag = canonical[1]
-    cursor = 2
-
-    def public_key_archive(curve: int, public_key: bytes) -> bytes:
-        try:
-            algorithm_tag = _MULTISIG_CURVE_ALGORITHM_TAG[curve]
-        except KeyError as exc:
-            raise RuntimeError("unsupported account controller curve") from exc
-        return _multisig_norito_const_vec_bytes(
-            bytes((algorithm_tag,)) + public_key
-        )
-
-    if controller_tag in (0, 2):
-        curve = canonical[cursor]
-        cursor += 1
-        if controller_tag == 0:
-            key_length = canonical[cursor]
-            cursor += 1
-        else:
-            key_length = int.from_bytes(canonical[cursor : cursor + 2], "big")
-            cursor += 2
-        public_key = canonical[cursor : cursor + key_length]
-        if cursor + key_length != len(canonical):
-            raise RuntimeError("invalid canonical account controller width")
-        return (0).to_bytes(4, "little") + _multisig_norito_field(
-            public_key_archive(curve, public_key)
-        )
-
-    if controller_tag != 1:
-        raise RuntimeError("unsupported account controller tag")
-    version = canonical[cursor]
-    threshold = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-    member_count = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-    cursor += 5
-    members = []
-    for _ in range(member_count):
-        curve = canonical[cursor]
-        weight = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-        key_length = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-        cursor += 5
-        public_key = canonical[cursor : cursor + key_length]
-        cursor += key_length
-        members.append(
-            _multisig_norito_struct(
-                (
-                    public_key_archive(curve, public_key),
-                    weight.to_bytes(2, "little"),
-                )
-            )
-        )
-    if cursor != len(canonical):
-        raise RuntimeError("invalid canonical multisig account width")
-    members_archive = member_count.to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(member) for member in members
-    )
-    policy = _multisig_norito_struct(
-        (bytes((version,)), threshold.to_bytes(2, "little"), members_archive)
-    )
-    return (1).to_bytes(4, "little") + _multisig_norito_field(policy)
+    try:
+        return _account_id_codec.encode_account_id_norito(canonical)
+    except _account_id_codec.AccountIdLayoutError as error:
+        raise RuntimeError(f"invalid canonical account controller: {error}") from error
 
 
 def _multisig_fee_payment_archive(intent: Mapping[str, Any]) -> bytes:
