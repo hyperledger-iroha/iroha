@@ -7885,6 +7885,7 @@ pub mod tests {
     }
     #[test]
     fn signing_policy_reads_the_authority_witness_and_keeps_its_refusal_messages() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
         let ed25519 = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
         let secp256k1 = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
         let build = |authority: AccountId| {
