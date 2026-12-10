@@ -1918,6 +1918,14 @@ impl TransactionGossiper {
             // chunk verifier still decides every verdict; a chunk whose inputs are all proven
             // skips only its batch equation. Block validation on this node then finds the
             // record for the same envelope instead of preparing it again.
+            //
+            // For each eligible input the issuer can serialize/hash the envelope and perform up
+            // to one strict individual equation before subsequent admission. Partial or invalid
+            // chunks can also pay for batch verification and first-bad search. Valid signatures
+            // on inputs never queued can occupy or evict records. Lookups and inserts can
+            // contend on shard locks and verification can contend on the pipeline pool. The
+            // 65,536-record limit applies to retained evidence. Temporary serialization and
+            // scheduling have separate costs.
             let gossip_state = &self.state;
             let issue = |position: usize| {
                 let candidate = &materialized[batch_items[position]];
