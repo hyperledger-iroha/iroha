@@ -6215,7 +6215,7 @@ pub struct Gas {
 impl Default for Gas {
     fn default() -> Self {
         Self {
-            tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_owned(),
+            tech_account_id: defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         }
