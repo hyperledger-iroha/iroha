@@ -9578,11 +9578,26 @@ fn evidence_fields_to_json<'a>(
         penalty_status,
     })
 }
+/// Telemetry label of a transaction authority's class: `single`, `multisig`
+/// or `protocol` (`specs/account_id_commitment.md` section 2.2).
+///
+/// No protocol authority passes admission, so `protocol` labels only the
+/// rejections of the cutover's class check.
+#[cfg(feature = "telemetry")]
+fn authority_class_label(authority: &AccountId) -> &'static str {
+    match authority.class() {
+        iroha_data_model::account::AccountClass::SingleKey => "single",
+        iroha_data_model::account::AccountClass::Multisig => "multisig",
+        iroha_data_model::account::AccountClass::Protocol => "protocol",
+    }
+}
 fn reject_direct_multisig_signing(
     state: &CoreState,
     tx: &SignedTransaction,
 ) -> Option<AcceptTransactionFail> {
-    tx.authority().controller().multisig_policy()?;
+    if tx.authority().class() != iroha_data_model::account::AccountClass::Multisig {
+        return None;
+    }
     if !state.has_account(tx.authority()) {
         return None;
     }
@@ -9606,6 +9621,24 @@ mod multisig_guard_tests {
         isi::CustomInstruction,
         role::{Role, RoleId},
     };
+    #[cfg(feature = "telemetry")]
+    routing_test! { sync authority_class_label_names_the_authority_class
+        let signer = super::checked_routing_fixture_keypair(
+            0xea,
+            iroha_crypto::Algorithm::Ed25519,
+            "derive authority class label fixture signer key",
+        );
+        let single = AccountId::new(signer.public_key().clone());
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(authority_class_label(&single), "single");
+        assert_eq!(authority_class_label(&multisig), "multisig");
+    }
     routing_test! { sync direct_multisig_signing_rejected_during_admission
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let signer_keypair = super::checked_routing_fixture_keypair(
@@ -9754,10 +9787,7 @@ pub fn accept_transaction_for_ingress(
             tel.inc_torii_multisig_direct_sign_reject();
             let signature_count = signed.signature_count() as u64;
             let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(signed.authority());
             tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
         });
         #[cfg(feature = "telemetry")]
@@ -9773,10 +9803,7 @@ pub fn accept_transaction_for_ingress(
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = match &tx {
         TransactionEntrypoint::External(signed) => {
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(signed.authority());
             (
                 signed.signature_count() as u64,
                 tx_limits.max_signatures().get(),
@@ -9789,10 +9816,7 @@ pub fn accept_transaction_for_ingress(
         TransactionEntrypoint::AnonymousBallot(_) => (0, 0, "anonymous_ballot"),
         TransactionEntrypoint::SealedReveal(reveal) => {
             let signed = reveal.signed_transaction();
-            let authority_label = match signed.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(signed.authority());
             (
                 signed.signature_count() as u64,
                 tx_limits.max_signatures().get(),
@@ -9912,10 +9936,7 @@ pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
             tel.inc_torii_multisig_direct_sign_reject();
             let signature_count = tx.signed().signature_count() as u64;
             let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = match tx.authority().controller() {
-                iroha_data_model::account::AccountController::Single(_) => "single",
-                iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-            };
+            let authority_label = authority_class_label(tx.authority());
             tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
         });
         #[cfg(feature = "telemetry")]
@@ -9930,10 +9951,7 @@ pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
     }
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = {
-        let authority_label = match tx.authority().controller() {
-            iroha_data_model::account::AccountController::Single(_) => "single",
-            iroha_data_model::account::AccountController::Multisig(_) => "multisig",
-        };
+        let authority_label = authority_class_label(tx.authority());
         (
             tx.signed().signature_count() as u64,
             tx_limits.max_signatures().get(),
@@ -14312,15 +14330,15 @@ fn normalize_asset_transfer_request_shape(
     } = request;
     validate_asset_transfer_time_shape(creation_time_ms, transaction_ttl_ms)?;
     let parsed_authority = exact_asset_transfer_account(&authority, "authority")?;
-    let authority_signatory = parsed_authority.try_signatory().ok_or_else(|| {
-        conversion_error(
+    let authority_algorithm = parsed_authority.single_key_algorithm().map_err(|error| match error {
+        iroha_data_model::account::AccountAlgorithmError::NotSingleKey => conversion_error(
             "authority must be a single-key Ed25519 account for detached asset transfer".to_owned(),
-        )
+        ),
+        iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_) => {
+            conversion_error(format!("authority contains an invalid public key: {error}"))
+        }
     })?;
-    if authority_signatory.try_algorithm().map_err(|error| {
-        conversion_error(format!("authority contains an invalid public key: {error}"))
-    })? != Algorithm::Ed25519
-    {
+    if authority_algorithm != Algorithm::Ed25519 {
         return Err(conversion_error(
             "authority must be a single-key Ed25519 account for detached asset transfer".to_owned(),
         ));
@@ -14668,6 +14686,43 @@ mod asset_transfer_request_tests {
             transaction_ttl_ms: 60_000,
             public_key_hex: None,
             signature_base64: None,
+        }
+    }
+    routing_test! { sync detached_transfer_refuses_authorities_other_than_single_key_ed25519
+        let chain_id = ChainId::from("asset-transfer-test");
+        let signer = fixture_keypair(0x33);
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![iroha_data_model::account::MultisigMember::new(
+                    signer.public_key().clone(),
+                    1,
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = checked_routing_fixture_keypair(
+            0x34,
+            Algorithm::Secp256k1,
+            "derive non-Ed25519 asset-transfer authority fixture key",
+        );
+        for authority in [multisig, AccountId::new(secp256k1.public_key().clone())] {
+            let mut request = fixture_request(&signer);
+            request.authority = authority.to_string();
+            let error = normalize_asset_transfer_request_shape(&chain_id, request)
+                .err()
+                .expect("only a single-key Ed25519 authority signs a detached transfer");
+            assert!(
+                matches!(
+                    &error,
+                    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                        iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+                    )) if message
+                        == "authority must be a single-key Ed25519 account for detached asset transfer"
+                ),
+                "unexpected refusal: {error:?}"
+            );
         }
     }
     fn submission_components(
@@ -18024,21 +18079,18 @@ fn validate_multisig_spec_account_binding(
     multisig_account_id: &iroha_data_model::account::AccountId,
     spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
 ) -> Result<()> {
-    let mut members = Vec::with_capacity(spec.signatories.len());
-    for (signatory, weight) in &spec.signatories {
-        let public_key = signatory.controller().single_signatory().ok_or_else(|| {
+    // TODO(account-id cutover): `MultisigSpec::account_id()` becomes infallible
+    // (`specs/account_id_commitment.md` section 7.3) and the error mapping goes.
+    let derived = spec.account_id().map_err(|error| match error {
+        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Signatory(signatory) => {
             conversion_error(format!(
                 "native multisig spec signatory `{signatory}` is not a single-key account"
             ))
-        })?;
-        members.push(
-            iroha_data_model::account::MultisigMember::new(public_key.clone(), u16::from(*weight))
-                .map_err(|error| conversion_error(error.to_string()))?,
-        );
-    }
-    let policy = iroha_data_model::account::MultisigPolicy::new(spec.quorum.get(), members)
-        .map_err(|error| conversion_error(error.to_string()))?;
-    let derived = iroha_data_model::account::AccountId::new_multisig(policy);
+        }
+        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Policy(error) => {
+            conversion_error(error.to_string())
+        }
+    })?;
     if derived != *multisig_account_id {
         return Err(conversion_error(format!(
             "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
@@ -18101,7 +18153,9 @@ fn resolve_multisig_proposal_read_account(
         let (account, spec) = resolve_multisig_account_and_spec(state, selector, resolve_authority)?;
         return Ok((account, Some(spec)));
     }
-    if selector.multisig_account_id.as_ref() != Some(&account) || account.multisig_policy().is_none() {
+    if selector.multisig_account_id.as_ref() != Some(&account)
+        || account.class() != iroha_data_model::account::AccountClass::Multisig
+    {
         return Err(multisig_not_found_error());
     }
     let storage = world.smart_contract_state();
@@ -18159,11 +18213,19 @@ fn validate_multisig_proposal_approvals(
     }
     Ok(())
 }
+/// Check a terminal proposal's approvals against the policy of the account it
+/// was proposed under, read from that account's controller record, which
+/// survives rekey (`specs/account_id_commitment.md` section 7.3).
 fn validate_historical_multisig_proposal_approvals(
+    world: &impl WorldReadOnly,
     account: &AccountId,
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Result<()> {
-    let policy = account.multisig_policy().ok_or_else(multisig_not_found_error)?;
+    let Some(iroha_data_model::account::AccountController::Multisig(policy)) =
+        world.account_controller(account)
+    else {
+        return Err(multisig_not_found_error());
+    };
     if proposal.approvals.iter().any(|approver| !policy.members().iter()
         .any(|member| AccountId::new(member.public_key().clone()) == *approver)) {
         return Err(conversion_error("historical multisig proposal approval differs from its original controller policy".into()));
@@ -18378,7 +18440,7 @@ fn load_historical_multisig_terminal_record(
     let terminal = norito::decode_from_bytes::<iroha_executor_data_model::isi::multisig::MultisigProposalTerminalState>(bytes)
         .map_err(|error| conversion_error(format!("invalid historical multisig terminal state: {error}")))?;
     validate_multisig_terminal_proposal_binding(account, hash, &terminal)?;
-    validate_historical_multisig_proposal_approvals(account, &terminal.proposal)?;
+    validate_historical_multisig_proposal_approvals(&world, account, &terminal.proposal)?;
     let status = match terminal.status {
         iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Finalized => MultisigProposalStatus::Finalized,
         iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled => MultisigProposalStatus::Canceled,
@@ -19499,7 +19561,11 @@ fn query_multisig_proposals(
         if let Some(spec) = spec {
             validate_multisig_proposal_approvals(spec, &terminal_state.proposal)?;
         } else {
-            validate_historical_multisig_proposal_approvals(multisig_account_id, &terminal_state.proposal)?;
+            validate_historical_multisig_proposal_approvals(
+                &world,
+                multisig_account_id,
+                &terminal_state.proposal,
+            )?;
         }
         if !seen_ids.insert(hash_literal.to_owned()) {
             return Err(conversion_error(format!(
@@ -21168,6 +21234,89 @@ mod multisig_selector_tests {
             multisig_account_id: None,
             multisig_account_alias: Some(alias.to_owned()),
         }
+    }
+    routing_test! { sync multisig_spec_binding_compares_the_spec_derived_account
+        let signer_one = checked_multisig_selector_account_id(0x60, "derive spec binding signer one key");
+        let signer_two = checked_multisig_selector_account_id(0x61, "derive spec binding signer two key");
+        let ttl = NonZeroU64::new(60_000).expect("ttl");
+        let spec = MultisigSpec {
+            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
+            quorum: NonZeroU16::new(2).expect("quorum"),
+            transaction_ttl_ms: ttl,
+        };
+        let account = spec.account_id().expect("the spec derives its multisig account");
+        validate_multisig_spec_account_binding(&account, &spec).expect("the spec binds its account");
+        let mismatch = validate_multisig_spec_account_binding(&signer_one, &spec)
+            .expect_err("the spec does not bind another account");
+        assert_eq!(
+            expect_conversion(mismatch),
+            format!("native multisig spec derives `{account}`, not `{signer_one}`")
+        );
+        let nested = MultisigSpec {
+            signatories: BTreeMap::from([(account.clone(), 1_u8)]),
+            quorum: NonZeroU16::new(1).expect("quorum"),
+            transaction_ttl_ms: ttl,
+        };
+        let not_single = validate_multisig_spec_account_binding(&account, &nested)
+            .expect_err("a multisig signatory has no single key");
+        assert_eq!(
+            expect_conversion(not_single),
+            format!("native multisig spec signatory `{account}` is not a single-key account")
+        );
+    }
+    routing_test! { sync historical_approvals_are_checked_against_the_recorded_policy
+        let (world, multisig_account_id, signer_one_id, signer_two_id, _, _) = multisig_test_world();
+        let view = world.view();
+        let outsider = checked_multisig_selector_account_id(0x62, "derive historical approval outsider key");
+        let instructions = vec![dm::InstructionBox::from(dm::Log::new(
+            dm::Level::INFO,
+            "historical approvals".to_owned(),
+        ))];
+        let proposal = |approvals: BTreeSet<dm::AccountId>| {
+            occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, approvals)
+        };
+        validate_historical_multisig_proposal_approvals(
+            &view,
+            &multisig_account_id,
+            &proposal(BTreeSet::from([signer_one_id.clone(), signer_two_id])),
+        )
+        .expect("member approvals match the recorded policy");
+        let foreign = validate_historical_multisig_proposal_approvals(
+            &view,
+            &multisig_account_id,
+            &proposal(BTreeSet::from([outsider])),
+        )
+        .expect_err("an approval outside the recorded policy is refused");
+        assert_eq!(
+            expect_conversion(foreign),
+            "historical multisig proposal approval differs from its original controller policy"
+        );
+        assert!(
+            validate_historical_multisig_proposal_approvals(
+                &view,
+                &signer_one_id,
+                &proposal(BTreeSet::new()),
+            )
+            .is_err(),
+            "a single-key account records no multisig policy"
+        );
+    }
+    routing_test! { sync scoped_subject_accounts_are_sorted_and_fall_back_to_the_literal
+        let (world, multisig_account_id, signer_one_id, _, _, _) = multisig_test_world();
+        let view = world.view();
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &signer_one_id),
+            vec![signer_one_id]
+        );
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &multisig_account_id),
+            vec![multisig_account_id]
+        );
+        let unregistered = checked_multisig_selector_account_id(0x63, "derive unregistered subject key");
+        assert_eq!(
+            scoped_accounts_for_subject_sorted(&view, &unregistered),
+            vec![unregistered]
+        );
     }
     fn concrete_selector(multisig_account_id: dm::AccountId) -> MultisigAccountSelectorDto {
         MultisigAccountSelectorDto {
@@ -23282,8 +23431,8 @@ None,
         assert_eq!(resolve_response.proposal, canceled_value);
     }
     routing_test! { async multisig_terminal_history_is_read_only_under_retired_controller_identity
-        let (_, old_account, old_signer, other_signer, _, _) = multisig_test_world();
-        assert!(old_account.multisig_policy().is_some());
+        let (_, old_account, old_signer, _, _, _) = multisig_test_world();
+        assert_eq!(old_account.class(), iroha_data_model::account::AccountClass::Multisig);
         let instructions = vec![dm::Log::new(dm::Level::INFO, "retired canceled quote".into()).into()];
         let hash = HashOf::new(&instructions);
         let terminal = occurrence_fixture_terminal(old_account.clone(), hash, occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, BTreeSet::from([old_signer])), iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled, 1_700_000_000_333);
@@ -23315,7 +23464,10 @@ None,
             "history must not authorize specification access or mutation");
         let unknown = AccountId::new_multisig(iroha_data_model::account::MultisigPolicy::new(1,
             vec![iroha_data_model::account::MultisigMember::new(
-                other_signer.controller().single_signatory().unwrap().clone(), 1,
+                checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key")
+                    .public_key()
+                    .clone(),
+                1,
             ).unwrap()],
         ).unwrap());
         assert!(resolve_multisig_proposal_read_account(&state, &concrete_selector(unknown), None).is_err(),
@@ -24482,8 +24634,11 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
         .await
         .expect_err("mismatched public key must be rejected");
         assert!(expect_conversion(err).contains("public_key_hex does not match signer_account_id"));
-        let (_, signer_public_key) = signer_two_id
-            .expect_single_signatory()
+        let signer_two_keypair =
+            checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key");
+        assert_eq!(signer_two_id, dm::AccountId::new(signer_two_keypair.public_key().clone()));
+        let (_, signer_public_key) = signer_two_keypair
+            .public_key()
             .try_to_bytes()
             .expect("fixture signer public key must be well-formed");
         let signer_public_key_hex = hex::encode(signer_public_key);
@@ -24637,8 +24792,8 @@ ENDPOINT_MULTISIG_PROPOSE,
         let signer_keypair =
             checked_multisig_selector_keypair(0x60, "derive quorum-two proposal signer key");
         assert_eq!(
-            signer_one_id.expect_single_signatory(),
-            signer_keypair.public_key(),
+            signer_one_id,
+            dm::AccountId::new(signer_keypair.public_key().clone()),
             "fixture signer identity must match its deterministic key",
         );
         let creation_time_ms = current_time_millis();
@@ -26200,17 +26355,17 @@ fn regulated_account_recovery_policy(
     }
     let world = state.world_view();
     for guardian in &policy.guardians {
-        let signatory = guardian
-            .account
-            .controller()
-            .single_signatory()
-            .ok_or_else(|| {
-                conversion_error(format!(
+        let algorithm = match guardian.account.single_key_algorithm() {
+            Ok(algorithm) => Some(algorithm),
+            Err(iroha_data_model::account::AccountAlgorithmError::NotSingleKey) => {
+                return Err(conversion_error(format!(
                     "regulated recovery guardian `{}` must be a single-key account",
                     guardian.account
-                ))
-            })?;
-        if signatory.algorithm() != Algorithm::Ed25519 {
+                )));
+            }
+            Err(iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_)) => None,
+        };
+        if algorithm != Some(Algorithm::Ed25519) {
             return Err(conversion_error(format!(
                 "regulated recovery guardian `{}` must use Ed25519",
                 guardian.account
@@ -26286,17 +26441,17 @@ fn recovered_company_account_id(
     }
 }
 fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthDto) -> Result<()> {
-    let signer_key = auth
-        .signer_account_id
-        .controller()
-        .single_signatory()
-        .ok_or_else(|| {
-            conversion_error(
+    let signer_algorithm = match auth.signer_account_id.single_key_algorithm() {
+        Ok(algorithm) => Some(algorithm),
+        Err(iroha_data_model::account::AccountAlgorithmError::NotSingleKey) => {
+            return Err(conversion_error(
                 "regulated recovery participation must use a personal single-key account"
                     .to_owned(),
-            )
-        })?;
-    if signer_key.algorithm() != Algorithm::Ed25519 {
+            ));
+        }
+        Err(iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_)) => None,
+    };
+    if signer_algorithm != Some(Algorithm::Ed25519) {
         return Err(conversion_error(
             "regulated recovery participation requires Ed25519".to_owned(),
         ));
@@ -26324,7 +26479,7 @@ fn validate_account_recovery_detached_signer(auth: &AccountRecoveryDetachedAuthD
                 .map_err(|error| conversion_error(format!("invalid public_key_hex: {error}")))?;
             let public_key = PublicKey::from_bytes(Algorithm::Ed25519, &public_key_bytes)
                 .map_err(|error| conversion_error(format!("invalid public_key_hex: {error}")))?;
-            if &public_key != signer_key {
+            if auth.signer_account_id.bind_signer_key(&public_key).is_err() {
                 return Err(conversion_error(
                     "public_key_hex does not match signer_account_id".to_owned(),
                 ));
@@ -27053,6 +27208,70 @@ mod account_recovery_route_tests {
             ))
             .is_err()
         );
+    }
+    #[test]
+    fn recovery_participants_must_be_single_key_ed25519_accounts() {
+        fn refusal(result: Result<()>) -> String {
+            match result {
+                Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                    iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+                ))) => message,
+                Err(other) => panic!("expected a conversion refusal, got {other:?}"),
+                Ok(()) => panic!("expected a refusal"),
+            }
+        }
+        let multisig = || {
+            AccountId::new_multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(ed25519_keypair().public_key().clone(), 1).unwrap()],
+                )
+                .unwrap(),
+            )
+        };
+        let secp256k1 = |seed: u8| {
+            single_account(
+                &KeyPair::try_from_seed(vec![seed; 32], Algorithm::Secp256k1)
+                    .expect("secp256k1 recovery fixture keypair"),
+            )
+        };
+        assert_eq!(
+            refusal(validate_account_recovery_detached_signer(&recovery_auth(
+                multisig()
+            ))),
+            "regulated recovery participation must use a personal single-key account"
+        );
+        assert_eq!(
+            refusal(validate_account_recovery_detached_signer(&recovery_auth(
+                secp256k1(0x35)
+            ))),
+            "regulated recovery participation requires Ed25519"
+        );
+        let state = test_state();
+        let policy = |guardians: [AccountId; 3]| {
+            AccountRecoveryPolicy::new(
+                guardians
+                    .into_iter()
+                    .map(|guardian| RecoveryGuardian::new(guardian, 1))
+                    .collect(),
+                2,
+                NonZeroU64::new(REGULATED_RECOVERY_TIMELOCK_MS).unwrap(),
+            )
+            .unwrap()
+        };
+        let not_single = refusal(regulated_account_recovery_policy(
+            &state,
+            &policy([multisig(), multisig(), multisig()]),
+        ));
+        assert!(
+            not_single.ends_with("must be a single-key account"),
+            "{not_single}"
+        );
+        let not_ed25519 = refusal(regulated_account_recovery_policy(
+            &state,
+            &policy([secp256k1(0x36), secp256k1(0x37), secp256k1(0x38)]),
+        ));
+        assert!(not_ed25519.ends_with("must use Ed25519"), "{not_ed25519}");
     }
     routing_test! { sync detached_recovery_signer_requires_an_exact_complete_ed25519_proof_pair
         let signer = ed25519_keypair();
@@ -34033,15 +34252,15 @@ fn tx_matches_account_history_subject(
     match tx.entrypoint() {
         TransactionEntrypoint::AnonymousBallot(_) => false,
         TransactionEntrypoint::External(signed) => {
-            signed.authority().controller() == account_id.controller()
+            signed.authority() == account_id
                 || executable_contains_account_id(signed.instructions(), account_id)
         }
         TransactionEntrypoint::SealedCommitment(commitment) => {
-            commitment.authority().controller() == account_id.controller()
+            commitment.authority() == account_id
         }
         TransactionEntrypoint::SealedReveal(reveal) => {
             let signed = reveal.signed_transaction();
-            signed.authority().controller() == account_id.controller()
+            signed.authority() == account_id
                 || executable_contains_account_id(signed.instructions(), account_id)
         }
     }
@@ -34365,7 +34584,7 @@ fn scoped_accounts_for_subject_sorted(
     if accounts.is_empty() {
         accounts.push(parsed_account.clone());
     }
-    accounts.sort_by(|left, right| left.controller().cmp(right.controller()));
+    accounts.sort();
     accounts.dedup();
     accounts
 }
@@ -48824,25 +49043,43 @@ impl AccountOnboardingPlanReceiptDto {
             signature,
         })
     }
+    /// The onboarding authority's key this receipt is verified under, or
+    /// `None` when the authority is not a single-key account
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): the receipt carries `authority_public_key`
+    /// after `signature`, and this returns that field; the verifier binds it
+    /// to `body.authority` before checking the signature. Until then the
+    /// authority ID embeds its key.
+    fn authority_public_key(&self) -> Option<&PublicKey> {
+        self.body.authority.try_signatory()
+    }
     /// Verify the canonical body hash and onboarding-authority signature.
     #[must_use]
     pub fn verify(&self) -> bool {
         self.plan_hash == self.body.canonical_hash()
-            && account_onboarding_receipt_signature_is_valid(
-                &self.body.authority,
-                &self.signature,
-                &self.plan_hash,
-            )
+            && self.authority_public_key().is_some_and(|authority_key| {
+                account_onboarding_receipt_signature_is_valid(
+                    &self.body.authority,
+                    authority_key,
+                    &self.signature,
+                    &self.plan_hash,
+                )
+            })
     }
 }
+/// Whether `signature` over `plan_hash` is the onboarding authority's: the key
+/// binds `authority` (`AccountId::new(authority_key) == authority`) and the
+/// signature verifies under it.
 fn account_onboarding_receipt_signature_is_valid(
     authority: &AccountId,
+    authority_key: &PublicKey,
     signature: &Signature,
     plan_hash: &Hash,
 ) -> bool {
     authority
-        .try_signatory()
-        .is_some_and(|signatory| signature.verify(signatory, plan_hash.as_ref()).is_ok())
+        .bind_signer_key(authority_key)
+        .is_ok_and(|authority_key| signature.verify(authority_key, plan_hash.as_ref()).is_ok())
 }
 /// Public operation identity bound into every server-prepared transaction.
 #[derive(norito::NoritoSchema)]
@@ -49277,7 +49514,47 @@ mod sponsored_onboarding_dto_tests {
         let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
         let authority = AccountId::new_multisig(policy);
         assert!(!account_onboarding_receipt_signature_is_valid(
-            &authority, &signature, &plan_hash,
+            &authority,
+            signer.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+    }
+    #[test]
+    fn onboarding_receipt_signature_requires_the_authority_key() {
+        let signer = checked_routing_fixture_keypair(
+            0xaa,
+            Algorithm::Ed25519,
+            "derive onboarding receipt authority fixture key",
+        );
+        let foreign = checked_routing_fixture_keypair(
+            0xab,
+            Algorithm::Ed25519,
+            "derive onboarding receipt foreign fixture key",
+        );
+        let plan_hash = Hash::new(b"onboarding receipt authority key binding");
+        let signature = Signature::try_new(signer.private_key(), plan_hash.as_ref())
+            .expect("sign onboarding receipt fixture");
+        let authority = AccountId::new(signer.public_key().clone());
+        assert!(account_onboarding_receipt_signature_is_valid(
+            &authority,
+            signer.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+        assert!(!account_onboarding_receipt_signature_is_valid(
+            &authority,
+            foreign.public_key(),
+            &signature,
+            &plan_hash,
+        ));
+        let foreign_signature = Signature::try_new(foreign.private_key(), plan_hash.as_ref())
+            .expect("sign foreign onboarding receipt fixture");
+        assert!(!account_onboarding_receipt_signature_is_valid(
+            &authority,
+            signer.public_key(),
+            &foreign_signature,
+            &plan_hash,
         ));
     }
 }
@@ -49628,17 +49905,67 @@ fn sign_prepared_transaction_payload(
     })
 }
 
+/// Whether `signature` is the server authority's signature over the prepared
+/// payload: `authority_key`, the key Torii signs with, binds `authority`
+/// (`AccountId::new(authority_key) == authority`) and the signature verifies
+/// under it.
 fn prepared_transaction_payload_signature_is_valid(
     payload: &impl PreparedSignatureTranscriptV1,
     signature: &Signature,
     authority: &AccountId,
+    authority_key: &PublicKey,
 ) -> bool {
     let Ok(hash) = prepared_transaction_payload_hash(payload) else {
         return false;
     };
     authority
-        .try_signatory()
-        .is_some_and(|key| signature.verify(key, hash.as_ref()).is_ok())
+        .bind_signer_key(authority_key)
+        .is_ok_and(|key| signature.verify(key, hash.as_ref()).is_ok())
+}
+#[cfg(test)]
+mod prepared_payload_signature_tests {
+    use super::*;
+    struct FixedTranscript(&'static [u8]);
+    impl PreparedSignatureTranscriptV1 for FixedTranscript {
+        fn signature_transcript(&self) -> Result<Vec<u8>> {
+            Ok(self.0.to_vec())
+        }
+    }
+    #[test]
+    fn prepared_payload_signature_requires_the_bound_server_key() {
+        let server = checked_routing_fixture_keypair(
+            0xac,
+            Algorithm::Ed25519,
+            "derive prepared payload server fixture key",
+        );
+        let foreign = checked_routing_fixture_keypair(
+            0xad,
+            Algorithm::Ed25519,
+            "derive prepared payload foreign fixture key",
+        );
+        let payload = FixedTranscript(b"prepared payload server key binding");
+        let signature = sign_prepared_transaction_payload(&payload, server.private_key())
+            .expect("sign prepared payload fixture");
+        let authority = AccountId::new(server.public_key().clone());
+        assert!(prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &authority,
+            server.public_key(),
+        ));
+        assert!(!prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &authority,
+            foreign.public_key(),
+        ));
+        assert!(!prepared_transaction_payload_signature_is_valid(
+            &payload,
+            &signature,
+            &AccountId::new(foreign.public_key().clone()),
+            server.public_key(),
+        ));
+    }
 }
 
 fn prepared_transaction_invalid(message: impl Into<String>) -> Error {
@@ -51874,6 +52201,7 @@ pub async fn handle_v1_accounts_onboard_submit_prepared(
             &AccountOnboardingPreparedSignaturePayloadV1::from(&prepared),
             &prepared.server_signature,
             &signer.authority,
+            &signer.public_key,
         )
     {
         return Err(prepared_transaction_invalid(
@@ -52302,6 +52630,7 @@ pub async fn handle_v1_accounts_faucet_submit_prepared(
             &AccountFaucetPreparedSignaturePayloadV1::from(&prepared),
             &prepared.server_signature,
             &faucet.authority,
+            faucet.signer.public_key(),
         )
     {
         return Err(prepared_transaction_invalid(

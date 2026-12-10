@@ -13407,25 +13407,93 @@ fn ensure_orderbook_signature_matches_authority(
             "SoraFS orderbook payload signer must use Ed25519",
         ));
     }
-    let public_key = authority.try_signatory().ok_or_else(|| {
-        json_error(
+    // The payload carries its signer's key: it signs for the authority when
+    // `AccountId::new(key) == authority` (`specs/account_id_commitment.md`
+    // section 6.2).
+    let signer = iroha_data_model::account::AuthorityWitnessRef::Single {
+        algorithm: Algorithm::Ed25519,
+        key: &signature.public_key,
+    };
+    match authority.bind_signer_witness(signer) {
+        Ok(_) => Ok(()),
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => Err(json_error(
             StatusCode::FORBIDDEN,
             "SoraFS V1 orderbook payloads require a single-signatory authority",
-        )
-    })?;
-    let (algorithm, bytes) = public_key.try_to_bytes().map_err(|_| {
-        json_error(
-            StatusCode::FORBIDDEN,
-            "SoraFS orderbook transaction authority has an invalid public key",
-        )
-    })?;
-    if algorithm == Algorithm::Ed25519 && bytes == signature.public_key.as_slice() {
-        Ok(())
-    } else {
-        Err(json_error(
+        )),
+        Err(
+            iroha_data_model::account::SignerKeyError::MalformedKey
+            | iroha_data_model::account::SignerKeyError::KeyMismatch,
+        ) => Err(json_error(
             StatusCode::FORBIDDEN,
             "SoraFS orderbook payload signer does not match transaction authority",
-        ))
+        )),
+    }
+}
+#[cfg(test)]
+mod orderbook_signature_authority_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use iroha_crypto::KeyPair;
+    fn refusal_message(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let body: Value = runtime.block_on(async {
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect response body");
+            norito::json::from_slice(&bytes).expect("decode response json")
+        });
+        (
+            status,
+            body["error"].as_str().expect("error message").to_owned(),
+        )
+    }
+    #[test]
+    fn orderbook_payload_signer_must_be_the_authority_key() {
+        let signer = KeyPair::try_from_seed(vec![0x63; 32], Algorithm::Ed25519)
+            .expect("orderbook authority fixture key");
+        let foreign = KeyPair::try_from_seed(vec![0x64; 32], Algorithm::Ed25519)
+            .expect("orderbook foreign fixture key");
+        let signature = OrderbookSignatureV1 {
+            algorithm: sorafs_manifest::provider_advert::SignatureAlgorithm::Ed25519,
+            public_key: signer.public_key().to_bytes().1.to_vec(),
+            signature: vec![1; 64],
+        };
+        let authority = AccountId::new(signer.public_key().clone());
+        assert!(ensure_orderbook_signature_matches_authority(&authority, &signature).is_ok());
+        let mismatch = ensure_orderbook_signature_matches_authority(
+            &AccountId::new(foreign.public_key().clone()),
+            &signature,
+        )
+        .err()
+        .expect("a foreign authority is refused");
+        assert_eq!(
+            refusal_message(mismatch),
+            (
+                StatusCode::FORBIDDEN,
+                "SoraFS orderbook payload signer does not match transaction authority".to_owned()
+            )
+        );
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let not_single = ensure_orderbook_signature_matches_authority(&multisig, &signature)
+            .err()
+            .expect("a multisig authority is refused");
+        assert_eq!(
+            refusal_message(not_single),
+            (
+                StatusCode::FORBIDDEN,
+                "SoraFS V1 orderbook payloads require a single-signatory authority".to_owned()
+            )
+        );
     }
 }
 fn orderbook_finalized_query_error_response(error: &QueryExecutionFail) -> Response {

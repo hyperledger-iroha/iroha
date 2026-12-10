@@ -311,6 +311,7 @@ mod preauth_connection_lifetime_tests {
             .expect("deterministic onboarding test key");
         state.account_onboarding = Some(AccountOnboardingSigner {
             authority: AccountId::new(key_pair.public_key().clone()),
+            public_key: key_pair.public_key().clone(),
             private_key: ExposedPrivateKey(key_pair.private_key().clone()),
             api_token_hashes_by_domain: BTreeMap::from([
                 (

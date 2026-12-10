@@ -1632,6 +1632,11 @@ impl Bus {
                             return;
                         }
                     };
+                    // TODO(account-id cutover): the signed `Approve` frame carries
+                    // `account_public_key` after `account_id`
+                    // (`specs/account_id_commitment.md` section 6.4), bound with
+                    // `AccountId::bind_signer_key` before the wallet signature is
+                    // verified. Until then the ID embeds its key.
                     let Some(signatory) = account.try_signatory() else {
                         drop(approved);
                         warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for a multisig account without a typed intent");

@@ -553,7 +553,9 @@ mod tests {
             .view()
             .world()
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| {
+                account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            })
             .unwrap()
             .id()
             .clone();

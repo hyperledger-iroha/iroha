@@ -553,12 +553,15 @@ fn signature_matches_account(account: &AccountId, signature: &OrderbookSignature
     if signature.algorithm != sorafs_manifest::provider_advert::SignatureAlgorithm::Ed25519 {
         return false;
     }
+    // The signature carries its signer's key, which signs for `account` when
+    // `AccountId::new(key) == account` (`specs/account_id_commitment.md`
+    // section 6.2).
     account
-        .try_signatory()
-        .and_then(|public_key| public_key.try_to_bytes().ok())
-        .is_some_and(|(algorithm, bytes)| {
-            algorithm == Algorithm::Ed25519 && bytes == signature.public_key.as_slice()
+        .bind_signer_witness(iroha_data_model::account::AuthorityWitnessRef::Single {
+            algorithm: Algorithm::Ed25519,
+            key: &signature.public_key,
         })
+        .is_ok()
 }
 fn envelope_is_coherent(
     delivery: &OrderbookTransactionPendingV1,
@@ -751,6 +754,41 @@ mod tests {
         OrderbookTransactionForwarderPolicyV1,
     };
     use tempfile::TempDir;
+    #[test]
+    fn signature_matches_only_the_single_key_account_of_its_key() {
+        let signer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+            .expect("orderbook signer fixture key");
+        let foreign = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519)
+            .expect("orderbook foreign fixture key");
+        let (_, key) = signer.public_key().to_bytes();
+        let signature = OrderbookSignatureV1 {
+            algorithm: SignatureAlgorithm::Ed25519,
+            public_key: key.to_vec(),
+            signature: vec![1; 64],
+        };
+        let account = AccountId::new(signer.public_key().clone());
+        assert!(signature_matches_account(&account, &signature));
+        assert!(!signature_matches_account(
+            &AccountId::new(foreign.public_key().clone()),
+            &signature
+        ));
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        assert!(!signature_matches_account(&multisig, &signature));
+        let truncated = OrderbookSignatureV1 {
+            public_key: key[..31].to_vec(),
+            ..signature.clone()
+        };
+        assert!(!signature_matches_account(&account, &truncated));
+    }
     fn foreign_network_id() -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([0xF1; 32]),

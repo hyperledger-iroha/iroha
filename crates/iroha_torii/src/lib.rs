@@ -35061,6 +35061,8 @@ impl FeePolicy {
 #[derive(Clone)]
 struct AccountOnboardingSigner {
     authority: AccountId,
+    /// Public key of `private_key`; the configuration binds it to `authority`.
+    public_key: PublicKey,
     private_key: ExposedPrivateKey,
     api_token_hashes_by_domain: BTreeMap<DomainId, Vec<[u8; 32]>>,
     api_token_hashes_by_dataspace: BTreeMap<Name, Vec<[u8; 32]>>,
@@ -41457,6 +41459,7 @@ ingress,
             }
             let signer = AccountOnboardingSigner {
                 authority: cfg.authority.clone(),
+                public_key: cfg.signer.public_key().clone(),
                 private_key: ExposedPrivateKey(cfg.signer.private_key().clone()),
                 api_token_hashes_by_domain,
                 api_token_hashes_by_dataspace,

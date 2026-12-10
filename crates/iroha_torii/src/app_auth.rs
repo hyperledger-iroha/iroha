@@ -1665,6 +1665,13 @@ fn verify_account_signature(
             .map(|key| (key, true))
             .map_err(|_| canonical_request_capacity_error());
     }
+    // TODO(account-id cutover): the key comes from the required
+    // `X-Iroha-Public-Key` header (`specs/account_id_commitment.md` section
+    // 6.3), decoded for the ID's clear curve and bound with
+    // `AccountId::bind_signer_key` before the signature is checked; the class
+    // decides the branch, and a protocol account is refused. Torii never
+    // derives a key from an ID or reads the controller record to
+    // authenticate. Until then the ID embeds its controller.
     match account_entry.id.controller() {
         AccountController::Single(pk) => {
             let signature =
@@ -1727,6 +1734,12 @@ fn verify_multisig_witness_authorization(
                 .to_owned(),
         )));
     }
+    // TODO(account-id cutover): the policy comes from the witness, whose
+    // `CanonicalRequestWitnessV1` gains `policy: MultisigPolicy` and
+    // `{member: u16, signature}` entries (`specs/account_id_commitment.md`
+    // section 6.3), bound with `AccountId::bind_signer_policy` before any
+    // signature is checked; the class decides the branch. Until then the ID
+    // embeds its controller.
     match account_entry.id.controller() {
         AccountController::Single(_) => Err(crate::Error::Query(ValidationFail::NotPermitted(
             "single-signature accounts must use X-Iroha-Signature".to_owned(),
@@ -2325,6 +2338,11 @@ pub fn verify_fee_quote_canonical_request(
             Ok(account) => account,
             Err(_) => return Err(normal_error),
         };
+        // TODO(account-id cutover): an unregistered authority presents its key
+        // in the required `X-Iroha-Public-Key` header
+        // (`specs/account_id_commitment.md` section 6.3), bound with
+        // `AccountId::bind_signer_key`; the class refuses multisig and protocol
+        // authorities. Until then the ID embeds its key.
         let signer = match account.controller() {
             AccountController::Single(signer) => signer
                 .try_clone_for_admission()

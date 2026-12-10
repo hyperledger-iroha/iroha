@@ -2877,6 +2877,30 @@ fn validate_request(
     }
     Ok(())
 }
+/// Whether `signer` is a member of `account`'s controller: the key of a
+/// single-key account (`AccountId::new(signer) == account`) or a member of a
+/// multisig account's policy. A protocol account has no controller.
+fn is_controller_member(account: &AccountId, signer: &iroha_crypto::PublicKey) -> bool {
+    match account.class() {
+        iroha_data_model::account::AccountClass::SingleKey => {
+            account.bind_signer_key(signer).is_ok()
+        }
+        // TODO(account-id cutover): the ID no longer embeds the policy. Section
+        // 6.3 of `specs/account_id_commitment.md` has canonical auth hand the
+        // verified controller to handlers, but an owner authenticated by its
+        // off-chain signing key presents no controller, so the policy source
+        // for that case must be settled before the cutover.
+        iroha_data_model::account::AccountClass::Multisig => {
+            account.multisig_policy().is_some_and(|policy| {
+                policy
+                    .members()
+                    .iter()
+                    .any(|member| member.public_key() == signer)
+            })
+        }
+        iroha_data_model::account::AccountClass::Protocol => false,
+    }
+}
 fn authenticate_da_ingest_request(
     request: &DaIngestRequest,
     principal: &crate::app_auth::VerifiedCanonicalRequest,
@@ -2898,14 +2922,6 @@ fn authenticate_da_ingest_request(
     // signing key authenticated this request with that key, which is never a controller member
     // and never signs a DA authorization, so its witness is the request's own controller
     // signatures instead of the authenticated signers.
-    let controller_members: Vec<&iroha_crypto::PublicKey> = match principal.account.controller() {
-        iroha_data_model::account::AccountController::Single(signatory) => vec![signatory],
-        iroha_data_model::account::AccountController::Multisig(policy) => policy
-            .members()
-            .iter()
-            .map(|member| member.public_key())
-            .collect(),
-    };
     let signing_key_principal = principal.offchain_signing_key;
     let mut account_witness: Vec<&iroha_crypto::PublicKey> = if signing_key_principal {
         request
@@ -2916,15 +2932,17 @@ fn authenticate_da_ingest_request(
     } else {
         principal.verified_signers.iter().collect()
     };
-    let authorized_signers = if signing_key_principal {
-        &controller_members
-    } else {
-        &account_witness
+    let signer_is_authorized = |signer: &iroha_crypto::PublicKey| {
+        if signing_key_principal {
+            is_controller_member(&principal.account, signer)
+        } else {
+            account_witness.contains(&signer)
+        }
     };
     if request
         .signatures
         .iter()
-        .any(|witness| !authorized_signers.contains(&&witness.signer))
+        .any(|witness| !signer_is_authorized(&witness.signer))
     {
         return Err((
             StatusCode::FORBIDDEN,

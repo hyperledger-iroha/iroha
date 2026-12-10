@@ -145,3 +145,23 @@ fn a_signing_key_principal_cannot_carry_signatures_outside_its_controller() {
         "DA ingest authorization includes a signer outside the authenticated account witness"
     );
 }
+#[test]
+fn controller_membership_follows_the_account_class() {
+    let member = checked_fixture_ed25519_keypair(0x52);
+    let outsider = checked_fixture_ed25519_keypair(0x53);
+    let single = AccountId::new(member.public_key().clone());
+    assert!(is_controller_member(&single, member.public_key()));
+    assert!(!is_controller_member(&single, outsider.public_key()));
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(member.public_key().clone(), 1)
+                    .expect("multisig member"),
+            ],
+        )
+        .expect("multisig policy"),
+    );
+    assert!(is_controller_member(&multisig, member.public_key()));
+    assert!(!is_controller_member(&multisig, outsider.public_key()));
+}

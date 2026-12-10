@@ -178,9 +178,8 @@ mod tests {
     fn prune_authority_fixture_uses_checked_ed25519_key_generation() {
         let account = checked_prune_authority_fixture();
         let algorithm = account
-            .expect_single_signatory()
-            .try_algorithm()
-            .expect("fixture proof-prune authority public key has a valid algorithm");
+            .single_key_algorithm()
+            .expect("fixture proof-prune authority is a single-key account");
         assert_eq!(algorithm, Algorithm::Ed25519);
     }
     fn pruned_event(backend: &str) -> EventBox {

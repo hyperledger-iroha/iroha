@@ -421,9 +421,8 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
         .expect("verify contract artifact");
     let key_pair =
         KeyPair::from_private_key(private_key.0.clone()).expect("derive local deployment key pair");
-    assert_eq!(
-        key_pair.public_key(),
-        authority.expect_single_signatory(),
+    assert!(
+        authority.bind_signer_key(key_pair.public_key()).is_ok(),
         "local deployment key must match authority"
     );
     let hajimari_entrypoint = verified
@@ -1672,8 +1671,8 @@ mod tests {
     fn shared_random_fixture_helpers_emit_default_keys() {
         let creds = super::random_authority();
         assert_eq!(
-            creds.account.expect_single_signatory().algorithm(),
-            iroha_crypto::Algorithm::default()
+            creds.account.single_key_algorithm(),
+            Ok(iroha_crypto::Algorithm::default())
         );
         let cfg = super::mk_minimal_root_cfg();
         assert_eq!(
