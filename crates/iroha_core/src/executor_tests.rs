@@ -4297,14 +4297,15 @@ fn initial_executor_validator_lifecycle_requires_owner_without_peer_management()
     use iroha_data_model::isi::staking::{
         ActivatePublicLaneValidator, ExitPublicLaneValidator, RegisterPublicLaneValidator,
     };
-    let authority = checked_account_id();
+    let authority_key = checked_keypair();
+    let authority = AccountId::new(authority_key.public_key().clone());
     let intruder = checked_account_id();
     let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
     let state = state_after_genesis(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 1, 0));
     let stx = block.transaction();
     let lane = iroha_model_base::topology::LaneId::SINGLE;
-    let peer = iroha_model_base::peer::PeerId::new(authority.expect_single_signatory().clone());
+    let peer = iroha_model_base::peer::PeerId::new(authority_key.public_key().clone());
     let stake_asset = AssetDefinitionId::derive_from_components(
         DomainId::try_new("staking", "universal").unwrap(),
         "stake".parse().unwrap(),
@@ -4365,7 +4366,8 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         PublicLaneMonetaryScopeV1, PublicLaneMonetaryUnbondV1, PublicLaneRewardClaimPlanV1,
         PublicLaneUnbonding, public_lane_unbonding_commitment,
     };
-    let validator = checked_account_id();
+    let validator_key = checked_keypair();
+    let validator = AccountId::new(validator_key.public_key().clone());
     let staker = checked_account_id();
     let rebind_key = checked_keypair();
     let peer = iroha_model_base::peer::PeerId::new(rebind_key.public_key().clone());
@@ -4375,7 +4377,7 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         validator.clone(),
         peer.clone(),
         1,
-        iroha_model_base::peer::PeerId::new(validator.expect_single_signatory().clone()),
+        iroha_model_base::peer::PeerId::new(validator_key.public_key().clone()),
     );
     let request_id = Hash::prehashed([0xA5; Hash::LENGTH]);
     // This test checks dispatch and self-authority, while Core separately

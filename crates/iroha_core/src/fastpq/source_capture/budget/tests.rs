@@ -30,7 +30,7 @@ use iroha_primitives::{
     bigint::BigInt,
     numeric::{Numeric, Quantity},
 };
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 
 fn limits() -> FastpqSourceStatementBuildLimits {
     FastpqSourceStatementBuildLimits {
@@ -584,9 +584,8 @@ fn multisig_full_key_lengths_are_measured_without_fixed_account_size_assumptions
     let policy = MultisigPolicy::new(
         1,
         vec![
-            MultisigMember::new(ALICE_ID.controller().expect_single_signatory().clone(), 1)
-                .unwrap(),
-            MultisigMember::new(BOB_ID.controller().expect_single_signatory().clone(), 1).unwrap(),
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
         ],
     )
     .unwrap();
