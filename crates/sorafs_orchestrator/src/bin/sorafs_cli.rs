@@ -14822,13 +14822,21 @@ fn load_reputation_request_auth(
     let key_pair = KeyPair::from_private_key(private_key).map_err(|_| {
         format!("failed to derive the reputation authentication key for `{context}`")
     })?;
-    let signatory = account.try_signatory().ok_or_else(|| {
-        format!("`--auth-account` must identify a single-key account for `{context}`")
-    })?;
-    if signatory != key_pair.public_key() {
-        return Err(format!(
-            "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
-        ));
+    // The private key must be the single key of the account
+    // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+    // section 6.2).
+    match account.bind_signer_key(key_pair.public_key()) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(format!(
+                "`--auth-account` must identify a single-key account for `{context}`"
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
+            ));
+        }
     }
     let account_header_value = account
         .to_canonical_hex()
@@ -14863,7 +14871,7 @@ fn parse_reputation_auth_account(raw: &str, context: &str) -> Result<AccountId, 
     let account = address
         .to_account_id()
         .map_err(|_| format!("failed to decode `--auth-account` for `{context}`"))?;
-    if account.try_signatory().is_none() {
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Err(format!(
             "`--auth-account` must identify a single-key account for `{context}`"
         ));
@@ -20423,6 +20431,24 @@ mod tests {
         ])
         .expect_err("account aliases are retired");
         assert!(error.contains("exact canonical I105 literal"));
+    }
+    #[test]
+    fn reputation_auth_account_must_be_single_key() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key = fixture_keypair(0x44);
+        let member = MultisigMember::new(key.public_key().clone(), 1).expect("multisig member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        let literal = multisig
+            .to_i105_for_discriminant(753)
+            .expect("multisig literal");
+        let error = parse_reputation_auth_account(&literal, "test reputation request")
+            .err()
+            .expect("a multisig account must fail");
+        assert_eq!(
+            error,
+            "`--auth-account` must identify a single-key account for `test reputation request`"
+        );
     }
     #[test]
     fn reputation_auth_private_key_must_match_the_account() {
