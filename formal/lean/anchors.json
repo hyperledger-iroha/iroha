@@ -2474,7 +2474,7 @@
   "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementProtocolClosureDrainV1": "699b3eab84629142b8bbb368c9cb0473374ab49f1fcb5aa74c01d8ab28540cfc",
   "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementValidityLimitsV1": "4d0d9d14e1f20545297e7e92522b46c2e0c504691f77a9e3581d928154ed119a",
   "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_admission(": "19e40a19d7ae532a038f524b47136d569bf394c031ebb9e365cdb185f7aff41a",
-  "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_drain_v1(": "2dff5de22277d710ee919fc6e7db0ffc20e71bc5afb21c22b4e23ccd6fd339ce",
+  "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_drain_v1(": "f605dfa699cfbbd6c012892a478fe3c3ce522871df692240f61f9857a635f2d2",
   "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_sponsor_v1(": "eba011216d9e54611986b25e90a1468b613bd9b4629a990b4328d5cf9bd1a7c8",
   "crates/iroha_data_model/src/privacy/protocol.rs::impl PrivacyProofManagedPoolBootstrapV1 {": "28a4452e64b1358f14aa3eba58503048d7c87560008674442d8c7f923bc54c68",
   "crates/iroha_data_model/src/privacy/protocol.rs::impl PrivacyRuntimePgcAccountBootstrapV1": "418d6e133e9b178e196706c74fb7812a23e3adb412af23e6abe12dba150eb000",
