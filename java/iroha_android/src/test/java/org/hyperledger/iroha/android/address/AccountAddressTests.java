@@ -32,6 +32,8 @@ public final class AccountAddressTests {
       "3B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29";
   private static final String VALID_ED25519_PUBLIC_KEY_LITERAL =
       "ed0120" + VALID_ED25519_PUBLIC_KEY_HEX;
+  /** Embedded-controller secp256k1 header: single key, tag 0, curve 0x04, key length 33. */
+  private static final byte[] I105_SECP256K1_PREFIX = {0x02, 0x00, 0x04, 0x21};
 
   private AccountAddressTests() {}
 
@@ -43,6 +45,9 @@ public final class AccountAddressTests {
     mixedI105LiteralRoundTrip();
     selectorPrefixedCanonicalBytesAreRejected();
     i105PrefixMismatchThrows();
+    i105NumericSentinelMayRunIntoADigitPayload();
+    i105LiteralWithTwoChecksumReadingsKeepsTheOneThatParses();
+    i105NonCanonicalNumericSentinelsAreRefused();
     i105RejectsFullwidthSentinel();
     i105RejectsNonCanonicalFullwidthKana();
     i105RejectsInvalidCharacters();
@@ -619,6 +624,105 @@ public final class AccountAddressTests {
       threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX;
     }
     assert threw : "expected prefix mismatch to throw";
+  }
+
+  /**
+   * The I105 payload alphabet starts with the digits 1 to 9, so {@code n52…} may be chain 5 with a
+   * payload that starts with {@code 2}. Rust ({@code account/address/decode.rs}) tries every
+   * canonical reading of one to five sentinel digits and keeps the one that decodes to an address
+   * spelling the literal; a greedy reading of all leading digits picks the wrong chain.
+   */
+  private static void i105NumericSentinelMayRunIntoADigitPayload() throws Exception {
+    final AccountAddress address =
+        AccountAddress.fromAccount(commitmentVectorPublicKey("V2"), "secp256k1");
+    final byte[] canonical = address.canonicalBytes();
+    assert Arrays.equals(Arrays.copyOf(canonical, 4), I105_SECP256K1_PREFIX)
+        : "secp256k1 single-key header mismatch";
+    for (final int discriminant : new int[] {5, 42, 421, 4242}) {
+      final String literal = address.toI105(discriminant);
+      final String sentinel = "n" + discriminant;
+      assert literal.startsWith(sentinel) : literal;
+      final char first = literal.charAt(sentinel.length());
+      assert first >= '1' && first <= '9' : "the payload must start with a digit symbol: " + literal;
+
+      assert Arrays.equals(AccountAddress.fromI105(literal, null).canonicalBytes(), canonical)
+          : literal;
+      assert Arrays.equals(AccountAddress.fromI105(literal, discriminant).canonicalBytes(), canonical)
+          : literal;
+      assert Arrays.equals(
+              AccountAddress.parseEncoded(literal, discriminant).canonicalBytes(), canonical)
+          : literal;
+      assert Arrays.equals(
+              AccountAddress.parseEncodedIgnoringCurveSupport(literal, discriminant)
+                  .canonicalBytes(),
+              canonical)
+          : literal;
+      final Integer detected = AccountAddress.detectI105Discriminant(literal);
+      assert detected != null && detected.intValue() == discriminant : literal;
+
+      // The chain a greedy reading of the sentinel digits would report.
+      final int greedy = Integer.parseInt(literal.substring(1, sentinel.length() + 1));
+      AccountAddress.AccountAddressErrorCode code = null;
+      try {
+        AccountAddress.fromI105(literal, greedy);
+      } catch (final AccountAddress.AccountAddressException ex) {
+        code = ex.getCode();
+      }
+      assert code == AccountAddress.AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX
+          : "greedy chain " + greedy + " must be refused for " + literal + ": " + code;
+    }
+  }
+
+  /**
+   * Under {@code n4} this literal's payload decodes to {@code 0x00} followed by the account below
+   * with a matching checksum; the header byte {@code 0x00} does not parse, so Rust reads chain 41.
+   */
+  private static void i105LiteralWithTwoChecksumReadingsKeepsTheOneThatParses() throws Exception {
+    final String literal = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q";
+    final byte[] key =
+        decodeHex("02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88");
+    final byte[] account = new byte[I105_SECP256K1_PREFIX.length + key.length];
+    System.arraycopy(I105_SECP256K1_PREFIX, 0, account, 0, I105_SECP256K1_PREFIX.length);
+    System.arraycopy(key, 0, account, I105_SECP256K1_PREFIX.length, key.length);
+    final AccountAddress decoded = AccountAddress.fromI105(literal, null);
+    assert Arrays.equals(decoded.canonicalBytes(), account) : "two-reading literal account mismatch";
+    assert literal.equals(decoded.toI105(41)) : "two-reading literal must re-encode under chain 41";
+    final Integer detected = AccountAddress.detectI105Discriminant(literal);
+    assert detected != null && detected.intValue() == 41 : "two-reading literal is chain 41";
+  }
+
+  private static void i105NonCanonicalNumericSentinelsAreRefused() throws Exception {
+    final AccountAddress address =
+        AccountAddress.fromAccount(commitmentVectorPublicKey("V2"), "secp256k1");
+    final String payload = address.toI105(5).substring(2);
+    for (final String sentinel :
+        new String[] {"n05", "n0", "n753", "n369", "n65536", "n123456", "x"}) {
+      final String literal = sentinel + payload;
+      boolean threw = false;
+      try {
+        AccountAddress.fromI105(literal, null);
+      } catch (final AccountAddress.AccountAddressException ex) {
+        threw = true;
+      }
+      assert threw : "non-canonical sentinel must be refused: " + literal;
+      assert AccountAddress.detectI105Discriminant(literal) == null
+          : "non-canonical sentinel must not be detected: " + literal;
+    }
+  }
+
+  private static byte[] commitmentVectorPublicKey(final String caseId) throws Exception {
+    final Path fixturePath = resolveFixturePath("fixtures/account/id_commitment_vectors.json");
+    final String json = new String(Files.readAllBytes(fixturePath), StandardCharsets.UTF_8);
+    final Map<String, Object> root = asMap(SimpleJson.parse(json), "root", "<root>");
+    for (final Object entry : asList(root.get("positive"), "positive", "<root>")) {
+      final Map<String, Object> vector = asMap(entry, "positive[]", "<vector>");
+      if (caseId.equals(vector.get("case_id"))) {
+        final Map<String, Object> controller =
+            asMap(vector.get("controller"), "controller", caseId);
+        return decodeHex(asString(controller.get("public_key_hex"), "public_key_hex", caseId));
+      }
+    }
+    throw new IllegalStateException("missing account-ID commitment vector " + caseId);
   }
 
   private static void i105RejectsFullwidthSentinel() throws Exception {
