@@ -481,7 +481,8 @@ or publication (see
 the prepared Rust SDK operation). A larger class needs its own resource and
 governance decision. For operators choosing a policy's class,
 `smallest_capsule_padding_v1(len)` returns the smallest class whose frame holds
-`len` plaintext bytes, or none above `KiB256`. The sealer, the opener and this
+`len` plaintext bytes. It returns none for zero or more than 262,136 bytes. The
+sealer, the opener and this
 helper share one frame-capacity calculation (the class size minus the 8-byte
 `APC1` header). The helper reports only a mathematical fit, consults neither the
 governed mask nor a byte ceiling, and settlement never selects a class with it.
@@ -592,8 +593,9 @@ evidence but cannot add an approval to an old-policy in-flight leg.
 The retained capsule is validated against its original policy revision: its
 class must equal the class of that historical policy body, whose digest the
 governance revision committed. Access authorization is checked separately against
-the current revision. A successor revision's class, or a later mask, is never
-applied to bytes sealed earlier.
+the current revision. Historical reads use the original capsule class and
+current access authority. Fresh resubmission of old bytes still faces current
+admission.
 
 The Rust production transport accepts a separately governed
 `PrivateSettlementCommitteeAuthorityV1` and contacts exactly four distinct
@@ -1419,7 +1421,8 @@ a later leg is excluded; a policy read may precede that refusal. Checking the
 padding class reads the authorized policy; exact sizing may also read the staged
 wallet authorization.
 
-Before the first reservation of any leg, one-call preparation sizes every leg. On
+Before reserving any leg, fresh preparation sizes each leg lacking a durable
+prepared artifact and validates any retained artifact against its original cut. On
 the original round lease it verifies each leg's selected context. It reopens a
 durable prepared leg against its original verified selected cut, never a successor:
 the leg's capsule class must equal the class of its original policy, whose digest
@@ -2125,7 +2128,8 @@ the class on chain is open roadmap work.
 Policy validation checks every permitted capsule padding class against a
 conservative complete-capsule envelope for `min_auditor_approvals` auditors.
 The sealer wraps the DEK for the policy's whole roster, which can be larger, so
-every site that has the roster checks the actual capsule. Actual capsule
+SDK material admission and Torii compare the actual canonical capsule with the
+applicable byte ceiling. Actual capsule
 bounds count canonical `PrivateSettlementAuditCapsuleV1` bytes, including AAD,
 nonce, ciphertext, vector framing, auditor identifiers and every wrapped-DEK row.
 The selected context refuses an audit opening below the governed threshold; SDK
