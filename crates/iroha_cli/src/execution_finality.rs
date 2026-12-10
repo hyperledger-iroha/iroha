@@ -694,7 +694,9 @@ mod tests {
                 &transaction.payload_hash_bytes(),
             )
             .expect("actual foreign wallet signature");
-            let signed = transaction.build_with_signature(signature);
+            let signed = transaction
+                .try_build_with_signature(signature, transaction_key.public_key())
+                .expect("the authority key controls the fixture authority");
             assert!(signed.verify_signature().is_err());
             signed
         };
