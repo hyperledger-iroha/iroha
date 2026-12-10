@@ -93,6 +93,7 @@ internal static class AccountAddressNative
         "ERR_INVALID_PUBLIC_KEY" => AccountAddressErrorCode.InvalidPublicKey,
         "ERR_INVALID_LENGTH" => AccountAddressErrorCode.InvalidLength,
         "ERR_INVALID_HEADER_VERSION" => AccountAddressErrorCode.InvalidHeaderVersion,
+        "ERR_UNEXPECTED_EXTENSION_FLAG" => AccountAddressErrorCode.UnexpectedExtensionFlag,
         "ERR_INVALID_NORM_VERSION" => AccountAddressErrorCode.InvalidNormVersion,
         "ERR_UNKNOWN_ADDRESS_CLASS" => AccountAddressErrorCode.UnknownAddressClass,
         "ERR_UNKNOWN_CONTROLLER_TAG" => AccountAddressErrorCode.UnknownControllerTag,

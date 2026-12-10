@@ -228,6 +228,8 @@ internal static class ToriiSubmitValidation
         8 => 13,
         9 => 14,
         10 => 15,
+        11 => 16,
+        12 => 17,
         _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
     };
 
@@ -285,7 +287,7 @@ internal static class ToriiSubmitValidation
     {
         if (payload.Length is < 2
             || payload.Length - 1 > maximumKeyBytes
-            || payload[0] > 10
+            || payload[0] > 12
             || payload[0] == 0 && payload.Length != 1 + Ed25519Signer.PublicKeyLength)
         {
             throw new ArgumentException($"{field} is not a closed compact public key.");
@@ -307,6 +309,8 @@ internal static class ToriiSubmitValidation
             8 => "gost3410-2012-512-paramset-a",
             9 => "gost3410-2012-512-paramset-b",
             10 => "sm2",
+            11 => "ml-dsa-87",
+            12 => "aigis-sig2-sm3",
             _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
         };
         var prefix = StrictUtf8.GetBytes(algorithm);

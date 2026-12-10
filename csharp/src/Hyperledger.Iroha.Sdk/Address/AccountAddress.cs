@@ -15,6 +15,8 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
     private const byte MultisigControllerTag = 0x01;
     private const byte ExtendedSingleKeyControllerTag = 0x02;
     private const int MlDsa65PublicKeyLength = 1_952;
+    private const int MlDsa87PublicKeyLength = 2_592;
+    private const int AigisSig2Sm3PublicKeyLength = 1_312;
     private const int I105ChecksumLength = 6;
     private const int I105Base = 105;
     private const int Bech32mConst = 0x2BC830A3;
@@ -28,6 +30,13 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
     ];
 
     private static readonly IReadOnlyDictionary<string, int> I105Index = BuildI105Index();
+
+    private static readonly (ushort Discriminant, string Sentinel)[] NamedI105Sentinels =
+    [
+        (DefaultChainDiscriminant, "sora"),
+        (TestChainDiscriminant, "test"),
+        (DevChainDiscriminant, "dev"),
+    ];
 
     private readonly byte[] canonicalBytes;
     private readonly byte[] controllerBytes;
@@ -110,7 +119,7 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
 
         if (extensionFlag)
         {
-            throw NewError(AccountAddressErrorCode.InvalidHeaderVersion, "address header extension flag is reserved");
+            throw NewError(AccountAddressErrorCode.UnexpectedExtensionFlag, "address header extension flag is reserved");
         }
 
         if (headerVersion != DefaultHeaderVersion)
@@ -212,8 +221,7 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
             throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "canonical hex account addresses are not accepted; use canonical I105 form");
         }
 
-        var (discriminant, payload) = DecodeI105(encoded, expectedDiscriminant);
-        var address = FromCanonicalBytes(payload);
+        var (discriminant, address) = DecodeI105(encoded, expectedDiscriminant);
         if (!string.Equals(address.ToI105(discriminant), encoded, StringComparison.Ordinal))
         {
             throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must use canonical I105 form");
@@ -222,12 +230,15 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
         return address;
     }
 
-    /// <summary>The chain discriminant spelled by an I105 literal's sentinel, without full validation.</summary>
+    /// <summary>
+    /// The chain discriminant of an I105 literal. A numeric sentinel's digits can run into the
+    /// payload, so the literal is decoded to find where the sentinel ends.
+    /// </summary>
     internal static bool TryGetI105Discriminant(string encoded, out ushort discriminant)
     {
         try
         {
-            (discriminant, _) = SplitI105Sentinel(encoded);
+            (discriminant, _) = DecodeI105Literal(encoded);
             return true;
         }
         catch (AccountAddressException)
@@ -429,6 +440,8 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
             CurveId.BlsNormal => 48,
             CurveId.BlsSmall => 96,
             CurveId.MlDsa => MlDsa65PublicKeyLength,
+            CurveId.MlDsa87 => MlDsa87PublicKeyLength,
+            CurveId.AigisSig2Sm3 => AigisSig2Sm3PublicKeyLength,
             CurveId.Gost256A or CurveId.Gost256B or CurveId.Gost256C => 64,
             CurveId.Gost512A or CurveId.Gost512B => 128,
             CurveId.Sm2 => 0,
@@ -450,6 +463,7 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
             throw NewError(AccountAddressErrorCode.InvalidPublicKey, curveId switch {
                 CurveId.Ed25519 => "invalid Ed25519 public key: expected a nonzero 32-byte key",
                 CurveId.MlDsa => "invalid ML-DSA public key: expected a nonzero 1952-byte ML-DSA-65 key",
+                CurveId.MlDsa87 => "invalid ML-DSA-87 public key: expected a nonzero 2592-byte key",
                 _ => $"invalid {CurveIdToAlgorithm(curveId)} public key envelope",
             });
     }
@@ -490,20 +504,146 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
             CurveId.Gost512A => "gost3410-2012-512-paramset-a",
             CurveId.Gost512B => "gost3410-2012-512-paramset-b",
             CurveId.Sm2 => "sm2",
+            CurveId.MlDsa87 => "ml-dsa-87",
+            CurveId.AigisSig2Sm3 => "aigis-sig2-sm3",
             _ => throw NewError(AccountAddressErrorCode.UnknownCurve, $"unknown curve id: {curveId}"),
         };
     }
 
-    private static (ushort Discriminant, byte[] Payload) DecodeI105(string encoded, ushort? expectedDiscriminant)
+    /// <summary>
+    /// Decodes an I105 literal as Rust's <c>decode_i105_literal</c> does: a literal that decodes
+    /// under its own sentinel must carry the expected discriminant, and a literal that does not
+    /// decode is diagnosed under the expected sentinel when it carries it.
+    /// </summary>
+    private static (ushort Discriminant, AccountAddress Address) DecodeI105(string encoded, ushort? expectedDiscriminant)
     {
-        var (discriminant, payload) = SplitI105Sentinel(encoded);
-        if (expectedDiscriminant.HasValue && expectedDiscriminant.Value != discriminant)
+        try
         {
-            throw NewError(
-                AccountAddressErrorCode.UnexpectedNetworkPrefix,
-                $"unexpected i105 chain discriminant: expected {expectedDiscriminant.Value}, found {discriminant}");
+            var (found, address) = DecodeI105Literal(encoded);
+            if (expectedDiscriminant is { } expected && expected != found)
+            {
+                throw NewError(
+                    AccountAddressErrorCode.UnexpectedNetworkPrefix,
+                    $"unexpected i105 chain discriminant: expected {expected}, found {found}");
+            }
+
+            return (found, address);
+        }
+        catch (AccountAddressException error) when (expectedDiscriminant.HasValue
+            && error.Code is not (AccountAddressErrorCode.UnexpectedNetworkPrefix
+                or AccountAddressErrorCode.DecodeResourceLimit
+                or AccountAddressErrorCode.NativeBridgeUnavailable))
+        {
+            var sentinel = GetI105Sentinel(expectedDiscriminant.Value);
+            if (encoded.StartsWith(sentinel, StringComparison.Ordinal))
+            {
+                // The payload's own decode error, if any, replaces the first diagnosis.
+                _ = DecodeI105Payload(encoded[sentinel.Length..]);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Decodes an I105 literal under the sentinel it carries, as Rust's
+    /// <c>decode_i105_literal_with_embedded_discriminant</c> does. The payload alphabet starts with
+    /// the digits 1 to 9, so a numeric sentinel's digits can run into the payload: every canonical
+    /// reading of one to five digits is tried, and exactly one may decode to an address whose own
+    /// rendering is the literal.
+    /// </summary>
+    private static (ushort Discriminant, AccountAddress Address) DecodeI105Literal(string encoded)
+    {
+        foreach (var (named, sentinel) in NamedI105Sentinels)
+        {
+            if (encoded.StartsWith(sentinel, StringComparison.Ordinal))
+            {
+                return (named, FromCanonicalBytes(DecodeI105Payload(encoded[sentinel.Length..])));
+            }
         }
 
+        if (!encoded.StartsWith("n", StringComparison.Ordinal) || encoded.Length < 2 || !char.IsAsciiDigit(encoded[1]))
+        {
+            throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
+        }
+
+        (ushort Discriminant, AccountAddress Address)? decoded = null;
+        AccountAddressException? firstError = null;
+        AccountAddressException? structuralError = null;
+        for (var length = 1; length <= 5; length++)
+        {
+            if (!TryReadNumericSentinel(encoded, length, out var candidate))
+            {
+                continue;
+            }
+
+            byte[] canonical;
+            try
+            {
+                canonical = DecodeI105Payload(encoded[(1 + length)..]);
+            }
+            catch (AccountAddressException error) when (!IsTerminal(error.Code))
+            {
+                firstError ??= error;
+                continue;
+            }
+
+            AccountAddress address;
+            try
+            {
+                address = FromCanonicalBytes(canonical);
+                if (!string.Equals(address.ToI105(candidate), encoded, StringComparison.Ordinal))
+                {
+                    throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must use canonical I105 form");
+                }
+            }
+            catch (AccountAddressException error) when (!IsTerminal(error.Code))
+            {
+                structuralError ??= error;
+                continue;
+            }
+
+            if (decoded is not null)
+            {
+                throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "i105 literal decodes under more than one numeric sentinel");
+            }
+
+            decoded = (candidate, address);
+        }
+
+        return decoded ?? throw (structuralError ?? firstError ?? NewError(
+            AccountAddressErrorCode.MissingI105Sentinel,
+            "i105 address is missing the expected chain-discriminant sentinel"));
+    }
+
+    /// <summary>A canonical decimal numeric sentinel of <paramref name="length"/> digits.</summary>
+    private static bool TryReadNumericSentinel(string encoded, int length, out ushort discriminant)
+    {
+        discriminant = 0;
+        if (encoded.Length < 1 + length)
+        {
+            return false;
+        }
+
+        var digits = encoded.AsSpan(1, length);
+        foreach (var ch in digits)
+        {
+            if (!char.IsAsciiDigit(ch))
+            {
+                return false;
+            }
+        }
+
+        return ushort.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out discriminant)
+            && string.Equals(GetI105Sentinel(discriminant), "n" + digits.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>A refusal that no other reading of the literal can change.</summary>
+    private static bool IsTerminal(AccountAddressErrorCode code) =>
+        code is AccountAddressErrorCode.DecodeResourceLimit or AccountAddressErrorCode.NativeBridgeUnavailable;
+
+    private static byte[] DecodeI105Payload(string payload)
+    {
         var digits = payload.EnumerateRunes().Select(LookupI105Digit).ToArray();
         if (digits.Length <= I105ChecksumLength)
         {
@@ -519,7 +659,7 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
             throw NewError(AccountAddressErrorCode.ChecksumMismatch, "i105 checksum mismatch");
         }
 
-        return (discriminant, canonicalBytes);
+        return canonicalBytes;
     }
 
     private static int LookupI105Digit(Rune rune)
@@ -531,52 +671,6 @@ public sealed class AccountAddress : IEquatable<AccountAddress>
         }
 
         throw NewError(AccountAddressErrorCode.InvalidI105Char, $"invalid i105 alphabet symbol: {key}");
-    }
-
-    private static (ushort Discriminant, string Payload) SplitI105Sentinel(string encoded)
-    {
-        if (encoded.StartsWith("sora", StringComparison.Ordinal))
-        {
-            return (DefaultChainDiscriminant, encoded["sora".Length..]);
-        }
-
-        if (encoded.StartsWith("test", StringComparison.Ordinal))
-        {
-            return (TestChainDiscriminant, encoded["test".Length..]);
-        }
-
-        if (encoded.StartsWith("dev", StringComparison.Ordinal))
-        {
-            return (DevChainDiscriminant, encoded["dev".Length..]);
-        }
-
-        if (encoded.StartsWith("n", StringComparison.Ordinal))
-        {
-            var digits = new StringBuilder();
-            foreach (var ch in encoded[1..])
-            {
-                if (!char.IsAsciiDigit(ch))
-                {
-                    break;
-                }
-
-                digits.Append(ch);
-            }
-
-            if (digits.Length == 0)
-            {
-                throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
-            }
-
-            if (!ushort.TryParse(digits.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var discriminant))
-            {
-                throw NewError(AccountAddressErrorCode.InvalidI105Discriminant, "i105 chain discriminant must fit in an unsigned 16-bit integer");
-            }
-
-            return (discriminant, encoded[(1 + digits.Length)..]);
-        }
-
-        throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
     }
 
     private static string GetI105Sentinel(ushort discriminant)

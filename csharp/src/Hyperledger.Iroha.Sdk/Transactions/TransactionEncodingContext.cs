@@ -32,6 +32,8 @@ internal sealed class TransactionEncodingContext
         [CurveId.Gost512A] = 8,
         [CurveId.Gost512B] = 9,
         [CurveId.Sm2] = 10,
+        [CurveId.MlDsa87] = 11,
+        [CurveId.AigisSig2Sm3] = 12,
     };
 
     private static readonly Dictionary<char, int> Base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
