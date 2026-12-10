@@ -1282,8 +1282,8 @@ Finalizers that gain a parameter:
 | --- | --- |
 | `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
 | `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
-| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
-| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy; the member key derives from the private key |
+| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy (canonical Norito `MultisigPolicy`), and no signer key: the signer is the policy's member at index 0 |
+| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy; the private key's public key must equal the policy's member at index 0 |
 | Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key, and it builds with `try_build_with_signature`; `PyAccountId.public_key_hex` (Python `AccountId.public_key_hex`) and its helper `require_single_signatory` are removed, and its callers in `iroha_python/client.py` (`_verify_prepared_transaction_authentication_v1`, `_copy_account_onboarding_proof_required_v1`) take the key that section 6.2 names for prepared payloads |
 | `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` | the 32-byte Ed25519 account public key |
 
@@ -1294,7 +1294,11 @@ does not give. The three read-permission exports share
 `account_read_permission_multisig_builder`, which binds the policy with
 `authority.bind_signer_policy(Some(&policy))` before it builds and admits only
 a threshold-1 policy with one member; the member key comes from that policy,
-not the ID. The JavaScript host (`crates/iroha_js_host/src/lib.rs`) gains none
+not the ID. The signer is the policy's member at index 0, and no export takes a
+separate signer key, which would only be another input that can disagree with
+the bound policy. If the builder is widened beyond 1-of-1 policies, the caller
+names the signing member's index, not a key, and the key is the policy's member
+at that index. The JavaScript host (`crates/iroha_js_host/src/lib.rs`) gains none
 either: `finalize_signed_transaction` already receives the signer's
 `publicKey`, which becomes the witness, and it and
 `build_transfer_asset_payload` and `transaction_signing_algorithm` take the
@@ -2615,6 +2619,10 @@ Decided during implementation (2026-12-10), for owner review:
   bytes (section 9.3.3, I6).
 - The SCCP outbound and history tables and the Parliament anonymous-ballot
   tables must be empty at `H` (section 9.3.4).
+- The multisig read-permission exports take the bound policy and no separate
+  signer key; the signer is the policy's member at index 0, as the builder
+  admits only 1-of-1 policies, and a wider builder takes a member index, not a
+  key (section 6.7).
 
 Still open:
 
