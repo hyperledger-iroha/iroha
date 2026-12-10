@@ -1,5 +1,6 @@
 /** Canonical Norito value and frame primitives shared by metadata and ledger codecs. */
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
+import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
 import {
   parseStrictLosslessJson,
   stringifyStrictLosslessIntegerJson,
@@ -7,7 +8,6 @@ import {
 import { Buffer } from "buffer";
 import {
   BASE64_ENCODING,
-  ED25519_ALGORITHM,
   JS_TYPE_BIGINT,
   JS_TYPE_FUNCTION,
   JS_TYPE_NUMBER,
@@ -18,7 +18,6 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { crc64Xz } from "./crc64Xz.js";
 import {
   AccountAddress,
-  curveIdFromAlgorithm,
   curveIdToAlgorithm,
   ensureCurveIdEnabled,
   normalizeBytes,
@@ -516,71 +515,23 @@ function decodeConstVecU8Value(payload, context) {
   return bytes;
 }
 
+// Account curve identifiers and `Algorithm` wire tags are two numberings; the
+// account-ID owner holds the one table between them.
 function algorithmTagForCurveId(curve, context) {
   const algorithm = curveIdToAlgorithm(curve);
-  switch (algorithm) {
-    case ED25519_ALGORITHM:
-      return 0;
-    case "secp256k1":
-      return 1;
-    case "bls_normal":
-      return 2;
-    case "bls_small":
-      return 3;
-    case "ml-dsa":
-      return 4;
-    case "ml-dsa-87":
-      return 11;
-    case "aigis-sig2-sm3":
-      return 12;
-    case "gost3410-2012-256-paramset-a":
-      return 5;
-    case "gost3410-2012-256-paramset-b":
-      return 6;
-    case "gost3410-2012-256-paramset-c":
-      return 7;
-    case "gost3410-2012-512-paramset-a":
-      return 8;
-    case "gost3410-2012-512-paramset-b":
-      return 9;
-    case "sm2":
-      return 10;
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm ${algorithm}`);
+  const tag = accountCurveWireTag(curve);
+  if (tag === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm ${algorithm}`);
   }
+  return tag;
 }
 
 function curveIdForAlgorithmTag(tag, context) {
-  switch (tag) {
-    case 0:
-      return curveIdFromAlgorithm(ED25519_ALGORITHM);
-    case 1:
-      return curveIdFromAlgorithm("secp256k1");
-    case 2:
-      return curveIdFromAlgorithm("bls_normal");
-    case 3:
-      return curveIdFromAlgorithm("bls_small");
-    case 4:
-      return curveIdFromAlgorithm("ml-dsa");
-    case 11:
-      return curveIdFromAlgorithm("ml-dsa-87");
-    case 12:
-      return curveIdFromAlgorithm("aigis-sig2-sm3");
-    case 5:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-a");
-    case 6:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-b");
-    case 7:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-c");
-    case 8:
-      return curveIdFromAlgorithm("gost3410-2012-512-paramset-a");
-    case 9:
-      return curveIdFromAlgorithm("gost3410-2012-512-paramset-b");
-    case 10:
-      return curveIdFromAlgorithm("sm2");
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm tag ${tag}`);
+  const curve = accountCurveForWireTag(tag);
+  if (curve === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm tag ${tag}`);
   }
+  return curve;
 }
 
 function encodeMultisigPolicyPayload(policy, context) {

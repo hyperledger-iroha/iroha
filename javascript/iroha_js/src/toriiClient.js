@@ -58,10 +58,10 @@ import {
   normalizeRwaId,
   normalizeIdentifierInput,
 } from "./normalizers.js";
+import { accountCurveWireTag } from "./accountId.js";
 import {
   AccountAddress,
   AccountAddressError,
-  curveIdToAlgorithm,
   ensureCurveIdEnabled,
   normalizeBytes,
   parseCanonicalI105AccountLiteral,
@@ -29001,36 +29001,12 @@ function identifierOpaqueHashPayload(raw, prefix, field) {
 }
 
 function identifierAlgorithmTagForCurveId(curve, context) {
-  switch (curveIdToAlgorithm(curve)) {
-    case "ed25519":
-      return 0;
-    case "secp256k1":
-      return 1;
-    case "bls_normal":
-      return 2;
-    case "bls_small":
-      return 3;
-    case "ml-dsa":
-      return 4;
-    case "gost3410-2012-256-paramset-a":
-      return 5;
-    case "gost3410-2012-256-paramset-b":
-      return 6;
-    case "gost3410-2012-256-paramset-c":
-      return 7;
-    case "gost3410-2012-512-paramset-a":
-      return 8;
-    case "gost3410-2012-512-paramset-b":
-      return 9;
-    case "sm2":
-      return 10;
-    case "ml-dsa-87":
-      return 11;
-    case "aigis-sig2-sm3":
-      return 12;
-    default:
-      rejectError(`${context} uses unsupported public-key curve ${curve}`);
+  ensureCurveIdEnabled(curve, context);
+  const tag = accountCurveWireTag(curve);
+  if (tag === undefined) {
+    rejectError(`${context} uses unsupported public-key curve ${curve}`);
   }
+  return tag;
 }
 
 function identifierCanonicalConstVecU8(bytes) {

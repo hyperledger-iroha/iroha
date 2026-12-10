@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { CurveId, getCurveEntryByAlgorithm } from "../src/curveRegistry.js";
+import { ACCOUNT_CURVE_WIRE_TAGS } from "../src/accountId.js";
+import { CurveId } from "../src/curveRegistry.js";
 
 const repo = new URL("../../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, repo), "utf8");
@@ -38,29 +39,15 @@ function rustCurveWireTags() {
   return expected;
 }
 
-function jsSwitchTable(path, functionName) {
-  const source = read(path);
-  const start = source.indexOf(`function ${functionName}(`);
-  assert.ok(start >= 0, `${path} no longer defines ${functionName}`);
-  const body = source.slice(start, source.indexOf("\n}\n", start));
-  const table = new Map();
-  for (const [, algorithm, tag] of body.matchAll(/case "([^"]+)":\s*return (\d+);/g)) {
-    const entry = getCurveEntryByAlgorithm(algorithm);
-    assert.ok(entry, `${functionName} names unknown algorithm ${algorithm}`);
-    table.set(entry.id, Number(tag));
-  }
-  return table;
-}
-
-test("identifier receipt curve table maps every Rust account curve to its wire tag", () => {
+test("identifier receipt payloads take wire tags from the owner table, which covers every Rust curve", () => {
   const expected = rustCurveWireTags();
   assert.equal(expected.size, Object.keys(CurveId).length);
-  const table = jsSwitchTable(
-    "javascript/iroha_js/src/toriiClient.js",
-    "identifierAlgorithmTagForCurveId",
-  );
   const sorted = (map) => new Map([...map].sort(([a], [b]) => a - b));
-  assert.deepEqual(sorted(table), sorted(expected));
-  assert.equal(table.get(CurveId.MLDSA87), 11);
-  assert.equal(table.get(CurveId.AIGIS_SIG2_SM3), 12);
+  assert.deepEqual(sorted(ACCOUNT_CURVE_WIRE_TAGS), sorted(expected));
+  assert.equal(ACCOUNT_CURVE_WIRE_TAGS.get(CurveId.MLDSA87), 11);
+  assert.equal(ACCOUNT_CURVE_WIRE_TAGS.get(CurveId.AIGIS_SIG2_SM3), 12);
+  const source = read("javascript/iroha_js/src/toriiClient.js");
+  const start = source.indexOf("function identifierAlgorithmTagForCurveId(");
+  assert.ok(start >= 0, "toriiClient.js no longer defines identifierAlgorithmTagForCurveId");
+  assert.match(source.slice(start, source.indexOf("\n}\n", start)), /accountCurveWireTag\(curve\)/);
 });
