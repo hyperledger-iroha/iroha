@@ -4,9 +4,9 @@ import Foundation
 // 50 bytes `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
 //
 // TODO(account-id cutover): nothing in the SDK uses these types yet. `AccountAddress` still
-// encodes the embedded-controller layout; the coordinated cutover (native bridge ABI 34) moves
-// account IDs to `AccountIdBytes`, folds this file's I105 codec into the single SDK codec and
-// adopts the section 2.3 text rules (resource bound, numeric sentinel readings).
+// encodes the embedded-controller layout, with its greedy numeric sentinel and no resource bound;
+// the coordinated cutover (native bridge ABI 34) moves account IDs to `AccountIdBytes` and folds
+// this file's section 2.4 I105 codec into the single SDK codec.
 
 /// The class an account ID header names (spec section 2.2).
 public enum AccountIdClass: UInt8, Sendable, CaseIterable {
@@ -36,6 +36,7 @@ public enum AccountIdCommitmentError: Error, Equatable, Sendable {
     case i105TooShort
     case invalidI105Char(String)
     case unsupportedAddressFormat
+    case decodeResourceLimit
 
     /// The stable `ERR_*` code.
     public var code: String {
@@ -53,6 +54,7 @@ public enum AccountIdCommitmentError: Error, Equatable, Sendable {
         case .i105TooShort: return "ERR_I105_TOO_SHORT"
         case .invalidI105Char: return "ERR_INVALID_I105_CHAR"
         case .unsupportedAddressFormat: return "ERR_UNSUPPORTED_ADDRESS_FORMAT"
+        case .decodeResourceLimit: return "ERR_DECODE_RESOURCE_LIMIT"
         }
     }
 }
@@ -99,6 +101,9 @@ public enum AccountIdCommitment {
     public static let multisigPolicyVersion: UInt8 = 1
     /// The BLAKE2b personalization (16 ASCII bytes).
     public static let personalization = Data("iroha:acct:id:v1".utf8)
+    /// The most symbols (Unicode scalars) an I105 payload, the text after its sentinel, may have
+    /// (section 2.4).
+    public static let maxI105PayloadSymbols = 16_384
 
     static let normVersion: UInt8 = 2
 
@@ -304,15 +309,22 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
     /// extension bit, class, version and normalization version; the length; the curve byte.
     /// Nothing else is read: any non-zero curve byte of a single-key ID parses.
     public static func parse(_ bytes: Data) throws -> AccountIdBytes {
-        let input = [UInt8](bytes)
-        guard let header = input.first else { throw AccountIdCommitmentError.invalidLength }
-        let accountClass = try headerClass(header)
-        guard input.count == AccountIdCommitment.idLength else { throw AccountIdCommitmentError.invalidLength }
+        try checkedParse([UInt8](bytes)).get()
+    }
+
+    static func checkedParse(_ input: [UInt8]) -> Result<AccountIdBytes, AccountIdCommitmentError> {
+        guard let header = input.first else { return .failure(.invalidLength) }
+        let accountClass: AccountIdClass
+        switch headerClass(header) {
+        case .success(let value): accountClass = value
+        case .failure(let error): return .failure(error)
+        }
+        guard input.count == AccountIdCommitment.idLength else { return .failure(.invalidLength) }
         let curve = input[1]
         if (accountClass == .singleKey) == (curve == 0) {
-            throw AccountIdCommitmentError.invalidCurveByte(curve)
+            return .failure(.invalidCurveByte(curve))
         }
-        return AccountIdBytes(storage: input)
+        return .success(AccountIdBytes(storage: input))
     }
 
     /// Parses the canonical hex form (`0x` and lowercase hex), then the bytes. Only a form of
@@ -326,7 +338,7 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
         }
         if digits.count != 2 * AccountIdCommitment.idLength {
             guard digits.count >= 2 else { throw AccountIdCommitmentError.invalidLength }
-            _ = try headerClass(hexValue(digits[0])! << 4 | hexValue(digits[1])!)
+            _ = try headerClass(hexValue(digits[0])! << 4 | hexValue(digits[1])!).get()
             throw AccountIdCommitmentError.invalidLength
         }
         let bytes = stride(from: 0, to: digits.count, by: 2).map { hexValue(digits[$0])! << 4 | hexValue(digits[$0 + 1])! }
@@ -341,31 +353,29 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
         return Self.sentinel(for: chainDiscriminant) + digits.map { Self.symbols[$0] }.joined()
     }
 
-    /// Parses an I105 literal, then the bytes (section 2.3), and requires the literal to be the
-    /// canonical spelling of the ID. Sentinels are read as the SDK's `AccountAddress` reads
-    /// them (`sora`, `test`, `dev`, `n<decimal>`). With `expectedDiscriminant`, a literal of
-    /// another chain is refused with `ERR_UNEXPECTED_NETWORK_PREFIX`.
-    public static func fromI105(_ literal: String, expectedDiscriminant: UInt16? = nil) throws -> AccountIdBytes {
-        guard let (discriminant, payload) = splitSentinel(literal) else {
-            throw AccountIdCommitmentError.missingI105Sentinel
-        }
-        if let expectedDiscriminant, expectedDiscriminant != discriminant {
-            throw AccountIdCommitmentError.unexpectedNetworkPrefix(expected: expectedDiscriminant, found: discriminant)
-        }
-        let digits = try payload.map { symbol -> Int in
-            guard let digit = symbolIndex[String(symbol)] else {
-                throw AccountIdCommitmentError.invalidI105Char(String(symbol))
-            }
-            return digit
-        }
-        guard digits.count > checksumLength else { throw AccountIdCommitmentError.i105TooShort }
-        let data = bytesOfBase105(Array(digits.dropLast(checksumLength)))
-        guard checksum(data) == Array(digits.suffix(checksumLength)) else {
-            throw AccountIdCommitmentError.checksumMismatch
-        }
-        let id = try parse(Data(data))
-        guard id.toI105(chainDiscriminant: discriminant) == literal else {
-            throw AccountIdCommitmentError.unsupportedAddressFormat
+    /// Parses an I105 literal under the chain sentinel it carries (section 2.4) and returns the
+    /// chain discriminant and the ID. A numeric sentinel (`n<decimal>`) is read with each canonical
+    /// sentinel of one to five digits. Every reading whose payload is no longer than an ID
+    /// literal's (66 symbols) is converted to bytes; of the longer readings only the first that
+    /// passes the alphabet and length checks is. Two readings that both give an ID are refused with
+    /// `ERR_UNSUPPORTED_ADDRESS_FORMAT`. Symbols are Unicode scalars, not characters.
+    ///
+    /// Errors: the text errors of section 2.4 (resource bound, alphabet, length, checksum,
+    /// sentinel) or the parser's errors for the decoded bytes. For a numeric sentinel, the first
+    /// parser error of a converted reading, else the first reading's text error.
+    public static func fromI105(_ literal: String) throws -> (discriminant: UInt16, id: AccountIdBytes) {
+        try decodeI105(literal, expected: nil).get()
+    }
+
+    /// Parses an I105 literal that must carry the sentinel of `expected`. As `fromI105(_:)`,
+    /// except that for a numeric sentinel the reading under `expected`, when the literal carries
+    /// it, is the one long reading converted, and its text error is reported first. A valid
+    /// literal of another chain is refused with `ERR_UNEXPECTED_NETWORK_PREFIX`; the prefix is
+    /// compared only after the literal decodes.
+    public static func fromI105(_ literal: String, expectedDiscriminant expected: UInt16) throws -> AccountIdBytes {
+        let (found, id) = try decodeI105(literal, expected: expected).get()
+        guard found == expected else {
+            throw AccountIdCommitmentError.unexpectedNetworkPrefix(expected: expected, found: found)
         }
         return id
     }
@@ -375,19 +385,19 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
     }
 
     // Section 2.3 steps on the header byte: extension bit, class, version, normalization version.
-    private static func headerClass(_ header: UInt8) throws -> AccountIdClass {
-        guard header & 1 == 0 else { throw AccountIdCommitmentError.unexpectedExtensionFlag }
+    private static func headerClass(_ header: UInt8) -> Result<AccountIdClass, AccountIdCommitmentError> {
+        guard header & 1 == 0 else { return .failure(.unexpectedExtensionFlag) }
         let classBits = (header >> 3) & 0b11
         guard let accountClass = AccountIdClass(rawValue: classBits) else {
-            throw AccountIdCommitmentError.unknownAddressClass(classBits)
+            return .failure(.unknownAddressClass(classBits))
         }
         let version = header >> 5
-        guard version == 0 else { throw AccountIdCommitmentError.invalidHeaderVersion(version) }
+        guard version == 0 else { return .failure(.invalidHeaderVersion(version)) }
         let normVersion = (header >> 1) & 0b11
         guard normVersion == AccountIdCommitment.normVersion else {
-            throw AccountIdCommitmentError.invalidNormVersion(normVersion)
+            return .failure(.invalidNormVersion(normVersion))
         }
-        return accountClass
+        return .success(accountClass)
     }
 
     private static func hexValue(_ digit: UInt8) -> UInt8? {
@@ -400,30 +410,165 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
 
     // MARK: I105 (section 2.4)
 
-    private static let checksumLength = 6
+    static let checksumLength = 6
     private static let symbols: [String] =
         Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz").map(String.init)
         + Array("ｲﾛﾊﾆﾎﾍﾄﾁﾘﾇﾙｦﾜｶﾖﾀﾚｿﾂﾈﾅﾗﾑｳヰﾉｵｸﾔﾏｹﾌｺｴﾃｱｻｷﾕﾒﾐｼヱﾋﾓｾｽ").map(String.init)
-    private static let symbolIndex: [String: Int] =
-        Dictionary(uniqueKeysWithValues: symbols.enumerated().map { ($0.element, $0.offset) })
+    private static let symbolIndex: [Unicode.Scalar: Int] =
+        Dictionary(uniqueKeysWithValues: symbols.enumerated().map { ($0.element.unicodeScalars.first!, $0.offset) })
     private static let namedSentinels: [(String, UInt16)] = [("sora", 0x02F1), ("test", 0x0171), ("dev", 0x0000)]
+    private static let numericSentinelPrefix: Unicode.Scalar = "n"
+    static let maxNumericSentinelDigits = 5
+    /// The longest payload of an ID literal: 60 digits of a protocol ID and the checksum.
+    static let longestIdPayloadSymbols = 60 + checksumLength
+
+    typealias Scalars = Substring.UnicodeScalarView
+
+    /// What one reading of a numeric-sentinel literal gives: its ID, or why none.
+    enum NumericReading {
+        /// The payload decodes and the parser accepts its bytes.
+        case id(AccountIdBytes)
+        /// The payload decodes, and the parser refuses its bytes.
+        case refused(AccountIdCommitmentError)
+        /// The payload does not decode.
+        case undecodable(AccountIdCommitmentError)
+        /// A payload longer than any ID literal's that was not converted.
+        case unread
+    }
 
     private static func sentinel(for discriminant: UInt16) -> String {
-        namedSentinels.first { $0.1 == discriminant }?.0 ?? "n\(discriminant)"
+        namedSentinels.first { $0.1 == discriminant }?.0 ?? "\(numericSentinelPrefix)\(discriminant)"
     }
 
-    private static func splitSentinel(_ literal: String) -> (UInt16, Substring)? {
-        for (name, discriminant) in namedSentinels where literal.hasPrefix(name) {
-            return (discriminant, literal.dropFirst(name.count))
+    /// The section 2.4 checks that need no base conversion, in order: the resource bound, the
+    /// alphabet and the minimum length. Returns the symbol count.
+    static func checkPayload(_ payload: Scalars) -> Result<Int, AccountIdCommitmentError> {
+        let count = payload.count
+        guard count <= AccountIdCommitment.maxI105PayloadSymbols else { return .failure(.decodeResourceLimit) }
+        if let symbol = payload.first(where: { symbolIndex[$0] == nil }) {
+            return .failure(.invalidI105Char(String(symbol)))
         }
-        guard literal.hasPrefix("n") else { return nil }
-        let tail = literal.dropFirst()
-        let digits = tail.prefix { $0.isASCII && $0.isNumber }
-        guard !digits.isEmpty, let discriminant = UInt16(digits) else { return nil }
-        return (discriminant, tail.dropFirst(digits.count))
+        guard count > checksumLength else { return .failure(.i105TooShort) }
+        return .success(count)
     }
 
-    private static func base105Digits(_ bytes: [UInt8]) -> [Int] {
+    /// Bytes of an I105 payload (digits, then checksum) whose checksum matches. The parser has
+    /// not run on them yet.
+    static func decodePayload(_ payload: Scalars) -> Result<[UInt8], AccountIdCommitmentError> {
+        if case .failure(let error) = checkPayload(payload) { return .failure(error) }
+        let digits = payload.map { symbolIndex[$0]! }
+        let data = bytesOfBase105(Array(digits.dropLast(checksumLength)))
+        guard checksum(data) == Array(digits.suffix(checksumLength)) else { return .failure(.checksumMismatch) }
+        return .success(data)
+    }
+
+    /// Section 2.4 decoding. For a numeric sentinel, `expected` selects the reading that is
+    /// converted and reported first. Sentinels are matched on Unicode scalars, never on
+    /// characters, so a combining mark after a sentinel stays in the payload.
+    static func decodeI105(
+        _ literal: String,
+        expected: UInt16?
+    ) -> Result<(discriminant: UInt16, id: AccountIdBytes), AccountIdCommitmentError> {
+        let scalars = Substring(literal).unicodeScalars
+        for (name, discriminant) in namedSentinels where scalars.starts(with: name.unicodeScalars) {
+            return decodePayload(scalars.dropFirst(name.unicodeScalars.count))
+                .flatMap(checkedParse)
+                .map { (discriminant, $0) }
+        }
+        guard scalars.first == numericSentinelPrefix else { return .failure(.missingI105Sentinel) }
+        return decodeNumericI105(scalars.dropFirst(), expected: expected)
+    }
+
+    /// A canonical numeric sentinel of `digits` decimal digits at the start of `rest` (the text
+    /// after `n`), and the payload after it.
+    static func numericSentinel(_ rest: Scalars, digits: Int) -> (discriminant: UInt16, payload: Scalars)? {
+        let text = rest.prefix(digits)
+        guard text.count == digits, text.allSatisfy({ ("0"..."9").contains($0) }) else { return nil }
+        let spelled = String(text.map(Character.init))
+        // A leading zero, or a named chain spelled as a number, is not canonical.
+        guard let discriminant = UInt16(spelled),
+              sentinel(for: discriminant) == "\(numericSentinelPrefix)\(spelled)" else {
+            return nil
+        }
+        return (discriminant, rest.dropFirst(digits))
+    }
+
+    /// Reads `rest`, the text after `n`, under each canonical sentinel of one to five digits
+    /// (shortest first, so longest payload first) and resolves the readings. The resource bound
+    /// is checked on every reading before any conversion. Each payload no longer than an ID
+    /// literal's is converted. Of the longer ones only one is: the reading under `expected` when
+    /// there is one, otherwise the first that passes the alphabet and length checks.
+    static func decodeNumericI105(
+        _ rest: Scalars,
+        expected: UInt16?
+    ) -> Result<(discriminant: UInt16, id: AccountIdBytes), AccountIdCommitmentError> {
+        let candidates = (1...maxNumericSentinelDigits).map { numericSentinel(rest, digits: $0) }
+        let checks = candidates.map { candidate in candidate.map { checkPayload($0.payload) } }
+        for check in checks {
+            if case .failure(.decodeResourceLimit)? = check { return .failure(.decodeResourceLimit) }
+        }
+        func isLong(_ index: Int) -> Bool {
+            if case .success(let symbols)? = checks[index] { return symbols > longestIdPayloadSymbols }
+            return false
+        }
+        let preferred = candidates.firstIndex { candidate in
+            guard let candidate, let expected else { return false }
+            return candidate.discriminant == expected
+        }
+        let convertedLong = preferred.flatMap { isLong($0) ? $0 : nil } ?? candidates.indices.first(where: isLong)
+        let readings: [(discriminant: UInt16, reading: NumericReading)?] = candidates.indices.map { index in
+            guard let candidate = candidates[index], let check = checks[index] else { return nil }
+            let reading: NumericReading
+            if case .failure(let error) = check {
+                reading = .undecodable(error)
+            } else if isLong(index) && index != convertedLong {
+                reading = .unread
+            } else {
+                switch decodePayload(candidate.payload) {
+                case .failure(let error):
+                    reading = .undecodable(error)
+                case .success(let bytes):
+                    switch checkedParse(bytes) {
+                    case .success(let id): reading = .id(id)
+                    case .failure(let error): reading = .refused(error)
+                    }
+                }
+            }
+            return (candidate.discriminant, reading)
+        }
+        return resolveNumericReadings(readings, expected: expected)
+    }
+
+    /// The result of a numeric-sentinel literal's readings, shortest sentinel first: its one ID;
+    /// two IDs are ambiguous; otherwise the text error of the reading under `expected`, the first
+    /// parser error, the first text error.
+    static func resolveNumericReadings(
+        _ readings: [(discriminant: UInt16, reading: NumericReading)?],
+        expected: UInt16?
+    ) -> Result<(discriminant: UInt16, id: AccountIdBytes), AccountIdCommitmentError> {
+        let present = readings.compactMap { $0 }
+        var decoded: (discriminant: UInt16, id: AccountIdBytes)?
+        for entry in present {
+            guard case .id(let id) = entry.reading else { continue }
+            if decoded != nil { return .failure(.unsupportedAddressFormat) }
+            decoded = (entry.discriminant, id)
+        }
+        if let decoded { return .success(decoded) }
+        if let expected,
+           let preferred = present.first(where: { $0.discriminant == expected }),
+           case .undecodable(let error) = preferred.reading {
+            return .failure(error)
+        }
+        for entry in present {
+            if case .refused(let error) = entry.reading { return .failure(error) }
+        }
+        for entry in present {
+            if case .undecodable(let error) = entry.reading { return .failure(error) }
+        }
+        return .failure(.missingI105Sentinel)
+    }
+
+    static func base105Digits(_ bytes: [UInt8]) -> [Int] {
         let zeros = bytes.prefix { $0 == 0 }.count
         var number = Array(bytes[zeros...])
         var reversed: [Int] = []
@@ -442,23 +587,33 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
         return Array(repeating: 0, count: zeros) + reversed.reversed()
     }
 
-    private static func bytesOfBase105(_ digits: [Int]) -> [UInt8] {
+    /// Bytes of base-105 `digits`, with one zero byte per leading zero digit. The number is kept
+    /// in little-endian 32-bit limbs, as the Rust reference keeps it.
+    static func bytesOfBase105(_ digits: [Int]) -> [UInt8] {
         let zeros = digits.prefix { $0 == 0 }.count
-        var number = Array(digits[zeros...])
-        var reversed: [UInt8] = []
-        while !number.isEmpty {
-            var remainder = 0
-            var quotient: [Int] = []
-            for digit in number {
-                let accumulator = remainder * symbols.count + digit
-                let next = accumulator / 256
-                remainder = accumulator % 256
-                if !quotient.isEmpty || next != 0 { quotient.append(next) }
+        let base = UInt64(symbols.count)
+        var limbs: [UInt32] = []
+        limbs.reserveCapacity((digits.count - zeros) / 4 + 1)
+        for digit in digits[zeros...] {
+            var carry = UInt64(digit)
+            for index in limbs.indices {
+                let value = UInt64(limbs[index]) * base + carry
+                limbs[index] = UInt32(truncatingIfNeeded: value)
+                carry = value >> 32
             }
-            reversed.append(UInt8(remainder))
-            number = quotient
+            if carry != 0 { limbs.append(UInt32(carry)) }
         }
-        return Array(repeating: 0, count: zeros) + reversed.reversed()
+        var bytes = [UInt8](repeating: 0, count: zeros)
+        var leading = true
+        for limb in limbs.reversed() {
+            for shift in stride(from: 24, through: 0, by: -8) {
+                let byte = UInt8(truncatingIfNeeded: limb >> UInt32(shift))
+                if leading && byte == 0 { continue }
+                leading = false
+                bytes.append(byte)
+            }
+        }
+        return bytes
     }
 
     // Bech32m over hrp `snx` and the bytes regrouped into five-bit values.

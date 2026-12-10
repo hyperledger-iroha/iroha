@@ -7,8 +7,9 @@ All notable changes to `IrohaSwift` are documented in this file.
 - 2026-12-10: `AccountIdBytes`, `AccountIdCommitment` and `AccountIdCommitmentMember` compute the
   50-byte account ID commitments of `specs/account_id_commitment.md` (single key, multisig and
   protocol preimages, BLAKE2b-384 with personalization `iroha:acct:id:v1`), parse IDs with the
-  section 2.3 checks and `ERR_*` codes, and read and write their canonical hex and I105 forms.
-  `Blake2b.hash384(_:personal:)` provides the digest. Nothing uses them yet: `AccountAddress`
+  section 2.3 checks and `ERR_*` codes, and read and write their canonical hex and I105 forms
+  with the section 2.4 text rules (the 16,384-symbol payload bound and the readings of a numeric
+  sentinel). `Blake2b.hash384(_:personal:)` provides the digest. Nothing uses them yet: `AccountAddress`
   keeps the embedded-controller layout until the account ID cutover.
 
 - 2026-11-17: Dense instruction bodies are typed. The native bridge's

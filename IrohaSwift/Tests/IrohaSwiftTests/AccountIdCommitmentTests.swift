@@ -95,7 +95,9 @@ final class AccountIdCommitmentTests: XCTestCase {
                 let discriminant = UInt16(try XCTUnwrap(discriminants[sentinel] as? Int))
                 XCTAssertEqual(id.toI105(chainDiscriminant: discriminant), literal, "\(caseId) \(sentinel)")
                 XCTAssertEqual(try AccountIdBytes.fromI105(literal, expectedDiscriminant: discriminant), id)
-                XCTAssertEqual(try AccountIdBytes.fromI105(literal), id)
+                let decoded = try AccountIdBytes.fromI105(literal)
+                XCTAssertEqual(decoded.discriminant, discriminant, "\(caseId) \(sentinel)")
+                XCTAssertEqual(decoded.id, id, "\(caseId) \(sentinel)")
                 XCTAssertEqual(literal.unicodeScalars.count, vector["i105_chars"] as? Int, caseId)
                 XCTAssertEqual(literal.utf8.count, vector["i105_utf8_bytes"] as? Int, caseId)
             }
@@ -141,8 +143,8 @@ final class AccountIdCommitmentTests: XCTestCase {
                     let expected = try XCTUnwrap(vector["parsed"] as? [String: Any])
                     XCTAssertEqual(className(parsed.accountClass), expected["class"] as? String, caseId)
                     XCTAssertEqual(parsed.curveId.map(Int.init), expected["curve_id"] as? Int, caseId)
-                    try assertWitnessDoesNotBind(vector["admission"] as? [String: Any], authority: parsed)
                 } else {
+                    XCTAssertEqual(vector["outcome"] as? String, "error", caseId)
                     try assertCode(vector) { _ = try AccountIdBytes.parse(input) }
                 }
                 checked.insert(caseId)
@@ -156,11 +158,7 @@ final class AccountIdCommitmentTests: XCTestCase {
                 try assertCode(vector) { _ = try AccountIdBytes.fromCanonicalHex(text) }
                 checked.insert(caseId)
             case "admission":
-                // Admission steps (W1 to W4) belong to the node. The SDK's share is that the ID
-                // it computes from a mismatching witness never equals the authority.
-                if vector["expected_error"] as? String == "AuthorityWitnessMismatch" {
-                    try assertWitnessDoesNotBind(vector, authority: try AccountIdBytes.parse(try authorityBytes(vector)))
-                }
+                break
             default:
                 XCTFail("unknown layer in \(caseId)")
             }
@@ -206,22 +204,206 @@ final class AccountIdCommitmentTests: XCTestCase {
         XCTAssertEqual(hexCode("0x0401"), "ERR_INVALID_LENGTH")
     }
 
-    func testTextDecoderRefusesAnotherChainAndNonCanonicalSpellings() throws {
-        let literals = try XCTUnwrap(positives[0]["i105"] as? [String: String])
-        let sora = try XCTUnwrap(literals["sora"])
-        let test = UInt16(try XCTUnwrap(discriminants["test"] as? Int))
-        XCTAssertThrowsError(try AccountIdBytes.fromI105(sora, expectedDiscriminant: test)) {
-            XCTAssertEqual(($0 as? AccountIdCommitmentError)?.code, "ERR_UNEXPECTED_NETWORK_PREFIX")
+    /// Section 5.3 steps without a transaction, as the Rust vector test checks them: W1 (the
+    /// authority's class), W2 (the witness class), W3 (the witness commitment) and W4 (the
+    /// binding). W2b (N18, N19) is the node's multisig bundle check on a signed transaction; here
+    /// only its precondition is checked, that the witness itself binds to the authority.
+    func testAdmissionVectorsRefuseTheirWitnessBinding() throws {
+        var steps: [String: String] = [:]
+        for vector in negatives {
+            let caseId = try XCTUnwrap(vector["case_id"] as? String)
+            guard let admission = vector["layer"] as? String == "admission"
+                ? vector : vector["admission"] as? [String: Any] else { continue }
+            let authority = try AccountIdBytes.parse(try authorityBytes(admission))
+            let witness = try XCTUnwrap(admission["witness"] as? [String: Any])
+            let step = try XCTUnwrap(admission["expected_step"] as? String)
+            steps[caseId] = step
+            switch step {
+            case "W1":
+                XCTAssertEqual(authority.accountClass, .protocolAccount, caseId)
+            case "W2":
+                XCTAssertNotEqual(try witnessClass(witness), authority.accountClass, caseId)
+            case "W3":
+                XCTAssertThrowsError(try witnessId(witness), caseId) {
+                    XCTAssertEqual($0 as? AccountIdCommitmentInputError, .nonCanonicalMemberOrder, caseId)
+                }
+                let forbidden = try XCTUnwrap(admission["forbidden_id_hex"] as? String)
+                XCTAssertTrue(positives.allSatisfy { $0["id_hex"] as? String != forbidden }, caseId)
+            case "W4":
+                XCTAssertEqual(try witnessClass(witness), authority.accountClass, caseId)
+                XCTAssertNotEqual(try witnessId(witness), authority, caseId)
+            case "W2b":
+                XCTAssertEqual(try witnessId(witness), authority, caseId)
+            default:
+                XCTFail("unknown step in \(caseId)")
+            }
         }
-        XCTAssertThrowsError(try AccountIdBytes.fromI105("x" + sora)) {
-            XCTAssertEqual(($0 as? AccountIdCommitmentError)?.code, "ERR_MISSING_I105_SENTINEL")
+        XCTAssertEqual(steps, [
+            "N13": "W4", "N14": "W4", "N15": "W3", "N16": "W1", "N17": "W2",
+            "N18": "W2b", "N19": "W2b", "N20": "W4",
+        ])
+    }
+
+    func testSentinelsRoundTripAndAnotherChainIsRefusedAfterDecoding() throws {
+        let id = try AccountIdBytes.parse(try hex(positive("V1")["id_hex"]))
+        let protocolId = try AccountIdBytes.parse(try hex(positive("V7")["id_hex"]))
+        let sora = id.toI105(chainDiscriminant: try discriminant("sora"))
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(sora, expectedDiscriminant: try self.discriminant("test")) },
+                       "ERR_UNEXPECTED_NETWORK_PREFIX")
+        XCTAssertTrue(id.toI105(chainDiscriminant: 0).hasPrefix("devQ"))
+        let dev = try AccountIdBytes.fromI105(id.toI105(chainDiscriminant: 0))
+        XCTAssertEqual(dev.discriminant, 0)
+        XCTAssertEqual(dev.id, id)
+        for discriminant: UInt16 in [42, 421, 7, 65_535] {
+            for account in [id, protocolId] {
+                let literal = account.toI105(chainDiscriminant: discriminant)
+                XCTAssertTrue(literal.hasPrefix("n\(discriminant)"), literal)
+                let decoded = try AccountIdBytes.fromI105(literal)
+                XCTAssertEqual(decoded.discriminant, discriminant, literal)
+                XCTAssertEqual(decoded.id, account, literal)
+                XCTAssertEqual(try AccountIdBytes.fromI105(literal, expectedDiscriminant: discriminant), account, literal)
+            }
+            // A protocol ID's first base-105 digit is 1, spelled "2": its payload starts with a
+            // digit, which a greedy reading of the sentinel would take as one more sentinel digit.
+            let literal = Array(protocolId.toI105(chainDiscriminant: discriminant).unicodeScalars)
+            XCTAssertEqual(literal["n\(discriminant)".unicodeScalars.count], "2")
         }
-        XCTAssertThrowsError(try AccountIdBytes.fromI105("sora" + "0" + sora.dropFirst(4))) {
-            XCTAssertEqual(($0 as? AccountIdCommitmentError)?.code, "ERR_INVALID_I105_CHAR")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(id.toI105(chainDiscriminant: 421), expectedDiscriminant: 42) },
+                       "ERR_UNEXPECTED_NETWORK_PREFIX")
+        let testLiteral = try XCTUnwrap((positive("V1")["i105"] as? [String: String])?["test"])
+        let corrupted = String(testLiteral.dropLast()) + (testLiteral.hasSuffix("2") ? "3" : "2")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(corrupted, expectedDiscriminant: try self.discriminant("sora")) },
+                       "ERR_CHECKSUM_MISMATCH")
+    }
+
+    func testTextErrorsFollowSection24() throws {
+        let sora = try XCTUnwrap((positive("V1")["i105"] as? [String: String])?["sora"])
+        func decode(_ literal: String) -> String? { code { _ = try AccountIdBytes.fromI105(literal) } }
+        XCTAssertEqual(decode(String(sora.dropFirst(4))), "ERR_MISSING_I105_SENTINEL")
+        XCTAssertEqual(decode("x" + sora), "ERR_MISSING_I105_SENTINEL")
+        XCTAssertEqual(decode("sora"), "ERR_I105_TOO_SHORT")
+        XCTAssertEqual(decode("soraQ"), "ERR_I105_TOO_SHORT")
+        // A numeric spelling with a leading zero is no sentinel.
+        XCTAssertEqual(decode("n0753" + sora.dropFirst(4)), "ERR_MISSING_I105_SENTINEL")
+        XCTAssertThrowsError(try AccountIdBytes.fromI105(String(sora.dropLast()) + "0")) {
+            XCTAssertEqual($0 as? AccountIdCommitmentError, .invalidI105Char("0"))
         }
-        let id = try AccountIdBytes.fromI105(sora)
-        XCTAssertEqual(try AccountIdBytes.fromI105(id.toI105(chainDiscriminant: 42)).canonicalHex, id.canonicalHex)
-        XCTAssertTrue(id.toI105(chainDiscriminant: 42).hasPrefix("n42"))
+        let bound = AccountIdCommitment.maxI105PayloadSymbols
+        XCTAssertEqual(decode("sora" + String(repeating: "2", count: bound + 1)), "ERR_DECODE_RESOURCE_LIMIT")
+        // The bound is checked before the alphabet.
+        XCTAssertEqual(decode("sora" + String(repeating: "0", count: bound + 1)), "ERR_DECODE_RESOURCE_LIMIT")
+        // Sentinels and symbols are Unicode scalars: a combining mark after "sora" is a payload
+        // symbol outside the alphabet, not part of a character "a" with an accent.
+        XCTAssertEqual(decode("sora\u{301}" + sora.dropFirst(4)), "ERR_INVALID_I105_CHAR")
+    }
+
+    func testResourceBoundIsInclusiveAndCountedInScalars() throws {
+        let bound = AccountIdCommitment.maxI105PayloadSymbols
+        XCTAssertEqual(bound, 16_384)
+        func decode(_ literal: String) -> String? { code { _ = try AccountIdBytes.fromI105(literal) } }
+        XCTAssertEqual(decode("sora" + String(repeating: "2", count: bound)), "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(decode("sora" + String(repeating: "2", count: bound + 1)), "ERR_DECODE_RESOURCE_LIMIT")
+        // Scalars, not UTF-8 bytes: 6,000 kana are 18,000 bytes.
+        XCTAssertEqual(decode("sora" + String(repeating: "ｲ", count: 6_000)), "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(decode("sora" + String(repeating: "ｲ", count: bound + 1)), "ERR_DECODE_RESOURCE_LIMIT")
+        // Scalars, not characters: "2" and a combining mark are one character and two scalars.
+        XCTAssertEqual(decode("sora" + String(repeating: "2\u{301}", count: bound / 2 + 1)), "ERR_DECODE_RESOURCE_LIMIT")
+    }
+
+    func testNumericSentinelsMeetTheResourceBoundBeforeAnyConversion() throws {
+        // In "n42..." the reading n4 has the longest payload, one symbol more than n42.
+        let bound = AccountIdCommitment.maxI105PayloadSymbols
+        let over = "n42" + String(repeating: "2", count: bound)
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(over, expectedDiscriminant: 42) }, "ERR_DECODE_RESOURCE_LIMIT")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(over) }, "ERR_DECODE_RESOURCE_LIMIT")
+        let atBound = "n42" + String(repeating: "2", count: bound - 1)
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(atBound) }, "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(atBound, expectedDiscriminant: 42) }, "ERR_CHECKSUM_MISMATCH")
+    }
+
+    func testOneLongReadingIsConvertedTheExpectedOneElseTheFirst() throws {
+        // The payload after n42 is a valid checksum over 60 bytes with the retired header 0x02;
+        // the readings n4, n429 and n4294 fail their checksum. Every reading is long, so which one
+        // is converted decides the error.
+        let literal = "n4294YGqhuﾀｿybｹｴjTﾍｹﾒﾂﾀbﾒｾﾛRVｹｷｺ1VﾂNｱC2AEｻpgPRﾀﾗfYvｵ7oﾍｶxｺｹﾆｷWｻDYGKhNBﾙﾉkpPQ9SQW"
+        XCTAssertEqual(literal.unicodeScalars.count - 3, 77)
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(literal) }, "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(literal, expectedDiscriminant: 42) }, "ERR_INVALID_NORM_VERSION")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(literal, expectedDiscriminant: 4) }, "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(literal, expectedDiscriminant: 7) }, "ERR_CHECKSUM_MISMATCH")
+    }
+
+    func testNumericRetiredLiteralReportsItsNormalizationVersion() throws {
+        // N7 under the sentinel n123: n1 and n12 fail their checksum, n123 decodes to the retired
+        // header byte. The expected reading's text error comes first, then parser errors.
+        let retired = try XCTUnwrap(negative("N7")["input"] as? String)
+        XCTAssertTrue(retired.hasPrefix("sora"))
+        let respelled = "n123" + retired.dropFirst(4)
+        XCTAssertThrowsError(try AccountIdBytes.fromI105(respelled)) {
+            XCTAssertEqual($0 as? AccountIdCommitmentError, .invalidNormVersion(1))
+        }
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(respelled, expectedDiscriminant: 123) }, "ERR_INVALID_NORM_VERSION")
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105(respelled, expectedDiscriminant: 1) }, "ERR_CHECKSUM_MISMATCH")
+        // n753 spells the named chain sora as a number, so it is no reading.
+        XCTAssertEqual(code { _ = try AccountIdBytes.fromI105("n753" + retired.dropFirst(4)) }, "ERR_CHECKSUM_MISMATCH")
+    }
+
+    func testTwoIdsUnderTwoSentinelsAreAmbiguous() throws {
+        let single = try AccountIdBytes.parse(try hex(positive("V1")["id_hex"]))
+        let protocolId = try AccountIdBytes.parse(try hex(positive("V7")["id_hex"]))
+        let both: [(discriminant: UInt16, reading: AccountIdBytes.NumericReading)?] = [
+            (4, .id(protocolId)), (42, .id(single)), nil, nil, nil,
+        ]
+        for expected: UInt16? in [nil, 4, 42] {
+            XCTAssertEqual(resolved(both, expected), "ERR_UNSUPPORTED_ADDRESS_FORMAT")
+        }
+        let one: [(discriminant: UInt16, reading: AccountIdBytes.NumericReading)?] = [
+            (4, .undecodable(.checksumMismatch)), (42, .id(single)), nil, nil, nil,
+        ]
+        let found = try AccountIdBytes.resolveNumericReadings(one, expected: 4).get()
+        XCTAssertEqual(found.discriminant, 42)
+        XCTAssertEqual(found.id, single)
+    }
+
+    func testNumericErrorsPreferTheExpectedReadingThenParserErrors() {
+        let readings: [(discriminant: UInt16, reading: AccountIdBytes.NumericReading)?] = [
+            (4, .undecodable(.checksumMismatch)),
+            (42, .refused(.invalidNormVersion(1))),
+            (422, .unread),
+            (4222, .undecodable(.invalidI105Char("0"))),
+            nil,
+        ]
+        for expected: UInt16? in [nil, 42, 422] {
+            XCTAssertEqual(resolved(readings, expected), "ERR_INVALID_NORM_VERSION")
+        }
+        XCTAssertEqual(resolved(readings, 4222), "ERR_INVALID_I105_CHAR")
+        XCTAssertEqual(resolved([readings[0], readings[3], nil, nil, nil], nil), "ERR_CHECKSUM_MISMATCH")
+        XCTAssertEqual(resolved([nil, nil, nil, nil, nil], nil), "ERR_MISSING_I105_SENTINEL")
+    }
+
+    func testNoLiteralReadsAsAnIdUnderTwoSentinels() {
+        // The 66-symbol reading must be a protocol ID, whose first digit is 1; the 65-symbol
+        // reading is its other 59 digits, whose header byte is 0x02 or 0x03, which no class has.
+        for digest: UInt8 in [0x00, 0xFF] {
+            let protocolBytes = [AccountIdClass.protocolAccount.header, 0x00] + [UInt8](repeating: digest, count: 48)
+            let digits = AccountIdBytes.base105Digits(protocolBytes)
+            XCTAssertEqual(digits.count, AccountIdBytes.longestIdPayloadSymbols - AccountIdBytes.checksumLength)
+            XCTAssertEqual(digits.first, 1)
+            let rest = AccountIdBytes.bytesOfBase105(Array(digits.dropFirst()))
+            XCTAssertEqual(rest.count, AccountIdCommitment.idLength)
+            XCTAssertTrue(rest.first == 0x02 || rest.first == 0x03)
+            XCTAssertThrowsError(try AccountIdBytes.parse(Data(rest)))
+        }
+    }
+
+    func testBase105RoundTripsLeadingZeroBytes() {
+        let number = [UInt8](repeating: 0, count: 3) + [UInt8](repeating: 0xFF, count: 47)
+        let digits = AccountIdBytes.base105Digits(number)
+        XCTAssertEqual(Array(digits.prefix(3)), [0, 0, 0])
+        XCTAssertEqual(AccountIdBytes.bytesOfBase105(digits), number)
+        let zero = [UInt8](repeating: 0, count: 50)
+        XCTAssertEqual(AccountIdBytes.base105Digits(zero), [Int](repeating: 0, count: 50))
+        XCTAssertEqual(AccountIdBytes.bytesOfBase105([Int](repeating: 0, count: 50)), zero)
     }
 
     func testIdsOrderByTheirBytes() throws {
@@ -233,37 +415,74 @@ final class AccountIdCommitmentTests: XCTestCase {
 
     // MARK: helpers
 
-    private func assertWitnessDoesNotBind(_ admission: [String: Any]?, authority: AccountIdBytes) throws {
-        guard let admission else { return }
-        let witness = try XCTUnwrap(admission["witness"] as? [String: Any])
-        let computed: AccountIdBytes
+    /// The ID a witness commits to; throws the input error of a malformed witness.
+    private func witnessId(_ witness: [String: Any]) throws -> AccountIdBytes {
         switch witness["kind"] as? String {
         case "single":
             if let from = witness["key_from"] as? String {
-                let vector = try XCTUnwrap(positives.first { $0["case_id"] as? String == from })
-                let controller = try XCTUnwrap(vector["controller"] as? [String: Any])
-                computed = try AccountIdBytes.singleKey(
+                let controller = try XCTUnwrap(positive(from)["controller"] as? [String: Any])
+                return try AccountIdBytes.singleKey(
                     algorithm: try XCTUnwrap(controller["algorithm"] as? String),
                     publicKey: try hex(controller["public_key_hex"])
                 )
-            } else {
-                computed = try AccountIdBytes.singleKey(
-                    algorithm: try XCTUnwrap(witness["algorithm"] as? String),
-                    publicKey: try hex(witness["public_key_hex"])
-                )
             }
+            return try AccountIdBytes.singleKey(
+                algorithm: try XCTUnwrap(witness["algorithm"] as? String),
+                publicKey: try hex(witness["public_key_hex"])
+            )
         case "multisig":
-            let vector = try XCTUnwrap(positives.first { $0["case_id"] as? String == witness["members_from"] as? String })
-            let controller = try XCTUnwrap(vector["controller"] as? [String: Any])
-            computed = try AccountIdBytes.multisig(
-                version: 1,
+            let controller = try XCTUnwrap(
+                positive(try XCTUnwrap(witness["members_from"] as? String))["controller"] as? [String: Any]
+            )
+            var members = try membersOf(controller)
+            if let order = witness["member_order"] as? [String] {
+                members = try order.map { name in try XCTUnwrap(members.first { $0.algorithm == name }) }
+            }
+            return try AccountIdBytes.multisig(
+                version: UInt8(try XCTUnwrap(controller["version"] as? Int)),
                 threshold: UInt16(try XCTUnwrap(controller["threshold"] as? Int)),
-                members: try membersOf(controller)
+                members: members
             )
         default:
-            return XCTFail("unknown witness kind")
+            throw CocoaError(.coderInvalidValue)
         }
-        XCTAssertNotEqual(computed, authority, admission["case_id"] as? String ?? "")
+    }
+
+    private func witnessClass(_ witness: [String: Any]) throws -> AccountIdClass {
+        switch witness["kind"] as? String {
+        case "single": return .singleKey
+        case "multisig": return .multisig
+        default: throw CocoaError(.coderInvalidValue)
+        }
+    }
+
+    private func positive(_ caseId: String) throws -> [String: Any] {
+        try XCTUnwrap(positives.first { $0["case_id"] as? String == caseId }, caseId)
+    }
+
+    private func negative(_ caseId: String) throws -> [String: Any] {
+        try XCTUnwrap(negatives.first { $0["case_id"] as? String == caseId }, caseId)
+    }
+
+    private func discriminant(_ sentinel: String) throws -> UInt16 {
+        UInt16(try XCTUnwrap(discriminants[sentinel] as? Int))
+    }
+
+    /// The `ERR_*` code `body` throws, or `nil` when it returns.
+    private func code(_ body: () throws -> Void) -> String? {
+        do {
+            try body()
+            return nil
+        } catch {
+            return (error as? AccountIdCommitmentError)?.code ?? "\(error)"
+        }
+    }
+
+    private func resolved(
+        _ readings: [(discriminant: UInt16, reading: AccountIdBytes.NumericReading)?],
+        _ expected: UInt16?
+    ) -> String? {
+        code { _ = try AccountIdBytes.resolveNumericReadings(readings, expected: expected).get() }
     }
 
     private func authorityBytes(_ vector: [String: Any]) throws -> Data {
