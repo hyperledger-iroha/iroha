@@ -847,6 +847,80 @@ mod tests {
         }
     }
     #[test]
+    fn frontier_push_writes_the_append_slot_at_every_level() {
+        let empty_roots = super::confidential_empty_subtree_roots_v3();
+        let depth = super::CONFIDENTIAL_TREE_DEPTH_V2;
+        // Position 2^h - 1 stores its subtree at level h; at h = depth the carry
+        // consumes every slot. The other positions end in trailing-ones runs of
+        // several lengths under set and unset higher bits.
+        let mut positions = (0..=depth)
+            .map(|height| (1_usize << height) - 1)
+            .collect::<Vec<_>>();
+        positions.extend([
+            0b1000_0000_0000_0000_usize,
+            0b0011_1111_1111_1110,
+            0b1011_1111_1111_1111,
+            0b0101_1111_1111_1111,
+            0b1101_1111_1111_1111,
+            0b1110_1111_1111_1111,
+            0b0100_0011_1111_1111,
+            0b1000_0001_1111_1111,
+            0b1111_1110_1111_1111,
+            0b1010_0000_0111_1111,
+            0b1111_1111_0111_1111,
+            0b0101_0101_0011_1111,
+        ]);
+        for position in positions {
+            let scalar = |value: usize| {
+                super::Scalar::from(u64::try_from(value).expect("test value fits u64"))
+            };
+            // The frontier a `position`-leaf prefix leaves: one stored subtree per set bit.
+            let frontier: [Option<super::Scalar>; super::CONFIDENTIAL_TREE_DEPTH_V2] =
+                core::array::from_fn(|level| {
+                    ((position >> level) & 1 == 1).then(|| scalar(position * 64 + level + 1))
+                });
+            let node = scalar(position + 7);
+            let mut pushed = frontier;
+            let mut appended = frontier;
+            super::push_confidential_tree_leaf_v3(position, node, &mut pushed)
+                .expect("push onto the prefix frontier");
+            super::append_confidential_tree_leaf_v3(position, node, &mut appended, &empty_roots)
+                .expect("append onto the prefix frontier");
+            assert_eq!(pushed, appended, "frontier after position {position:#b}");
+            // The write itself, derived independently: the leaf merges with the
+            // stored subtree of every trailing set bit and lands at the first unset
+            // bit, whose slot is empty before the push.
+            let carry = usize::try_from(position.trailing_ones()).expect("bit count fits usize");
+            let mut stored = node;
+            for left in &frontier[..carry.min(depth)] {
+                stored = super::merkle_parent_v3(left.expect("set bit has a subtree"), stored);
+            }
+            for (level, slot) in pushed.iter().enumerate() {
+                let expected = match level.cmp(&carry) {
+                    core::cmp::Ordering::Less => None,
+                    core::cmp::Ordering::Equal => Some(stored),
+                    core::cmp::Ordering::Greater => frontier[level],
+                };
+                assert_eq!(*slot, expected, "position {position:#b}, level {level}");
+            }
+        }
+    }
+    #[test]
+    fn linear_root_matches_last_prefix_root_past_level_nine() {
+        // Position 511 is the first whose frontier write lands at level 9; the
+        // 513-leaf root reads that stored subtree.
+        let commitments = seeded_commitments_v3(0x5EED_0006, 513);
+        let prefix_roots = super::compute_confidential_prefix_roots_v3(&commitments)
+            .expect("canonical prefix roots");
+        for size in [511_usize, 512, 513] {
+            assert_eq!(
+                super::compute_confidential_root_v3(&commitments[..size]),
+                Ok(prefix_roots[size - 1]),
+                "{size}-leaf root"
+            );
+        }
+    }
+    #[test]
     fn linear_root_matches_last_prefix_root_at_edges_and_seeded_sizes() {
         let longest = 300_usize;
         let commitments = seeded_commitments_v3(0x5EED_0001, longest);
