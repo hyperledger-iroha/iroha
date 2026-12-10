@@ -830,7 +830,7 @@ immediately.
 | `StreamTokenGatewayCheckV1` (`sorafs/stream_token_gateway/native/check.rs`) | none: membership in the current policy's maps stands in for a witness | | | | stateless `validate_binding`: `expected_operator != expected_observer` only, key disjointness dropped; then Core `roles()`: both IDs members of the current policy's maps (gateway Check rule below) | stateless: `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`; `roles()`: Core `TransitionError::BindingMismatch` |
 | `SignerPurposeBindingV1::MusubiProviderAttestation` (`sorafs_manifest/src/signer/protocol.rs`; irohad `external_software_signer/musubi_subject.rs`, `musubi_attestation.rs`) | `provider_owner_controller`, `completion_signer_controller` | `Vec<u8>`, canonical Norito `AccountController` | each after its account field | yes (governed policy digest) | canonical decode within `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`; `account_id()` equals the account bytes; all before any private-key operation; member weights and thresholds then read from these controllers | the daemon's existing invalid-binding refusal |
 | Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1` and its digest domain are deleted, because the ID already commits to the controller | `MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification` |
-| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
+| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`, and Python `PythonAccountOnboardingPlanReceiptV1` with `verify_python_account_onboarding_receipt_v1`, `iroha_python_rs/src/lib.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
 | Prepared onboarding and prepared transaction payloads signed by the server authority (Torii `routing.rs` `account_onboarding_receipt_signature_is_valid`, `prepared_transaction_payload_signature_is_valid`; client `verify_account_onboarding_prepared_transaction_v1`, `verify_account_faucet_prepared_transaction_v1`, `verify_account_onboarding_proof_required_result_v1` and the SDK mirrors) | none: every verifier already holds the key | | | | Torii: its configured onboarding or faucet signer key, bound with `bind_signer_key`; clients: the `authority_public_key` of the plan receipt they verified first (onboarding prepared and proof-required results) or of the retained faucet advertisement (faucet), bound to the same authority; then the server signature | existing verification failures |
 | `AccountFaucetAdvertisement` (`iroha_torii_shared/src/account_faucet_policy.rs`) | `authority_public_key` | `PublicKey` | after `authority` | not signed: clients retain the advertisement and pin the authority ID | `AccountId::new(authority_public_key) ==` pinned faucet authority; the prepared claim envelope's signature then verifies under that key | the existing prepared-envelope verification failure |
 | POS manifest in the example apps (`examples/android/retail-wallet/.../PosManifest.kt`, `examples/ios/NoritoDemo/Sources/PosManifest.swift`) | `operator_public_key` | 32-byte Ed25519 key | next to the operator signature | no | `AccountId::new(key) ==` operator ID; signature | the example parser's error |
@@ -929,6 +929,24 @@ the key from configuration in the shape of the stream-token observer's
   3,456 characters, ML-DSA-65 (1,952) 2,604 and Ed25519 44. A decoded length
   that is not a valid key of the algorithm is refused as invalid signature
   material before verification.
+- **Before the requirement** (phase 1, section 9.4) the header is optional.
+  Canonical HTTP auth neither reads nor refuses it:
+  `validate_canonical_request_singleton_headers` (`app_auth.rs`) names five
+  headers (`X-Iroha-Account`, `X-Iroha-Signature`, `X-Iroha-Timestamp-Ms`,
+  `X-Iroha-Nonce`, `X-Iroha-Witness`), and nothing refuses an unknown one. MCP
+  does refuse it: the target authentication header map admits only those five
+  names (`mcp.rs` `is_canonical_account_auth_header`; "unexpected ... in target
+  authentication header map") until that list names it. Clients and SDK
+  transports outside a browser may send the header before Torii reads it; the
+  Rust client does (`canonical_request_public_key_header_value`,
+  `client/canonical_request_auth.rs`). A browser transport (for example
+  JavaScript `toriiBrowserClient.js`) sends it only once the CORS allow-lists
+  listed below name `x-iroha-public-key` and are deployed: a browser sends a
+  custom header only after a preflight whose `Access-Control-Allow-Headers`
+  names it, and today's lists do not, so the request fails at the preflight.
+  The Taira edge answers the preflight itself (`return 204` for `OPTIONS`, with
+  its own list), so the edge list and Torii's `[torii.cors]` list must both
+  name it (section 9.2).
 - **Multisig:** `CanonicalRequestWitnessV1` (`soracloud/schema.rs`) gains
   `policy: MultisigPolicy`, and its signature entries become
   `{member: u16, signature}`; `X-Iroha-Signature` and `X-Iroha-Public-Key` are
@@ -938,7 +956,32 @@ the key from configuration in the shape of the stream-token observer's
   fits the largest configurable head (1 MiB). The default `max_header_bytes`
   (64 KiB) admits about 48 KB of decoded witness; a 2-of-3 ML-DSA-65 witness is
   about 12.5 KB (16.7 KB in base64). Larger policies need an operator-raised
-  head budget or the body form, which carries the same fields.
+  head budget or the body form, which carries the same fields (open item 28).
+- **Proxies in front of Torii.** Torii's head budget is
+  `torii.transport.http.max_header_bytes` (`iroha_config`
+  `defaults::torii::transport::http::MAX_HEADER_BYTES`, 64 KiB, configurable
+  from 8 KiB to 1 MiB). It bounds the whole HTTP/1 request head, and Taira's
+  `config.toml` keeps the default. A proxy that admits less refuses requests
+  Torii would admit. nginx's default `large_client_header_buffers 4 8k` limits
+  one header field, name included, to one 8 KiB buffer and answers 400 above
+  it. The repository's Taira edge configuration and its renderer set neither
+  `large_client_header_buffers` nor `client_header_buffer_size`, and the edge
+  hosts' main `nginx.conf` is not in the repository. Against 8 KiB:
+  - `X-Iroha-Public-Key`: Ed25519, ML-DSA-65 and ML-DSA-87 values fit. Values
+    above about 8,170 characters do not: an SM2 key whose distinguishing
+    identifier exceeds about 6,060 bytes, up to the 11,012-character bound.
+  - `X-Iroha-Witness`: a witness above about 6.1 KB of canonical bytes does
+    not fit. Today's witness with two ML-DSA-65 signatures already exceeds it:
+    each entry carries the signer key (1,952 bytes) and the signature (3,309
+    bytes), so the two entries alone are 10,522 bytes (14,032 base64
+    characters) before the subject account adds the policy it embeds. After
+    the cutover two ML-DSA-65 signatures alone are 6,618 bytes (8,824
+    characters), and the 2-of-3 ML-DSA-65 witness above is 16.7 KB in
+    base64.
+
+  Every proxy on the path to Torii therefore needs a header buffer of at least
+  Torii's `max_header_bytes` for those requests to reach Torii (section 9.2
+  for Taira).
 - **Witness layout and order.** `policy` is the last field, after
   `signatures`, as policy witnesses are in section 6.2. The signing preimage
   (`iroha_torii_shared/src/canonical_request_witness.rs`
@@ -1012,12 +1055,13 @@ later only together with that contract.
   path in `lib.rs`; `amx_approval_proof.rs`, `sorafs/api.rs`,
   `sorafs/hedging_billing_api.rs`; MCP `canonical_auth` schemas and header
   constants in `mcp.rs` (`canonical_signature_tuple_headers_schema`,
-  `vpn_canonical_auth_account_header_value`); the OpenAPI security
-  requirements generated into `crates/iroha_torii/assets/openapi/torii.json`,
+  `vpn_canonical_auth_account_header_value`,
+  `is_canonical_account_auth_header`); the OpenAPI security requirements
+  generated into `crates/iroha_torii/assets/openapi/torii.json`,
   `artifacts/openapi/torii.json` and `artifacts/openapi/versions/current/torii.json`.
-- CORS allow-lists: `configs/soranexus/taira/config.toml`,
-  `configs/soranexus/taira/taira-explorer.nginx.conf`,
-  `scripts/render_taira_edge_nginx_conf.py`.
+- CORS allow-lists: `configs/soranexus/taira/config.toml` (`[torii.cors]`
+  `allowed_headers`), `configs/soranexus/taira/taira-explorer.nginx.conf`,
+  `scripts/render_taira_edge_nginx_conf.py` (`PUBLIC_TORII_CORS_HEADERS`).
 - Rust client: `account_signed_request` and its call sites in
   `iroha/src/client.rs`, `client/canonical_request_auth.rs`,
   `client/operator_request_auth.rs`, and the request builders in `client/nexus.rs`,
@@ -1238,13 +1282,19 @@ Finalizers that gain a parameter:
 | --- | --- |
 | `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
 | `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
-| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export and JNI `nativeFinalizeAccountReadPermissionMultisig` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
-| Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key; `PyAccountId.public_key_hex` is removed |
+| `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
+| `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy; the member key derives from the private key |
+| Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key, and it builds with `try_build_with_signature`; `PyAccountId.public_key_hex` (Python `AccountId.public_key_hex`) and its helper `require_single_signatory` are removed, and its callers in `iroha_python/client.py` (`_verify_prepared_transaction_authentication_v1`, `_copy_account_onboarding_proof_required_v1`) take the key that section 6.2 names for prepared payloads |
 | `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` | the 32-byte Ed25519 account public key |
 
 No SDK calls the three Connect approval exports; only the bridge changes.
-Exports that sign with a private key derive the witness from it and gain no
-parameter. The JavaScript host (`crates/iroha_js_host/src/lib.rs`) gains none
+Single-key exports that sign with a private key derive the witness from it and
+gain no parameter; a multisig export also takes the policy, which a private key
+does not give. The three read-permission exports share
+`account_read_permission_multisig_builder`, which binds the policy with
+`authority.bind_signer_policy(Some(&policy))` before it builds and admits only
+a threshold-1 policy with one member; the member key comes from that policy,
+not the ID. The JavaScript host (`crates/iroha_js_host/src/lib.rs`) gains none
 either: `finalize_signed_transaction` already receives the signer's
 `publicKey`, which becomes the witness, and it and
 `build_transfer_asset_payload` and `transaction_signing_algorithm` take the
@@ -1719,6 +1769,25 @@ Consequences:
   Minamoto adopts, `AccountId` is part of its live selection and cannot change
   for that network's lifetime except through new definitions for everything
   that names it.
+
+Taira deployment requirements, in the order they are needed. Both are
+additive, deployable to the current chain, and live in Taira's node
+configuration and edge renderer:
+
+1. **Proxy header buffers, now.** Every nginx server on the path to Torii (the
+   public edge and the listeners that `render_validator_listeners_conf` and
+   `render_private_backend_listeners_conf` emit) admits one header field of
+   Torii's `max_header_bytes` (section 6.3). Today's canonical requests with a
+   multisig witness carrying two ML-DSA-65 signatures already exceed nginx's
+   default 8 KiB buffer, and after the cutover so do larger witnesses and the
+   longest SM2 keys in `X-Iroha-Public-Key`.
+2. **CORS allow-lists, before any browser transport sends
+   `X-Iroha-Public-Key`.** Torii's `[torii.cors]` `allowed_headers`
+   (`configs/soranexus/taira/config.toml`) and the edge's
+   `Access-Control-Allow-Headers` (`taira-explorer.nginx.conf`, rendered from
+   `PUBLIC_TORII_CORS_HEADERS` in `scripts/render_taira_edge_nginx_conf.py`)
+   name `x-iroha-public-key` and are deployed (section 6.3). This is at the
+   latest before the fresh genesis, from which Torii requires the header.
 
 Inventory: what Taira's fresh genesis invalidates beyond the regeneration
 list of section 9.1, and the decision each needs. Nothing here is decided.
@@ -2259,7 +2328,11 @@ Every commit compiles and passes its tests. The cutover lands in four phases.
      its own. The section 6.2 object fields arrive with their objects in
      phase 2, step 3;
    - the Core fee sites bill `fee_metered_bytes` (section 5.8);
-   - Torii accepts an optional `X-Iroha-Public-Key` (section 6.3);
+   - Torii accepts an optional `X-Iroha-Public-Key` (section 6.3): canonical
+     HTTP auth already ignores it, and the MCP target-header list names it.
+     Clients and SDK transports outside a browser may send it from this
+     phase; a browser transport sends it only once Taira's CORS allow-lists
+     name it and are deployed (section 9.2);
    - the SDKs gain the commitment helpers (section 6.7).
 2. **Cutover series.** A declared series of compiling commits carries and
    checks every witness while the ID still embeds the controller. The binding
@@ -2861,6 +2934,15 @@ Still open:
     defaults become protocol or profile accounts, and what is the sponsor-vault
     key's provenance? Which of them Minamoto's genesis committed needs State
     (open item 19).
+28. The body form of the canonical-request witness (section 6.3) is not
+    specified, and Torii has none: `app_auth.rs` reads the witness only from
+    `X-Iroha-Witness`, and the canonical request hash covers the body. A
+    witness above about 6.1 KB reaches Torii only through proxies whose header
+    buffers are raised (section 9.2), and one above about 48 KB only with a
+    raised `max_header_bytes`. Decision needed: specify a body form, or drop it
+    and require every deployment to size its proxies and Torii head budget for
+    the largest witness it admits, with or without a smaller limit at the
+    public edge.
 
 ## Appendix A. Reference algorithm
 
