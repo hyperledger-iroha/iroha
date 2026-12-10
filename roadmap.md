@@ -1,8 +1,40 @@
 # Roadmap (Open Work Only)
 
-Last updated: 2026-05-04
+Last updated: 2026-12-10
 
 Completed history lives in `status.md`. This file should only track unfinished work.
+
+## Trigger system
+
+- Record pipeline-trigger executions in `BlockResult` so the entrypoint Merkle
+  tree, `result_merkle_root` and the FASTPQ `tx_set_hash` cover them.
+  - Introduce `TransactionEntrypoint::Pipeline` (Norito layout change, needs a
+    roundtrip/versioning pass in `iroha_data_model`) instead of reusing the
+    `TimeTriggerEntrypoint` hash shape, and add `pipeline_triggers` alongside
+    `time_triggers` in the block result.
+  - Until that lands, the FASTPQ transcript set can contain transcripts produced
+    by pipeline triggers whose entrypoint hash is absent from `tx_set_hash`, so the
+    block cannot tie those transcripts to an attested execution the way it does for
+    time triggers. Keep the `TODO:` in `StateBlock::execute_pipeline_trigger` in
+    sync with this item.
+- Replace the bit-packed NFT sequence bases handed to trigger invocations.
+  - `time_trigger_nft_seq_base` computes `(height << 32 | index) << 8` and clamps
+    to `u64::MAX & !0xFF` once that no longer fits, i.e. for every block height
+    `>= 2^24`, so all time invocations in all such blocks share one base.
+  - `pipeline_trigger_nft_seq_base` masks instead of clamping, but still spends 24
+    bits each on height and invocation index, so a height aliases itself 2^24
+    blocks later and an index 2^24 matches later (both pinned by tests).
+  - A derivation over `(phase, height, index)` that is not bit-packed would lift
+    both ceilings and make the phase tag unnecessary. It changes the NFT ids minted
+    by trigger executions, so it needs a deliberate state-affecting decision rather
+    than a drive-by fix.
+- Decide whether `on pipeline merge` / `on pipeline witness` should be dropped
+  from the Kotodama grammar entirely rather than rejected at compile time, and
+  whether `PipelineEventFilterBox::{Merge, Witness}` should be removed from the
+  data model once no subscriber-facing API depends on them.
+- Add a black-box integration test in `crates/iroha_core/tests/` that registers a
+  pipeline trigger through a real multi-peer network and asserts it fires in the
+  block after registration.
 
 ## Validation corridor
 

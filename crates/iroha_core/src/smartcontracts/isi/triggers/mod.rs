@@ -274,6 +274,18 @@ pub mod isi {
             ));
         }
 
+        // Pipeline triggers only observe statuses that every peer derives from the same
+        // block, so a registration matching anything else could never fire. Reject it
+        // instead of storing a dead trigger. `ActionCandidate::validate` enforces the
+        // same policy for programmatically built `Action`s.
+        if let EventFilterBox::Pipeline(filter) = new_trigger.action().filter()
+            && let Some(reason) = filter.nondeterministic_dispatch_reason()
+        {
+            return Err(Error::InvalidParameter(
+                InvalidParameterError::SmartContract(reason.to_owned()),
+            ));
+        }
+
         // If a time trigger is scheduled at or before the current block creation time,
         // shift its start strictly after the current block to prevent immediate firing.
         if let EventFilterBox::Time(time_filter) = new_trigger.action().filter()
@@ -1496,6 +1508,89 @@ mod tests {
             ),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pipeline_trigger_registration_rejects_filters_that_are_never_dispatched() {
+        use iroha_data_model::events::pipeline::{
+            BlockEventFilter, MergeLedgerEventFilter, PipelineEventFilterBox,
+            TransactionEventFilter, TransactionStatus,
+        };
+        use iroha_data_model::nexus::LaneId;
+
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        let world = World::with(
+            [Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&ALICE_ID)],
+            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+            [],
+        );
+        let state = State::new(world, kura, query_handle);
+
+        let block = new_dummy_block();
+        let mut state_block = state.block(block.as_ref().header());
+
+        let rejected = [
+            (
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Queued),
+                ),
+                "Approved or Rejected",
+            ),
+            (
+                PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_lane_id(LaneId::SINGLE),
+                ),
+                "lane_id/dataspace_id",
+            ),
+            (
+                PipelineEventFilterBox::Merge(MergeLedgerEventFilter::default()),
+                "merge-ledger",
+            ),
+        ];
+
+        for (index, (filter, expected)) in rejected.into_iter().enumerate() {
+            let mut stx = state_block.transaction();
+            let trigger = Trigger::new(
+                TriggerId::from_str(&format!("pipeline_reject_{index}")).expect("valid trigger id"),
+                Action {
+                    executable: Executable::Instructions(Vec::<InstructionBox>::new().into()),
+                    repeats: Repeats::Exactly(1),
+                    authority: ALICE_ID.clone(),
+                    filter: EventFilterBox::Pipeline(filter),
+                    retry_policy: None,
+                    metadata: Metadata::default(),
+                },
+            );
+            let err = Register::trigger(trigger)
+                .execute(&ALICE_ID, &mut stx)
+                .expect_err("an undispatchable pipeline filter must be rejected");
+            match err {
+                InstructionExecutionError::InvalidParameter(
+                    InvalidParameterError::SmartContract(msg),
+                ) => assert!(msg.contains(expected), "unexpected message: {msg}"),
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        // A wildcard block filter is dispatched (block `Approved`), so it stays registrable.
+        let mut stx = state_block.transaction();
+        let trigger = Trigger::new(
+            TriggerId::from_str("pipeline_block_accept").expect("valid trigger id"),
+            Action {
+                executable: Executable::Instructions(Vec::<InstructionBox>::new().into()),
+                repeats: Repeats::Exactly(1),
+                authority: ALICE_ID.clone(),
+                filter: EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
+                    BlockEventFilter::default(),
+                )),
+                retry_policy: None,
+                metadata: Metadata::default(),
+            },
+        );
+        Register::trigger(trigger)
+            .execute(&ALICE_ID, &mut stx)
+            .expect("a wildcard block pipeline filter must stay registrable");
     }
 
     #[test]

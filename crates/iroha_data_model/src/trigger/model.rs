@@ -367,8 +367,14 @@ pub mod action {
         use super::*;
         use crate::{
             account::AccountId,
-            events::execute_trigger::ExecuteTriggerEventFilter,
-            events::time::{ExecutionTime, Schedule, TimeEventFilter},
+            events::{
+                execute_trigger::ExecuteTriggerEventFilter,
+                pipeline::{
+                    BlockEventFilter, BlockStatus, PipelineEventFilterBox, TransactionEventFilter,
+                    TransactionStatus,
+                },
+                time::{ExecutionTime, Schedule, TimeEventFilter},
+            },
             transaction::{Executable, IvmBytecode},
             trigger::TriggerId,
         };
@@ -410,6 +416,96 @@ pub mod action {
                 Repeats::Exactly(1),
                 authority,
                 ExecuteTriggerEventFilter::new().under_authority(other),
+            );
+        }
+
+        #[test]
+        fn accept_deterministic_pipeline_filters() {
+            let authority = account_in("wonderland");
+            let rejected = crate::transaction::error::TransactionRejectionReason::Validation(
+                crate::ValidationFail::InternalError("boom".to_owned()),
+            );
+
+            for filter in [
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new(),
+                )),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Approved),
+                )),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new()
+                        .for_status(TransactionStatus::Rejected(Box::new(rejected.clone()))),
+                )),
+                EventFilterBox::Pipeline(
+                    PipelineEventFilterBox::Block(BlockEventFilter::default()),
+                ),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Approved),
+                )),
+            ] {
+                let action = Action::new(
+                    sample_executable(),
+                    Repeats::Indefinitely,
+                    authority.clone(),
+                    filter.clone(),
+                );
+                assert_eq!(action.filter(), &filter);
+            }
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "pipeline trigger filters may only match transaction status Approved or Rejected"
+        )]
+        fn reject_nondeterministic_pipeline_transaction_filter() {
+            Action::new(
+                sample_executable(),
+                Repeats::Indefinitely,
+                account_in("wonderland"),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new().for_status(TransactionStatus::Queued),
+                )),
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "pipeline trigger filters may only match block status Approved")]
+        fn reject_nondeterministic_pipeline_block_filter() {
+            Action::new(
+                sample_executable(),
+                Repeats::Indefinitely,
+                account_in("wonderland"),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
+                    BlockEventFilter::default().for_status(BlockStatus::Committed),
+                )),
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "lane_id/dataspace_id")]
+        fn reject_pipeline_filter_pinning_local_routing() {
+            Action::new(
+                sample_executable(),
+                Repeats::Indefinitely,
+                account_in("wonderland"),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
+                    TransactionEventFilter::new()
+                        .for_lane_id(iroha_data_model::nexus::LaneId::new(7)),
+                )),
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "merge-ledger pipeline events are not dispatched to triggers")]
+        fn reject_merge_pipeline_filter() {
+            Action::new(
+                sample_executable(),
+                Repeats::Indefinitely,
+                account_in("wonderland"),
+                EventFilterBox::Pipeline(PipelineEventFilterBox::Merge(
+                    iroha_data_model::events::pipeline::MergeLedgerEventFilter::default(),
+                )),
             );
         }
 
@@ -661,6 +757,16 @@ pub mod action {
             pub(super) fn validate(self) -> Result<Action, &'static str> {
                 if matches!(self.filter, EventFilterBox::TriggerCompleted(_)) {
                     return Err("TriggerCompleted cannot be used as filter for triggering actions");
+                }
+
+                // Pipeline triggers only observe statuses every peer derives from the same
+                // block; reject filters that could never fire instead of storing dead
+                // triggers. `register_trigger_internal` re-checks the same policy because
+                // `Trigger` values can also be built and deserialized programmatically.
+                if let EventFilterBox::Pipeline(filter) = &self.filter
+                    && let Some(reason) = filter.nondeterministic_dispatch_reason()
+                {
+                    return Err(reason);
                 }
 
                 if self.retry_policy.is_some()

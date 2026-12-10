@@ -19,10 +19,7 @@ use iroha_data_model::{
         EventFilterBox,
         data::DataEventFilter,
         execute_trigger::ExecuteTriggerEventFilter,
-        pipeline::{
-            BlockEventFilter, MergeLedgerEventFilter, PipelineEventFilterBox,
-            TransactionEventFilter, WitnessEventFilter,
-        },
+        pipeline::{BlockEventFilter, PipelineEventFilterBox, TransactionEventFilter},
         time::{ExecutionTime, Schedule, TimeEventFilter},
     },
     metadata::Metadata,
@@ -1225,11 +1222,14 @@ fn analyze_trigger(
                 TriggerPipelineFilter::Block => {
                     PipelineEventFilterBox::Block(BlockEventFilter::default())
                 }
-                TriggerPipelineFilter::Merge => {
-                    PipelineEventFilterBox::Merge(MergeLedgerEventFilter::default())
-                }
-                TriggerPipelineFilter::Witness => {
-                    PipelineEventFilterBox::Witness(WitnessEventFilter::default())
+                TriggerPipelineFilter::Merge | TriggerPipelineFilter::Witness => {
+                    return Err(SemanticError {
+                        message: format!(
+                            "trigger `{}`: `on pipeline merge`/`on pipeline witness` are never \
+                             dispatched to triggers, so they cannot be registered",
+                            trigger.name
+                        ),
+                    });
                 }
             };
             EventFilterBox::Pipeline(filter)

@@ -23177,11 +23177,238 @@ impl<'state> StateBlock<'state> {
         TimeEvent { interval }
     }
 
+    /// Build the deterministic pipeline events derived from `block_header`.
+    ///
+    /// Trigger-facing pipeline events are canonicalised to the universal lane and
+    /// dataspace: the queue's routing decision is node-local, so reading it here would let
+    /// peers disagree about which triggers fire. `lane_id`/`dataspace_id` filters are
+    /// rejected at registration for exactly that reason, which also lets block validation
+    /// and block replay derive byte-identical trigger arguments.
+    ///
+    /// Transaction events keep payload order and the block event is always last, so every
+    /// peer assigns the same invocation index — and therefore the same NFT sequence base —
+    /// to each matched trigger.
+    pub(crate) fn pipeline_events_for_block(
+        block_header: &BlockHeader,
+        tx_statuses: impl IntoIterator<Item = (HashOf<SignedTransaction>, TransactionStatus)>,
+    ) -> Vec<PipelineEventBox> {
+        let mut events: Vec<PipelineEventBox> = tx_statuses
+            .into_iter()
+            .map(|(hash, status)| {
+                PipelineEventBox::from(TransactionEvent {
+                    hash,
+                    block_height: Some(block_header.height()),
+                    lane_id: LaneId::SINGLE,
+                    dataspace_id: DataSpaceId::UNIVERSAL,
+                    status,
+                })
+            })
+            .collect();
+        events.push(PipelineEventBox::from(BlockEvent {
+            header: *block_header,
+            status: BlockStatus::Approved,
+        }));
+        events
+    }
+
+    /// Execute pipeline-triggered transactions for `events`, staging their state changes.
+    ///
+    /// Only deterministic events reach this point — transaction `Approved`/`Rejected` and
+    /// block `Approved` — and every peer derives them from the same block payload, so the
+    /// matched set cannot diverge across the network. Triggers registered during this block
+    /// are skipped, which makes a registration first take effect in the following block.
+    pub(crate) fn execute_pipeline_triggers(
+        &mut self,
+        events: &[PipelineEventBox],
+        block_header: &BlockHeader,
+    ) {
+        if events.is_empty() || self.world.triggers.pipeline_triggers().is_empty() {
+            return;
+        }
+
+        let current_block_height = self._curr_block.height().get();
+        let key_height = match "__registered_block_height".parse::<Name>() {
+            Ok(key) => key,
+            Err(_) => return,
+        };
+
+        let mut matched: Vec<(TriggerId, PipelineEventBox)> = Vec::new();
+        for event in events {
+            let mut hits: Vec<TriggerId> = self
+                .world
+                .triggers
+                .pipeline_triggers()
+                .iter()
+                .filter(|(_, action)| trigger_is_enabled(action.metadata()))
+                .filter(|(_, action)| !action.repeats.is_depleted())
+                // Skip triggers registered in this block so a registration only fires from
+                // the next block onwards.
+                .filter(|(_, action)| {
+                    action
+                        .metadata()
+                        .get(&key_height)
+                        .and_then(|json| json.try_into_any_norito::<u64>().ok())
+                        .is_some_and(|height| height != current_block_height)
+                })
+                .filter(|(_, action)| action.filter.matches(event))
+                .map(|(id, _)| id.clone())
+                .collect();
+            // Storage order is an implementation detail; sort so every peer walks the
+            // matched triggers identically and assigns the same invocation indices.
+            hits.sort();
+            matched.extend(hits.into_iter().map(|id| (id, event.clone())));
+        }
+
+        let mut invocation_index = 0_usize;
+        for (trg_id, event) in matched {
+            let Some(action) = self
+                .world
+                .triggers
+                .pipeline_triggers()
+                .get(&trg_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let (entrypoint, result) =
+                self.execute_pipeline_trigger(&trg_id, &action, &event, invocation_index);
+            invocation_index = invocation_index.saturating_add(1);
+            let entrypoint_hash = entrypoint.hash_as_entrypoint();
+            match &result {
+                Err(reason) => {
+                    // `execute_trigger` already staged the matching failure event inside the
+                    // transaction we just discarded, so re-emit it against the block state.
+                    let completed = TriggerCompletedEvent::new(
+                        trg_id.clone(),
+                        entrypoint_hash,
+                        0,
+                        TriggerCompletedOutcome::Failure(reason.to_string()),
+                    );
+                    self.world
+                        .external_event_buf
+                        .mutate_vec(|buffer| buffer.push(completed.into()));
+                    iroha_logger::info!(
+                        trigger = %trg_id,
+                        block = %block_header.hash(),
+                        reason = ?reason,
+                        "Pipeline trigger failed to execute"
+                    );
+                }
+                Ok(trigger_sequence) => {
+                    iroha_logger::info!(
+                        trigger = %trg_id,
+                        block = %block_header.hash(),
+                        trigger_sequence = ?trigger_sequence,
+                        "Pipeline trigger successfully executed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a single pipeline trigger for `event`, staging its state changes on success
+    /// and leaving the state untouched on failure.
+    ///
+    /// Returns the entrypoint used to correlate the `TriggerCompleted` event together with
+    /// the result of this "transaction".
+    fn execute_pipeline_trigger(
+        &mut self,
+        trg_id: &TriggerId,
+        action: &LoadedAction<PipelineEventFilterBox>,
+        event: &PipelineEventBox,
+        invocation_index: usize,
+    ) -> (TimeTriggerEntrypoint, TransactionResultInner) {
+        let nft_seq_base =
+            Self::pipeline_trigger_nft_seq_base(self._curr_block.height().get(), invocation_index);
+        let mut transaction = self.transaction();
+
+        // TODO: introduce `TransactionEntrypoint::Pipeline` and record pipeline-trigger
+        // entrypoints in `BlockResult` so the entrypoint Merkle tree, `result_merkle_root`
+        // and the FASTPQ `tx_set_hash` cover their executions. Until then the time
+        // entrypoint shape is reused purely as the generic trigger-entrypoint hash — the
+        // same shape by-call triggers already produce through `execute_trigger` — and
+        // pipeline triggers must not perform FASTPQ-proven transfers.
+        let mut entrypoint = TimeTriggerEntrypoint {
+            id: trg_id.clone(),
+            instructions: ConstVec::new_empty().into(),
+            authority: action.authority().clone(),
+        };
+        match transaction.execute_trigger(
+            trg_id,
+            action.authority(),
+            action.executable(),
+            event.clone().into(),
+            Some(nft_seq_base),
+        ) {
+            Ok(step) => {
+                entrypoint.instructions = step;
+            }
+            Err(reason) => {
+                entrypoint.instructions =
+                    StateTransaction::execution_step_from_executable(action.executable());
+                return (entrypoint, Err(reason));
+            }
+        }
+        let trigger_sequence = match transaction.execute_data_triggers_dfs(action.authority()) {
+            Ok(sequence) => sequence,
+            err => return (entrypoint, err),
+        };
+
+        transaction
+            .world
+            .triggers
+            .decrease_repeats([trg_id].into_iter());
+
+        transaction.apply();
+
+        (entrypoint, Ok(trigger_sequence))
+    }
+
+    /// NFT sequence base for pipeline-trigger invocations.
+    ///
+    /// Mirrors [`Self::time_trigger_nft_seq_base`] but tags the invocation with a phase bit
+    /// so pipeline and time triggers sharing a block height and invocation index can never
+    /// be handed overlapping NFT sequence ranges. The layout of the returned base is:
+    ///
+    /// | bits   | field                                |
+    /// |--------|--------------------------------------|
+    /// | 0..7   | zero (256 alignment)                 |
+    /// | 8..31  | invocation index (`2^24` per block)   |
+    /// | 32..38 | always zero                          |
+    /// | 39     | phase tag (`1` here, `0` for time triggers) |
+    /// | 40..63 | block height (`2^24` blocks)          |
+    ///
+    /// Bits 32..38 being permanently zero is what makes the tag decisive:
+    ///
+    /// - Against a time base that fits into `u64` (block height below `2^24`), the time
+    ///   layout leaves bit 39 clear for any block matching fewer than `2^31` time
+    ///   triggers, so the two bases differ at the tag.
+    /// - Against a *saturated* time base — [`Self::time_trigger_nft_seq_base`] clamps to
+    ///   `u64::MAX & !0xFF` once the height no longer fits, setting every bit from 8
+    ///   upwards — the zeroed bits 32..38 guarantee a difference for every input, not
+    ///   only the realistic ones.
+    ///
+    /// The fields are masked instead of saturated: clamping the whole base (as the
+    /// derivation originally did) collapsed every height `>= 2^24` onto the single value
+    /// `u64::MAX & !0xFF`, which is precisely the collision the phase tag exists to
+    /// prevent.
+    ///
+    /// TODO: both fields alias after wrapping — a height with `height + 2^24` and an
+    /// index with `index + 2^24` — because the layout has to share 64 bits with the time
+    /// layout. A derivation over `(phase, height, index)` that is not bit-packed would
+    /// lift both ceilings for time and pipeline triggers alike; tracked in `roadmap.md`.
+    fn pipeline_trigger_nft_seq_base(block_height: u64, invocation_index: usize) -> u64 {
+        let height_part = (block_height & 0x00FF_FFFF) << 40;
+        let index_part = (u64::try_from(invocation_index).unwrap_or(u64::MAX) & 0x00FF_FFFF) << 8;
+        height_part | (1_u64 << 39) | index_part
+    }
+
     /// Apply a committed block to the world state.
     ///
     /// Execution order:
     /// 1. Transactions (including invoked data triggers)
     /// 2. Time triggers (including invoked data triggers)
+    /// 3. Pipeline triggers (including invoked data triggers)
     ///
     /// # Panics
     ///
@@ -23192,6 +23419,22 @@ impl<'state> StateBlock<'state> {
         debug!(height = %self.height(), "Transactions applied");
         self.execute_time_triggers(&block.as_ref().header());
         debug!(height = %self.height(), "Time triggers executed");
+        // The rebuild path must derive exactly the same events as block validation,
+        // otherwise replay would fire a different set of triggers than first execution.
+        let signed = block.as_ref();
+        let header = signed.header();
+        let pipeline_events = Self::pipeline_events_for_block(
+            &header,
+            signed.external_transactions().enumerate().map(|(idx, tx)| {
+                let status = signed.error(idx).map_or_else(
+                    || TransactionStatus::Approved,
+                    |error| TransactionStatus::Rejected(Box::new(error.clone())),
+                );
+                (tx.hash(), status)
+            }),
+        );
+        self.execute_pipeline_triggers(&pipeline_events, &header);
+        debug!(height = %self.height(), "Pipeline triggers executed");
         self.apply_without_execution(block, topology)
     }
 
@@ -41933,6 +42176,123 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_trigger_nft_seq_base_never_collides_with_time_triggers() {
+        // Heights below, at and above the 2^24 boundary where the time layout stops
+        // fitting into u64 and saturates, plus an extreme height.
+        for height in [
+            1_u64,
+            42,
+            (1_u64 << 24) - 1,
+            1_u64 << 24,
+            (1_u64 << 24) + 1,
+            u32::MAX as u64,
+        ] {
+            // The pathological indexes are included deliberately: the guarantee has to
+            // hold for every input, not only for reachable invocation counts.
+            for index in [0_usize, 1, 1_000, 0x00FF_FFFF, 0x7FFF_FFFF, usize::MAX] {
+                let pipeline = StateBlock::pipeline_trigger_nft_seq_base(height, index);
+                let time = StateBlock::time_trigger_nft_seq_base(height, index);
+                assert_eq!(pipeline % 256, 0, "NFT sequence bases stay 256-aligned");
+                assert_eq!(
+                    pipeline & 0x0000_007F_0000_0000,
+                    0,
+                    "bits 32..38 stay zero so a saturated time base can never be reproduced \
+                     at height {height} index {index}"
+                );
+                assert_ne!(
+                    pipeline, time,
+                    "pipeline and time invocations must not share an NFT sequence base at \
+                     height {height} index {index}"
+                );
+            }
+        }
+
+        // The base must not collapse onto the saturation sentinel: clamping would give
+        // every height >= 2^24 the same base, which is the collision the phase tag is
+        // supposed to rule out.
+        let saturated = u64::MAX & !0xFF;
+        for height in [(1_u64 << 24) - 1, 1_u64 << 24, u32::MAX as u64] {
+            assert_ne!(
+                StateBlock::pipeline_trigger_nft_seq_base(height, 0),
+                saturated,
+                "pipeline bases must not saturate at height {height}"
+            );
+        }
+
+        let first = StateBlock::pipeline_trigger_nft_seq_base(7, 0);
+        let second = StateBlock::pipeline_trigger_nft_seq_base(7, 1);
+        assert_eq!(second, first.saturating_add(256));
+
+        let next_block = StateBlock::pipeline_trigger_nft_seq_base(8, 0);
+        assert!(
+            next_block > StateBlock::pipeline_trigger_nft_seq_base(7, 0x00FF_FFFF),
+            "a later block must start above every index of the previous block"
+        );
+
+        // Documented ceilings: the height and index fields are 24 bits each, so heights
+        // alias 2^24 blocks apart and invocation indexes alias 2^24 matches apart. Both
+        // are the TODO in `pipeline_trigger_nft_seq_base`, pinned here so the limits
+        // stay visible instead of silent.
+        assert_eq!(
+            StateBlock::pipeline_trigger_nft_seq_base((1_u64 << 24) + 1, 3),
+            StateBlock::pipeline_trigger_nft_seq_base(1, 3),
+            "block heights alias every 2^24 blocks (documented limit)"
+        );
+        assert_eq!(
+            StateBlock::pipeline_trigger_nft_seq_base(9, (1_usize << 24) + 3),
+            StateBlock::pipeline_trigger_nft_seq_base(9, 3),
+            "invocation indexes alias every 2^24 matches (documented limit)"
+        );
+    }
+
+    #[test]
+    fn pipeline_events_for_block_are_canonical_and_ordered() {
+        let header = BlockHeader::new(NonZeroU64::new(5).unwrap(), None, None, None, 0, 0);
+        let approved_hash = HashOf::from_untyped_unchecked(Hash::prehashed([7_u8; Hash::LENGTH]));
+        let rejected_hash = HashOf::from_untyped_unchecked(Hash::prehashed([9_u8; Hash::LENGTH]));
+        let rejected = TransactionRejectionReason::Validation(ValidationFail::InternalError(
+            "boom".to_owned(),
+        ));
+
+        let events = StateBlock::pipeline_events_for_block(
+            &header,
+            vec![
+                (approved_hash, TransactionStatus::Approved),
+                (
+                    rejected_hash,
+                    TransactionStatus::Rejected(Box::new(rejected)),
+                ),
+            ],
+        );
+
+        assert_eq!(
+            events.len(),
+            3,
+            "two transaction events plus the block event"
+        );
+        let PipelineEventBox::Transaction(approved) = &events[0] else {
+            panic!("first event must be a transaction event");
+        };
+        assert_eq!(approved.hash(), &approved_hash);
+        assert_eq!(approved.lane_id, LaneId::SINGLE);
+        assert_eq!(approved.dataspace_id, DataSpaceId::UNIVERSAL);
+        assert_eq!(approved.block_height, Some(NonZeroU64::new(5).unwrap()));
+        assert!(approved.status.is_deterministic());
+
+        let PipelineEventBox::Transaction(rejected_event) = &events[1] else {
+            panic!("second event must be a transaction event");
+        };
+        assert_eq!(rejected_event.hash(), &rejected_hash);
+        assert!(rejected_event.status.is_deterministic());
+
+        let PipelineEventBox::Block(block) = &events[2] else {
+            panic!("block event must come last");
+        };
+        assert_eq!(block.header.height, header.height);
+        assert_eq!(block.status, BlockStatus::Approved);
+    }
+
+    #[test]
     fn create_time_event_clamps_on_time_regression() {
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
@@ -45333,6 +45693,104 @@ mod tests {
             "expected metadata cache hits"
         );
         assert!(cache_stats.runtime_hits > 0, "expected runtime cache hits");
+    }
+
+    /// A pipeline trigger registered in block `N` must stay silent during block `N` and
+    /// fire from block `N + 1` onwards, observing the canonical block event.
+    #[test]
+    fn pipeline_trigger_fires_in_the_block_after_registration() {
+        use iroha_data_model::events::pipeline::BlockEventFilter;
+
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        let state = State::new(World::default(), kura, query_handle);
+
+        let trigger_id: TriggerId = "pipeline_block_trigger".parse().unwrap();
+        let flag_key: Name = "pipeline-flag".parse().expect("valid name");
+
+        let header1 = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
+        let mut state_block = state.block(header1);
+        {
+            let mut stx = state_block.transaction();
+            Register::domain(Domain::new(
+                DomainId::try_new("wonderland", "universal").unwrap(),
+            ))
+            .execute(&ALICE_ID, &mut stx)
+            .unwrap();
+            Register::account(new_sample_account(&ALICE_ID))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap();
+
+            let action = Action::new(
+                vec![InstructionBox::from(SetKeyValue::account(
+                    ALICE_ID.clone(),
+                    flag_key.clone(),
+                    Json::from(true),
+                ))],
+                Repeats::Indefinitely,
+                ALICE_ID.clone(),
+                PipelineEventFilterBox::Block(BlockEventFilter::default()),
+            );
+            Register::trigger(Trigger::new(trigger_id.clone(), action))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap();
+            stx.apply();
+        }
+
+        // The registration block's own events must not fire the freshly registered trigger.
+        let events1 = StateBlock::pipeline_events_for_block(&header1, Vec::new());
+        state_block.execute_pipeline_triggers(&events1, &header1);
+        let registration_events = state_block.world.take_external_events();
+        assert!(
+            !registration_events.iter().any(|event| matches!(
+                event,
+                EventBox::TriggerCompleted(completed)
+                    if *completed.trigger_id() == trigger_id
+            )),
+            "a pipeline trigger must not fire in the block it was registered in"
+        );
+        state_block.commit().unwrap();
+
+        let flag_after_registration = state
+            .view()
+            .world
+            .map_account(&ALICE_ID, |account| {
+                account.value().metadata().get(&flag_key).cloned()
+            })
+            .unwrap();
+        assert!(
+            flag_after_registration.is_none(),
+            "trigger must not have mutated state during its registration block"
+        );
+
+        let header2 = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
+        let mut state_block2 = state.block(header2);
+        let events2 = StateBlock::pipeline_events_for_block(&header2, Vec::new());
+        state_block2.execute_pipeline_triggers(&events2, &header2);
+        let fired_events = state_block2.world.take_external_events();
+        assert!(
+            fired_events.iter().any(|event| matches!(
+                event,
+                EventBox::TriggerCompleted(completed)
+                    if *completed.trigger_id() == trigger_id
+                        && completed.outcome() == &TriggerCompletedOutcome::Success
+            )),
+            "a registered pipeline trigger must fire in the following block"
+        );
+        state_block2.commit().unwrap();
+
+        let flag_after_fire = state
+            .view()
+            .world
+            .map_account(&ALICE_ID, |account| {
+                account.value().metadata().get(&flag_key).cloned()
+            })
+            .unwrap();
+        assert_eq!(
+            flag_after_fire,
+            Some(Json::from(true)),
+            "pipeline trigger instructions must have been executed"
+        );
     }
 
     #[test]

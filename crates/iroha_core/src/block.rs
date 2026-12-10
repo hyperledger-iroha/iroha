@@ -9765,6 +9765,24 @@ pub(crate) mod valid {
             if let (Some(timings), Some(start)) = (timings.as_deref_mut(), time_triggers_start) {
                 timings.execution_tx_time_triggers_ms = to_ms(start.elapsed());
             }
+
+            // Pipeline triggers observe the deterministic statuses this block already
+            // recorded, so they run after the transactions they describe. The events are
+            // canonicalised (universal lane/dataspace) and derived from `ordered_results`,
+            // which is exactly what `StateBlock::apply` re-derives from the persisted block
+            // errors, keeping validation and replay in lockstep.
+            let pipeline_events = StateBlock::pipeline_events_for_block(
+                &block.header(),
+                txs.iter().enumerate().map(|(idx, tx)| {
+                    let status = match &ordered_results[idx] {
+                        Ok(_) => TransactionStatus::Approved,
+                        Err(reason) => TransactionStatus::Rejected(Box::new(reason.clone())),
+                    };
+                    (tx.hash(), status)
+                }),
+            );
+            state_block.execute_pipeline_triggers(&pipeline_events, &block.header());
+
             #[cfg(test)]
             execute_soracloud_mailbox_runtime(state_block);
             let finalize_start = timings.as_ref().map(|_| Instant::now());

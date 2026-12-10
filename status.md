@@ -1,6 +1,68 @@
 # Status
 
-Last updated: 2026-05-05
+Last updated: 2026-12-10
+
+## 2026-12-10 Pipeline triggers now actually execute
+
+- Pipeline triggers were registered and stored but never dispatched: no code path
+  ever matched a `PipelineEventFilterBox` against a pipeline event, so every
+  `on pipeline ...` trigger was dead storage. Trigger execution now runs for the
+  deterministic subset every peer derives from the same block:
+  - `TransactionEvent` with `TransactionStatus::Approved` / `Rejected` (one
+    invocation per matching transaction, payload order preserved),
+  - `BlockEvent` with `BlockStatus::Approved` (always last).
+- Trigger-facing pipeline events are canonicalised to `LaneId::SINGLE` and
+  `DataSpaceId::UNIVERSAL`. The queue routing decision is node-local, so reading
+  it during trigger dispatch would let peers disagree about which triggers fire;
+  `lane_id`/`dataspace_id` filters are rejected at registration instead, which
+  also keeps block validation and block replay byte-identical.
+- Registration now rejects pipeline filters that can never fire:
+  `TransactionStatus::{Queued, Expired}`, any block status other than `Approved`,
+  and the `Merge`/`Witness` filter variants (their events are never dispatched).
+  The policy lives in `PipelineEventFilterBox::nondeterministic_dispatch_reason`
+  and is enforced both by `ActionCandidate::validate` (programmatically built
+  `Action`s) and by `register_trigger_internal` (deserialized registrations).
+  Kotodama rejects `on pipeline merge` / `on pipeline witness` at compile time.
+- A pipeline trigger registered in block `N` is skipped during block `N` (via the
+  existing `__registered_block_height` guard) and first fires in block `N + 1`.
+  Pipeline invocations get a 256-aligned NFT sequence base laid out as
+  `height[40..63] | tag[39] | index[8..31]`, with bits 32..38 left zero. The tag
+  separates a pipeline base from a time base at the same height and invocation
+  index, and the zeroed bits keep it distinct from the value
+  `time_trigger_nft_seq_base` saturates to once its own height field no longer
+  fits into `u64`. The fields are masked rather than saturated, so no height can
+  collapse every invocation onto one base. Both fields are 24 bits, which aliases
+  a height (or an invocation index) with itself 2^24 blocks (or matches) later —
+  pinned by a test and tracked as a `TODO:` in `roadmap.md`.
+- Dispatch runs in both execution paths (`validate_and_record_transactions` and
+  `StateBlock::apply`) so validation and replay fire the same triggers, with a
+  deterministic event order (transactions first, block event last) and sorted
+  trigger ids within each event.
+- Known gap, tracked as `TODO:`: pipeline-trigger entrypoints are not recorded in
+  `BlockResult`, so the entrypoint Merkle tree, `result_merkle_root` and the
+  FASTPQ `tx_set_hash` do not cover their executions. `TriggerCompleted` events
+  currently reuse the `TimeTriggerEntrypoint` hash shape (the same shape by-call
+  triggers already produce).
+- Known pre-existing failures seen while validating this change (the files are
+  untouched by it, and HEAD is `fbe677b98`):
+  - `norito_golden_scaffold::block_header_golden_bytes` expects a `BlockHeader`
+    encoding that stops before the trailing `execution_context_hash` `None` pair;
+    that field and the golden were last changed in the same commit.
+  - `crates/iroha_core/benches/kura.rs` does not initialize
+    `iroha_config::parameters::actual::Kura::eviction_required_replicas`, so any
+    `--all-targets` build of `iroha_core` fails.
+  - `pipeline::overlay::tests::sample_smart_contract_overlay_executes` needs the
+    prebuilt IVM samples under `crates/ivm/target/prebuilt/samples`.
+- Validation:
+  - `cargo fmt --all`
+  - `cargo check -p iroha_data_model -p kotodama_lang -p iroha_core --all-targets`
+    (lib and tests compile with no new warnings; only the pre-existing
+    `benches/kura.rs` failure above)
+  - `cargo test -p iroha_data_model` (all green except the pre-existing golden)
+  - `cargo test -p kotodama_lang`
+  - `cargo test -p iroha_core --lib pipeline`
+  - `cargo test -p iroha_core --lib nft_seq_base`
+  - `cargo test -p iroha_core --lib contract_manifest_triggers`
 
 ## 2026-05-05 Durable Space Directory snapshot restore
 

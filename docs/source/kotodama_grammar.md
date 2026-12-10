@@ -207,7 +207,15 @@ Notes
   by the runtime for now (local callbacks only).
 - Supported filters: `time pre_commit` and `time schedule(start_ms, period_ms?)`, plus
   `execute trigger <name>` for by-call triggers, `data any`, and pipeline filters
-  (`pipeline transaction`, `pipeline block`, `pipeline merge`, `pipeline witness`).
+  (`pipeline transaction`, `pipeline block`).
+- Pipeline triggers are dispatched only for statuses every peer derives from the same block:
+  transaction `Approved`/`Rejected` and block `Approved`. `pipeline merge` and
+  `pipeline witness` are accepted by the parser but rejected when the trigger is registered,
+  because those events are never dispatched to triggers. Registration also rejects a
+  `pipeline transaction` filter that pins `lane_id`/`dataspace_id`, since trigger events are
+  canonicalised to the universal lane and dataspace so that block validation and block replay
+  fire the same triggers. A pipeline trigger registered in block `N` first fires in block
+  `N + 1`.
 - `authority` optionally overrides the trigger authority (AccountId string literal). If omitted,
   the runtime uses the contract-activation authority.
 - Metadata values must be JSON literals (`string`, `number`, `bool`, `null`) or `json!(...)`.
