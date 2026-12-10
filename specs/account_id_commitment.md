@@ -1726,7 +1726,9 @@ Whether `T`'s digest is named through the authorizing record or through a new
   - the old ID, as the predecessor derived it:
     `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`,
     or, for contract subjects, the hash-to-point derivation of section 6.10;
-  - the new ID, `AccountId::protocol(domain, fields)`.
+  - the new ID, the adoption release's `AccountId::protocol(domain, fields)`.
+    In today's tree `AccountId::protocol` still returns the old ID, and
+    `AccountIdBytes::protocol` (`account/commitment.rs`) computes the new one.
 
   These pairs form the derived table `D`, and `R(old) = D(old)` for every old ID
   in `D`. A derived ID cannot be recognized from its bytes: it is an ordinary
@@ -1748,7 +1750,11 @@ The import refuses adoption, and lists each case, when:
 - an owner cannot recover from State the derivation fields of an account it
   derived (open item 14);
 - `R` is not injective over the IDs in State, meaning two old IDs map to one new
-  ID. Only a non-canonical retired encoding could cause this.
+  ID. Once the first condition has refused every controller that fails
+  validation, distinct old IDs have distinct preimages (headers `0x02` and
+  `0x0A` map one-to-one to `0x04` and `0x0C` over the same remaining bytes), so
+  only a BLAKE2b-384 collision, or a `D` entry whose old ID an owner enumerates
+  with two different field sets, can cause this. The import keeps the check.
 
 The table `T` lists:
 
@@ -1894,9 +1900,18 @@ only):
   - From SORA 2 block 25,867,650, each burned XOR reserves one Minamoto XOR.
   - The page's validator, `normalizeSoraNexusAccountId`, accepts only
     retired-layout single-key and multisig literals. It rejects every
-    commitment-form literal: in a single-key ID the second byte is a non-zero
-    curve byte, not a controller tag; in a multisig ID it is `0x00`, not
+    commitment-form literal: in a single-key ID it reads the curve byte as a
+    controller tag and refuses every value except `0x00` and `0x02`, and it
+    reads `0x02` (ML-DSA-65's curve) as the extended tag and refuses it on the
+    length check (vector RL9); in a multisig ID the second byte is `0x00`, not
     `0x01`; and the protocol class is refused.
+  - It reads only the extension bit and the class of the header, validates no
+    key, and skips the multisig policy version and checks no policy rule (it
+    accepts a policy with no members). It accepts the curves `0x01`, `0x02`,
+    `0x04` and `0x0A` to `0x0F`, so it refuses BLS (`0x03`, `0x05`),
+    ML-DSA-87 (`0x10`) and AIGIS-sig2-SM3 (`0x11`) recipients. Remarks
+    written outside the page can carry those recipients, and `R` maps them
+    (vectors R8, R9, R20, R25 and R28).
   - The indexer's version 1 parser takes the recipient string without
     validating it.
 - **The claim.** On Minamoto, an authority listed in the root fee policy's
@@ -1905,17 +1920,20 @@ only):
   `sora_nexus_claim_recipient`. Execution exempts it from fees when the mint's
   destination equals the parsed recipient (`crates/iroha_core/src/executor.rs`,
   `successful_claim_fee_exempt_instructions`).
-  - Both metadata strings are trimmed (`metadata_string`). The hash is 64 hex
-    digits of either case, with an optional `0x` prefix
-    (`is_sora_v2_tx_hash_literal`), so one SORA 2 transaction has several
-    accepted spellings.
-  - The recipient is an I105 literal or an active account alias
+  - `metadata_string` requires each value to be a JSON string and trims it
+    with Rust's whitespace set (`str::trim`). The hash is 64 hex digits of
+    either case after an optional lowercase `0x` (`is_sora_v2_tx_hash_literal`),
+    so one SORA 2 transaction has several accepted spellings.
+  - The recipient is an I105 literal or an account alias resolved at block time
     (`parse_account_id_literal`, through `block.rs`
     `parse_account_literal_with_world` and `resolve_active_account_alias`).
+  - A claim names only the SORA 2 transaction hash, not a burn within it.
+  - Minamoto's build (`00583776df`, open item 19) reads claims with the same
+    functions as this tree.
   - The claim application signs claims, not the recipient.
   - The repository's Nexus genesis template lists no exempt authority
-    (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list was
-    not read.
+    (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list is
+    not readable through its public routes (open item 19).
 - **What is not on chain.** The chain does not verify the SORA 2 burn, its
   amount or its remark, and it does not refuse a second claim of the same SORA 2
   transaction. Consumed burns are therefore recorded only as claim transactions
@@ -1936,8 +1954,12 @@ only):
      automatically:
      - a recipient in `D`, which is a derived account and maps to a protocol ID
        that nobody can spend from;
-     - a remark the parser refuses: a malformed literal, an invalid key, or a
-       curve the page accepted but section 3.2 does not.
+     - a remark the parser refuses. The page lets through a non-canonical
+       header, an invalid key and a multisig policy that breaks section 3.2.
+       An unassigned curve, a malformed literal and a commitment-form literal
+       are possible only in remarks written outside the page;
+     - a SORA 2 transaction with several burns, because a claim names only the
+       transaction hash.
    - A multisig recipient without a controller record is first registered with
      its policy (permissionless, section 7.3). This needs its own transaction,
      because the claim exemption covers exactly one mint.
@@ -1954,8 +1976,9 @@ only):
      amount. It is extracted from the certified blocks with the archived
      predecessor release and published with `T`. It is keyed by the normalized
      hash: trimmed, without `0x`, 64 lowercase hex digits. Its recipient is the
-     mint's destination account, not the metadata string, which may be an
-     alias.
+     mint's destination account, not the metadata string. Claims whose
+     metadata recipient is an alias are listed as well, for resolution against
+     State at `H` (open item 20).
    - The consumed set is reconciled with the claim application's own store, and
      any SORA 2 hash claimed twice is listed.
    - After adoption, the claim application refuses any hash in that set or
@@ -2101,6 +2124,17 @@ literal (`pytests/scripts/account_qr_roundtrip_test.py`). The same program
 checks a running node: `--torii URL --account LITERAL` fetches
 `GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
 version and the level with the response.
+
+The re-keying function `R` of section 9.3.2 has its own vectors.
+`scripts/account_rekey_vectors.py` writes `fixtures/account/rekey_vectors.json`
+and its `--check` mode fails when that file differs from a fresh computation:
+30 `R` vectors, 23 refusals with their `ERR_*` codes and section 9.3.2 or 9.3.5
+reasons, and 4 `D` pairs. `pytests/scripts/account_rekey_vectors_test.py`
+recomputes every re-keyed ID from the sentence of section 9.3.2 and from
+Appendix A. `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes
+every vector with the Rust codec: today's retired-layout decoder and the
+commitment module. At the flip that test moves with the retired-layout decoder
+into the adoption import module (section 9.3.6).
 
 Before producing these the generator reproduced the 31 retired-layout
 encodings of `fixtures/account/address_vectors.json` and
@@ -2272,6 +2306,8 @@ Decided during implementation (2026-12-10), for owner review:
   metadata and off-chain signing keys (section 7.1).
 - The final-promotion observer signer takes and binds the observer's public key
   (section 6.2).
+- A SORA 2 transaction with several burns goes to manual review (section
+  9.3.5, plan step 1).
 - Core genesis authentication takes the genesis key from the first genesis
   transaction's witness, bound to the configured genesis account, instead of
   threading the key (section 6.10). Threading it would change the public
@@ -2306,7 +2342,9 @@ Still open:
     how the burn and its remark are verified against SORA 2, which authority
     signs claims (Minamoto's live `successful_claim_fee_exempt_authorities`),
     and whether the application can pause at a height and load the consumed
-    set (section 9.3.5).
+    set (section 9.3.5). The read-only inventory of 2026-12-10T02:52Z (open
+    item 19) could not read the exempt-authority list or the claim
+    transactions: they need operator access.
 14. Derivation fields of every derived account: for each
     `protocol_domains::ALL` entry, the State table from which the import
     recovers its fields (section 9.3.2). Read the owners: `isi/escrow.rs`,
@@ -2377,12 +2415,27 @@ Still open:
     in `ivm_abi/src/state_value.rs`, map keys from `ivm/src/host.rs`
     `canonical_state_map_path` and `canonical_typed_state_map_path`); IVM
     triggers; whether it runs a user-provided executor;
-    and which classes of section 9.3.4 are non-empty.
+    and which classes of section 9.3.4 are non-empty. A read-only inventory at
+    2026-12-10T02:52Z established from `GET https://minamoto.sora.org/status`:
+    release `2.0.0-rc.2.0`, commit `00583776dff70713c1549aec1233cbb96f7eff01`
+    (an ancestor of this branch, with the same claim path as this tree), 44
+    blocks, 54 approved and 0 rejected transactions, last block
+    2026-12-08T04:06:28Z, data spaces `universal` and `nexus`, and zero
+    governance proposals and manifest admissions. `/v1/mcp` and
+    `/v1/sumeragi/status` return 404, so the exempt-authority list, contracts,
+    triggers, the executor and the claim transactions were not readable and
+    need operator access.
 20. Owner decisions for the claim plan (section 9.3.5): the claim pause height,
     the version 1 issuance end, how manual review is carried out, the
     treatment of version 1 remarks made after the issuance end, and whether
     claim consumption becomes consensus state (a registry keyed by SORA 2
-    transaction hash).
+    transaction hash). Also the four calls the claim tool
+    (`scripts/sora2_claim_recipient_table.py`) makes conservatively until the
+    owner decides: only applied claim transactions at or below `H` count as
+    consumed, and rejected ones are listed separately; malformed remarks always
+    go to review; BLS, GOST and SM2 recipients go to review until their keys
+    are confirmed with the Rust codec; and how alias recipients are resolved at
+    `H`.
 21. Write-4 gas for instructions that compute the new controller from State:
     `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (from the record)
     and `FinalizeAccountRecovery` (from the stored proposal). Section 7.1's
