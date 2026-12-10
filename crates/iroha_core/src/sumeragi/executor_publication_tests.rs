@@ -1728,7 +1728,7 @@ fn original_worker_consuming_failure_halts_driver_status_without_reexecution() {
         assert!(matches!(result, Err(PublicationError::RecoveryRequired(_))));
         kernel.complete(
             0,
-            Completion::Exec(ExecDone::Committed(result.map(Box::new), None)),
+            Completion::Exec(ExecDone::Committed(result.map(Box::new))),
         );
         let halt = HaltReason::PublicationRecoveryRequired { height: 2 };
         assert_eq!(kernel.core().status().halted, Some(halt));

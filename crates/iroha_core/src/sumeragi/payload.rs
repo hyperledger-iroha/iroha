@@ -849,6 +849,54 @@ pub(super) fn select_with_input_limit(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
+    let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
+        return Ok(Vec::new());
+    };
+    let selected = select_among(view, pending, max_bytes, input_limit, merges, wall_time)?;
+    // The block owns its inputs: copy exactly the selected transactions, once.
+    Ok(selected
+        .iter()
+        .map(|transaction| transaction.as_accepted().clone())
+        .collect())
+}
+
+/// The load-attestation predicate (`specs/sumeragi.md` §2.1, §12.1): how long ago the oldest
+/// queued transaction that a build of the next height would select was admitted, or `None`
+/// if a build would select none. The candidates are the first [`MAX_QUEUE_SCAN`] inputs in
+/// admission order (the builder's own sampling cursor does not move); each is subject to
+/// exactly the builder's selection ([`select`] with no lane merges), at `wall_time`, and an
+/// input that expires within `horizon` does not count. A selection error counts as no work:
+/// the node then attests only what its own build would propose.
+pub fn attestable_work(
+    view: &crate::state::StateView<'_>,
+    queue: &std::sync::Arc<Queue>,
+    max_bytes: usize,
+    wall_time: Duration,
+    horizon: Duration,
+) -> Option<Duration> {
+    let pending = queue.attestable_pending_inputs(view, MAX_QUEUE_SCAN, horizon)?;
+    let selected = select_among(
+        view,
+        pending,
+        max_bytes,
+        1,
+        &MergeProposal::default(),
+        wall_time,
+    )
+    .ok()?;
+    queue.admitted_ago(&selected.first()?.hash_as_entrypoint())
+}
+
+/// The selection loop of [`select_with_input_limit`] over an already sampled window of queue
+/// handles; the selected handles in FIFO order (nothing is copied).
+fn select_among(
+    view: &crate::state::StateView<'_>,
+    pending: Vec<crate::queue::QueuedTransaction>,
+    max_bytes: usize,
+    input_limit: usize,
+    merges: &MergeProposal,
+    wall_time: Duration,
+) -> Result<Vec<crate::queue::QueuedTransaction>, PayloadError> {
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
@@ -865,9 +913,6 @@ pub(super) fn select_with_input_limit(
         .min(fastpq_inputs)
         .min(input_limit)
         .saturating_sub(merges.transactions);
-    let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
-        return Ok(Vec::new());
-    };
     // The global chain sequences lane 0; transactions routed to a lane reach it through that
     // lane's merged blocks (`specs/sumeragi_lanes.md` §5).
     let routing = super::lanes::routing::RoutingSnapshot::of(view)?;
@@ -1025,11 +1070,7 @@ pub(super) fn select_with_input_limit(
     if selected.is_empty() && merges.merges.is_empty() && future_input {
         return Err(PayloadError::ClockAhead);
     }
-    // The block owns its inputs: copy exactly the selected transactions, once.
-    Ok(selected
-        .iter()
-        .map(|transaction| transaction.as_accepted().clone())
-        .collect())
+    Ok(selected)
 }
 
 #[cfg(test)]

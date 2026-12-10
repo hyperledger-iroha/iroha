@@ -209,10 +209,23 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    *Load attestation.* Member `i` samples, at its anchor of each view `x` of its current height
    `h` (`anchor = min(t_enter + P(x), t_prop)`, §9.1), whether it is *loaded*: it held work or
    had accepted the view's proposal. *Held work* is the last `Event::Work { pending }` report of
-   the driver (§12.1), sent whenever its queue changes between holding no includable
-   transaction and holding one; a gossiped transaction counts from its local admission. The
-   node driver reports work on an includable arrival and on a nonempty build, and no work after
-   an `EMPTY` build without arrivals or after an apply that leaves its queue empty. An accepted
+   the driver (§12.1), sent whenever the answer of its *work predicate* changes. The predicate
+   is the payload builder's own selection, read the same way at the leader and at every other
+   member: a build of the next height over the applied state would select a transaction (the
+   first 4 096 queued inputs in admission order, the global route only, so an input routed to
+   a native lane is not work; within the governed block bytes less the payload reserve; at the
+   local clock less the governed `max_clock_drift`, so an input another member may still hold
+   as future is not work; an input that expires within `refresh + S` does not count), and that
+   transaction was admitted at least the slack `S` ago (`iroha_core::sumeragi::payload::
+   attestable_work`, `driver::exec::ExecSched::held`). The driver reads the predicate after
+   every apply, after an arrival that can change its answer (an input queues behind every
+   resident one, so not while work is held or an older input ripens at a scheduled read),
+   again when the oldest selected input becomes `S` old, and every `refresh` while it reports
+   work; neither an arrival nor a build reports anything by itself. The read is the executor's
+   lowest-priority operation and waits while the core has a due `Tick` or local events to
+   handle, whose actions may queue a Build (`Kernel::poll`). The node derives `S = gossip_period + Δ` from its transaction gossip period and the
+   stated delay `LocalParams::load_delay`, and `refresh = max(gossip_period, 100 ms)`
+   (`driver::WorkTiming::for_gossip`, `node::node_driver_config`). An accepted
    proposal is built only from nonempty work (§6.10). The core samples at the first event at or
    after the anchor, before applying it; the report is constant between `Work` events, so the
    sample is exact. The samples form a *run* `(h, since, last)` (`pacemaker::extend_run`): a
@@ -288,14 +301,55 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    as evidence instead (`adv_la_signed_defect_before_the_anchor_is_not_attested`). The band `f + 1 … 2f` is transient gossip propagation (work reached
    some honest members but not most); letting the faulty minority decide it costs at most one
    delayed record of a faulty leader, never an honest demotion that (a) excludes.
-   *Gossip assumption (G).* After GST every transaction admitted by an honest member reaches
-   every running honest member within `Δ_g`, and `Δ_g + build_timeout + 6Δ < T(0)`: a leader
-   that receives work up to `Δ_g` after a member's anchor builds within `build_timeout`, and
-   its proposal is delivered, voted, certified and committed (five message delays, plus `Δ`
-   of view-entry skew) before that member's view timer `anchor + T(level)` expires. Under (G), after
-   GST, an honest running leader's view fails only when no honest member held work at its
-   anchor, so (a) leaves it unnamed (tested in the simulator, not proved:
+   *Gossip assumption (G).* Two parts, after GST. (G1) Every transaction admitted by an honest
+   member reaches, and is admitted by, every running honest member within `Δ_g ≤ S`, the
+   driver's slack. With the node's `S = gossip_period + Δ` this says that one gossip round is
+   not lost: an admitted transaction is sent at the next gossip tick and arrives within `Δ`.
+   Then an honest member that counts a transaction as work at its anchor (it was admitted `S`
+   earlier) has it held by the leader by that anchor, and both select it, since the predicate is
+   the builder's selection. (G2) `build_timeout + 6Δ < T(0)`: a leader holding work by a
+   member's anchor builds within `build_timeout`, and its proposal is delivered, voted,
+   certified and committed (five message delays, plus `Δ` of view-entry skew) before that
+   member's view timer `anchor + T(level)` expires. `Core::new` refuses a configuration with
+   `build_timeout + 6 · load_delay ≥ T_base` (`ConfigError::LoadAttestationTiming`, §9.4;
+   operators state `Δ` as `sumeragi.load_attestation_delay_ms`, default 250 ms, so the
+   defaults admit `Δ < 300 ms` where the previous form `Δ_g + build_timeout + 6Δ < T(0)` with
+   the one-second gossip period admitted only `Δ ≤ 133 ms`). Under (G), after GST, an honest
+   running leader's view fails only when no honest member held work at its anchor, so (a)
+   leaves it unnamed (tested in the simulator, not proved:
    `sim::tests::gossiped_idle_work_never_names_a_running_honest_leader`).
+   *When (G) fails.* A view led by an honest running leader can fail while honest members
+   attest work (the leader received it too late, or its commit took longer than `T(level)`);
+   if more than `f` of the TC's entries attest it, the header names the leader and it is
+   demoted for at most `W` heights (§2.1 item 2): it loses its leader and set-A positions,
+   nothing else. Safety is unaffected (the attestation enters no voting, locking or commit
+   rule) and liveness is unaffected (`a_h ≥ q`); at most `f_h` members are demoted at a time.
+   The cost is the throughput of a demoted honest leader's slots. Observed
+   (`sim::tests::gossip_bound_names_honest_leaders_only_beyond_it`, idle gossip with work
+   every 2–25 s, `n ∈ {4, 5, 7}`, 100 worlds per row, of which 50 crash `f` members and 50 run
+   `f` faulty attesters), running honest members named:
+   (G) holds, `Δ = 290 ms` stated and actual: 0 (595 heights above view 0, 12 names of crashed
+   members); actual `Δ = 450 ms`, 250 ms stated: 0 (519 heights, 30 crashed names);
+   `Δ_g = 3 s > S = 1 250 ms`: 0 (630, 10); `S = 0` with `Δ_g = 1 s`: 0 (641, 19). The row
+   `Δ_g = 3 s`, `S = 0` was not measured: that sweep stopped at seed 14 on its progress check
+   (three transactions reached replica 0 after the last crash, the last 3.3 s before the end of
+   the run). No variant named a running honest member, so in these worlds (G) was sufficient
+   but not tight. Measured on the uncommitted round before the merge of `a9953118f9`.
+   *Alternative: one bit in `tmo_preimage`.* A timeout could sign "loaded at my anchor of this
+   view" as one bit of `tmo_preimage(h, v, hq, b)`. Entries then group by `(hq, b)`: at most
+   twice the unattested groups with no window, the same bound as the run's. A header could
+   name only the leader of the TC's own view (no run), so a leader whose view failed under load
+   is named only if `f + 1` signers were loaded at that view's anchor, as with the run when
+   `since = tc.view`; the run additionally names leaders of earlier failed views of the height
+   that every attester held work through. The bit costs no extra hash or pairing (no second
+   message) and no window, but it changes the timeout's identity (two timeouts differing in the
+   bit are two messages of one `(view, hq)`), so a re-sent timeout after a restart must carry
+   the recorded bit, which needs the bit persisted in `RecordedTimeout`, and an aggregator
+   choosing among a signer's two timeouts can pick the unattested one. Recommendation: keep
+   the run with the 64-view window. Its cost is bounded (at most 64 load groups per TC), its
+   statement covers the earlier failed views the slot rotation brings back, and the record and
+   equivocation rules stay those of the unattested timeout; the bit's only gain, one hash and
+   one pairing per attested timeout, is 0.18 ms (§15).
    *Why the previous evidence test is replaced.* It cannot separate work arriving within the
    first `f` views from a crash of those views' leaders, and padding a header past `f` names
    with one marginal leader would discard a loaded failure; `D_h` ranks every named member.

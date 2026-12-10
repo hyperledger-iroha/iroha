@@ -139,6 +139,19 @@ impl PendingOrderIndex {
         (window, next.is_some())
     }
 
+    /// The first `max` resident inputs in admission order, and whether more follow, without
+    /// moving the sampling cursor (the load-attestation predicate, §2.1 of `specs/sumeragi.md`).
+    pub(super) fn front_window(&self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
+        let mut window = Vec::with_capacity(max.min(self.fifo.len()));
+        for (&incarnation, entry) in &self.fifo {
+            if window.len() == max {
+                return (window, true);
+            }
+            window.push((incarnation, entry.hash));
+        }
+        (window, false)
+    }
+
     /// Resident inputs whose expiry deadline is not after `now`, earliest deadline first.
     pub(super) fn expired(&self, now: Duration, max: usize) -> Vec<(u64, EntrypointHash)> {
         self.expiry

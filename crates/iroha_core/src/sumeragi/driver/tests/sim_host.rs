@@ -174,6 +174,10 @@ impl DriverHost {
                 out.push(SimOp::Reject { block_hash });
                 self.complete_kernel(Completion::Exec(ExecDone::Rejected));
             }
+            // The world reports its replica's held work itself (`World::sync_work`, §2.1).
+            Op::Exec(ExecOp::PendingWork { .. }) => {
+                self.complete_kernel(Completion::Exec(ExecDone::WorkHeld(None)));
+            }
         }
     }
 
@@ -350,7 +354,7 @@ impl Host for DriverHost {
             Done::Discarded { .. } => Completion::Exec(ExecDone::Discarded),
             Done::Prepared { result, .. } => Completion::Exec(ExecDone::Prepared(Ok(result))),
             Done::Committed { config, .. } => {
-                Completion::Exec(ExecDone::Committed(Ok(Box::new(config)), None))
+                Completion::Exec(ExecDone::Committed(Ok(Box::new(config))))
             }
         };
         self.complete_kernel(completion);

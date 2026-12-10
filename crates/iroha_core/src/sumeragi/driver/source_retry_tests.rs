@@ -57,7 +57,7 @@ fn committed_head_waits_for_original_release_across_prepare_append_and_commit() 
                     durable: false,
                     deferred: Some(PublicationDeferral::Execution(refusal.into())),
                 },
-                CommitWaitPhase::Commit => ExecDone::Committed(Err(deferred), None),
+                CommitWaitPhase::Commit => ExecDone::Committed(Err(deferred)),
             },
         );
         assert_eq!(

@@ -205,7 +205,7 @@ fn certificate_capacity_refusal_reaches_scheduler_with_original_release_and_exec
             assert!(Arc::ptr_eq(&original, &commit));
             let applied = worker.commit(&commit.block, &commit.qc).unwrap();
             assert_eq!(
-                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)), None)),
+                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)))),
                 Some(2)
             );
             assert_eq!(
@@ -636,7 +636,7 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
             };
             let applied = worker.commit(&commit.block, &commit.qc).unwrap();
             assert_eq!(
-                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)), None)),
+                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)))),
                 Some(2)
             );
             assert_eq!(
@@ -798,7 +798,7 @@ fn cold_prepare_validation_refusals_retain_original_storage_owners() {
             };
             let applied = worker.commit(&commit.block, &commit.qc).unwrap();
             assert_eq!(
-                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)), None)),
+                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)))),
                 Some(2)
             );
             assert_eq!(worker.state.committed_height(), 2);

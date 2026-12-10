@@ -196,6 +196,7 @@ fn complete_exec(kernel: &mut Kernel, now: Millis, op: &ExecOp) {
         ExecOp::Execute { .. } => ExecDone::Executed(Ok(None)),
         ExecOp::Discard { .. } => ExecDone::Discarded,
         ExecOp::Reject { .. } => ExecDone::Rejected,
+        ExecOp::PendingWork { .. } => ExecDone::WorkHeld(Some(None)),
         op => panic!("no commit here: {op:?}"),
     };
     kernel.complete(now, Completion::Exec(done));
@@ -748,12 +749,9 @@ fn publication_recovery_halts_before_poll_and_preserves_safety_persistence() {
     ]);
     kernel.complete(
         0,
-        Completion::Exec(ExecDone::Committed(
-            Err(PublicationError::RecoveryRequired(
-                "consuming state failure".into(),
-            )),
-            None,
-        )),
+        Completion::Exec(ExecDone::Committed(Err(
+            PublicationError::RecoveryRequired("consuming state failure".into()),
+        ))),
     );
     let halt = HaltReason::PublicationRecoveryRequired { height: 1 };
     assert_eq!(

@@ -93,13 +93,13 @@ use iroha_sumeragi::{
     api::{ApplicationControlContext, ControlWitnessContext, ExecOutcome},
     availability::{AvailabilityFrame, AvailableBody, PayloadBytes},
     message::{ApplicationControl, Qc},
-    types::{AppliedConfig, ControlWitness, Hash32, PublicKey},
+    types::{AppliedConfig, ControlWitness, Hash32, Millis, PublicKey},
 };
 
 use super::{
     block_store::{StagedBlock, Staging},
     commitment::{CertifiedResultV1, encode_result_preimage, execution_result, result_of_preimage},
-    driver::traits::{Executor, PublicationDeferral, PublicationError},
+    driver::traits::{Executor, HeldWork, PublicationDeferral, PublicationError},
     lanes,
     network_topology::Topology,
     payload::{self, Assembly},
@@ -385,7 +385,7 @@ enum Request {
         mpsc::SyncSender<Result<(), PublicationError>>,
     ),
     ExecutedResult(Hash32, mpsc::SyncSender<Result<CertifiedResultV1, String>>),
-    PendingWork(mpsc::SyncSender<Option<bool>>),
+    PendingWork(Millis, mpsc::SyncSender<Option<HeldWork>>),
     Build(
         u64,
         u64,
@@ -781,8 +781,9 @@ impl Executor for StateExecutor {
             })
     }
 
-    fn pending_work(&mut self) -> Option<bool> {
-        self.call(Request::PendingWork).flatten()
+    fn pending_work(&mut self, horizon: Millis) -> Option<HeldWork> {
+        self.call(|reply| Request::PendingWork(horizon, reply))
+            .flatten()
     }
 
     fn build(
@@ -1496,8 +1497,8 @@ impl<'s> Worker<'s> {
             Request::Build(height, view, max_bytes, exec_budget_ms, reply) => {
                 let _ = reply.send(self.build(height, view, max_bytes, exec_budget_ms));
             }
-            Request::PendingWork(reply) => {
-                let _ = reply.send(self.queue.as_ref().map(|queue| queue.active_len() > 0));
+            Request::PendingWork(horizon, reply) => {
+                let _ = reply.send(self.held_work(horizon));
             }
             Request::RecoverProposalAdmission(body, reply) => {
                 let _ = reply.send(self.recover_proposal_admission(&body));
@@ -3785,6 +3786,43 @@ impl<'s> Worker<'s> {
             let _ = self.context.events.send(event);
         }
         Ok(pending.next)
+    }
+
+    /// The load-attestation predicate over the applied state (`specs/sumeragi.md` §2.1, §12.1):
+    /// the age of the oldest queued transaction a build of the next height would select
+    /// ([`payload::attestable_work`]), within the governed block bytes less the payload
+    /// overhead, against the local clock less the governed clock drift (an input another
+    /// validator may still hold as future is not attested), skipping inputs that expire
+    /// within `horizon` ms. No work without a queue, while the state is busy or while the
+    /// next height has no authenticated schedule.
+    fn held_work(&self, horizon: Millis) -> Option<HeldWork> {
+        // Before the queue is attached there is nothing to attest; `None` would stop the
+        // scheduler from asking again.
+        let Some(queue) = self.queue.as_ref() else {
+            return Some(None);
+        };
+        let Ok(view) = self.state.try_view_once() else {
+            return Some(None);
+        };
+        let height = u64::try_from(view.height())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let Ok(scheduled) = view.world().consensus_schedule().ready(height) else {
+            return Some(None);
+        };
+        let max_bytes = usize::try_from(scheduled.params.max_block_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(PAYLOAD_OVERHEAD);
+        let drift = view.world().parameters().sumeragi().max_clock_drift();
+        let wall_time = self.context.time_source.now().saturating_sub(drift);
+        let age = payload::attestable_work(
+            &view,
+            queue,
+            max_bytes,
+            wall_time,
+            std::time::Duration::from_millis(horizon),
+        );
+        Some(age.map(|age| u64::try_from(age.as_millis()).unwrap_or(Millis::MAX)))
     }
 
     /// Build a payload for `(height, view)` over the applied tip (§6.10).

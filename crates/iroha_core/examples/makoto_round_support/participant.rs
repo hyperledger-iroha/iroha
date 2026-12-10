@@ -482,7 +482,7 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
         ));
         assert!(matches!(
             chain.replay_worker(ExecOp::Commit(commit)),
-            ExecDone::Committed(Ok(_), _)
+            ExecDone::Committed(Ok(_))
         ));
         let cut = chain.committed(height);
         fs::write(

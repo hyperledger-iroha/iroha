@@ -110,7 +110,12 @@ pub(super) fn form(
         hasher: Box::new(BlsCrypto::new()),
         now: 0,
         ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
-        config: DriverConfig::default(),
+        // These replays follow commit routing; the load-attestation work query is tested in
+        // the driver's own tests.
+        config: DriverConfig {
+            work: None,
+            ..DriverConfig::default()
+        },
     })
     .unwrap()
     .0;

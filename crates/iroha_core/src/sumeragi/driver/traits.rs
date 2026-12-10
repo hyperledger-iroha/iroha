@@ -20,6 +20,11 @@ use iroha_sumeragi::{
 use super::{FrameLimitExceeded, Worker};
 use crate::sumeragi::durable_artifact::BodyReader;
 
+/// The load-attestation predicate's answer (`specs/sumeragi.md` §2.1, §12.1): how long ago (ms,
+/// by the queue's clock) the oldest transaction that a build of the next height would select
+/// was admitted, or `None` if a build would select none.
+pub type HeldWork = Option<Millis>;
+
 /// An encoded wire message for the transport: the exact `WireMessage::encode()` bytes (encoded
 /// once and shared by every recipient), the instance they belong to and their O8 class.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -620,10 +625,12 @@ pub trait Executor: Send {
     /// The payload of `block_hash` executed `Invalid`: quarantine the transactions that make a
     /// block invalid on their own.
     fn reject(&mut self, height: u64, view: u64, block_hash: &Hash32);
-    /// Whether the queue holds work after an apply (the core's load attestation, §2.1);
-    /// `None` if this executor does not know. Called after every successful
-    /// [`commit`](Self::commit).
-    fn pending_work(&mut self) -> Option<bool> {
+    /// The load-attestation predicate over the applied state (`specs/sumeragi.md` §2.1,
+    /// §12.1): the [`HeldWork`] of a build of the next height, not counting inputs that expire
+    /// within `horizon` ms; `None` if this executor does not know (the scheduler then stops
+    /// asking and reports no work).
+    fn pending_work(&mut self, horizon: Millis) -> Option<HeldWork> {
+        let _ = horizon;
         None
     }
 }

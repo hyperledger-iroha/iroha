@@ -3700,6 +3700,32 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_inputs(state_view, max_scan, None)
+    }
+    /// The first `max_scan` resident inputs in admission order, filtered as
+    /// [`Self::bounded_pending_inputs`] filters its window, for the load-attestation predicate
+    /// (§2.1 of `specs/sumeragi.md`): the sampling cursor does not move, no wake is sent, and an
+    /// input that expires within `horizon` counts as expired.
+    pub(crate) fn attestable_pending_inputs(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        horizon: Duration,
+    ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_inputs(state_view, max_scan, Some(horizon))
+    }
+    /// How long ago the resident input `hash` was admitted, by the queue's clock.
+    pub(crate) fn admitted_ago(&self, hash: &EntrypointHash) -> Option<Duration> {
+        let admitted = *self.tx_enqueued_at_ms.get(hash)?.value();
+        let now = Self::duration_to_millis(self.time_source.get_unix_time());
+        Some(Duration::from_millis(now.saturating_sub(admitted)))
+    }
+    fn pending_inputs(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        attest_horizon: Option<Duration>,
+    ) -> Option<Vec<QueuedTransaction>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
@@ -3708,7 +3734,14 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
+        let (window, more) = match attest_horizon {
+            None => self.pending_order.lock().next_window(max_scan.get()),
+            Some(_) => self.pending_order.lock().front_window(max_scan.get()),
+        };
+        // The attestation predicate reads the clock once and treats inputs expiring within
+        // its horizon as expired; the builder keeps its per-input reading.
+        let attest_expiry =
+            attest_horizon.map(|horizon| self.time_source.get_unix_time().saturating_add(horizon));
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
         let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
@@ -3736,7 +3769,10 @@ impl Queue {
             };
             if tx.incarnation() != incarnation
                 || tx.is_in_blockchain(state_view)
-                || self.is_expired(tx.as_accepted())
+                || attest_expiry.map_or_else(
+                    || self.is_expired(tx.as_accepted()),
+                    |at| self.is_expired_at(tx.as_accepted(), at),
+                )
             {
                 continue;
             }
@@ -3788,7 +3824,7 @@ impl Queue {
             }
         }
         drop(queue_guard);
-        if more {
+        if more && attest_horizon.is_none() {
             self.wake_sumeragi();
         }
         Some(pending)

@@ -165,7 +165,11 @@ fn start(vals: &Validators, record: RecordState, now: u64, budget: AllocationBud
         hasher: Box::new(BlsCrypto::new()),
         now,
         ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
-        config: DriverConfig::default(),
+        // No load-attestation work query: this replay follows the timeout and record path.
+        config: DriverConfig {
+            work: None,
+            ..DriverConfig::default()
+        },
     };
     Kernel::start(start).unwrap().0
 }

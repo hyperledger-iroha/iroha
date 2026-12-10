@@ -278,7 +278,7 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
                         ExecOp::Commit(_) => {
                             assert!(durable && !published);
                             let done = chain.replay_worker(op);
-                            assert!(matches!(&done, ExecDone::Committed(Ok(_), _)));
+                            assert!(matches!(&done, ExecDone::Committed(Ok(_))));
                             joined.push(format!("publish {height}"));
                             let actual = chain.committed(qc.height);
                             assert_eq!(

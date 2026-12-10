@@ -48,8 +48,9 @@ use iroha_sumeragi::{
 };
 
 use super::{
+    WorkTiming,
     persist::Backoff,
-    traits::{PublicationDeferral, PublicationError},
+    traits::{HeldWork, PublicationDeferral, PublicationError},
 };
 
 // Every execution queue retains its own preadmitted release custody. Shared wire
@@ -138,6 +139,11 @@ pub enum ExecOp {
         /// Execution budget hint.
         exec_budget_ms: u32,
     },
+    /// Read the load-attestation predicate (§2.1, §12.1) over the applied state.
+    PendingWork {
+        /// Inputs that expire within this many ms do not count.
+        horizon: Millis,
+    },
     /// Quarantine the transactions of an `Invalid` block.
     Reject {
         /// Height.
@@ -169,9 +175,10 @@ pub enum ExecDone {
         /// Exact local refusal when the historical authority read did not finish.
         deferred: Option<PublicationDeferral>,
     },
-    /// `Commit`: the original atomic epoch/configuration output, or a local failure, and
-    /// whether the queue still holds work after the apply (`None`: not reported).
-    Committed(Result<Box<AppliedConfig>, PublicationError>, Option<bool>),
+    /// `Commit`: the original atomic epoch/configuration output, or a local failure.
+    Committed(Result<Box<AppliedConfig>, PublicationError>),
+    /// `PendingWork`: the predicate's answer (`None`: this executor does not know).
+    WorkHeld(Option<HeldWork>),
     /// Application owner recovered from the original available body.
     ProposalAdmissionRecovered(Result<ProposalAdmission, PublicationError>),
     /// Independent exact control response; no empty fallback on local failure.
@@ -206,7 +213,7 @@ impl ExecDone {
         match self {
             Self::Executed(Err(PublicationError::RecoveryRefusal(original)))
             | Self::Prepared(Err(PublicationError::RecoveryRefusal(original)))
-            | Self::Committed(Err(PublicationError::RecoveryRefusal(original)), _)
+            | Self::Committed(Err(PublicationError::RecoveryRefusal(original)))
             | Self::ProposalAdmissionRecovered(Err(PublicationError::RecoveryRefusal(original)))
             | Self::ControlWitnessBuilt(Err(PublicationError::RecoveryRefusal(original)))
             | Self::ApplicationControlDriven(Err(PublicationError::RecoveryRefusal(original)))
@@ -252,6 +259,7 @@ enum Running {
     DriveControl(ApplicationControlContext),
     ReceiveControl { index: usize },
     Reject,
+    WorkQuery,
 }
 
 /// Where the head of the commit queue is.
@@ -574,6 +582,13 @@ pub struct ExecSched {
     arrived_during_build: bool,
     /// The last `Event::Work` reported to the core.
     work_reported: Option<bool>,
+    /// The load-attestation timing; `None`: the predicate is not read (no work is reported).
+    work_timing: Option<WorkTiming>,
+    /// The predicate must be read again: an arrival or an apply happened.
+    work_query: bool,
+    /// When the predicate must be read again: an input ripens past the slack, or the
+    /// reported work is refreshed (expiries).
+    work_check_at: Option<Millis>,
     events: Vec<Event>,
 }
 
@@ -631,8 +646,19 @@ impl ExecSched {
             pending_ready: None,
             arrived_during_build: false,
             work_reported: None,
+            work_timing: None,
+            work_query: false,
+            work_check_at: None,
             events: Vec::new(),
         }
+    }
+
+    /// Read the load-attestation predicate with `timing` (`None`: never; the default). The
+    /// first read is due at once.
+    pub fn set_work_timing(&mut self, timing: Option<WorkTiming>) {
+        self.work_timing = timing;
+        self.work_query = timing.is_some();
+        self.work_check_at = None;
     }
 
     /// Highest applied height.
@@ -1079,8 +1105,7 @@ impl ExecSched {
     }
 
     /// Report the queue's work state to the core when it changes (`Event::Work`, §2.1 load
-    /// attestation): an arrival or a nonempty build reports work, an `EMPTY` build or an apply
-    /// that left the queue empty reports none.
+    /// attestation).
     fn report_work(&mut self, pending: bool) {
         if self.work_reported != Some(pending) {
             self.work_reported = Some(pending);
@@ -1088,14 +1113,61 @@ impl ExecSched {
         }
     }
 
+    /// The predicate answered (§2.1, §12.1). Work is held when a build of the next height
+    /// would select a transaction admitted at least the slack `S` ago: a transaction that an
+    /// honest member admitted reaches every leader within the gossip period, so by then the
+    /// leader holds it too ((G1)). A younger one is read again once it is `S` old; held work
+    /// is read again every `refresh` (an input may expire meanwhile). An executor that does
+    /// not know is not asked again, and no work is reported for it.
+    fn held(&mut self, now: Millis, held: Option<HeldWork>) {
+        let Some(timing) = self.work_timing else {
+            return;
+        };
+        let Some(held) = held else {
+            self.work_timing = None;
+            self.work_query = false;
+            self.work_check_at = None;
+            return;
+        };
+        match held {
+            Some(age) if age >= timing.slack => {
+                self.report_work(true);
+                self.work_check_at = Some(now.saturating_add(timing.refresh));
+            }
+            Some(age) => {
+                self.report_work(false);
+                self.work_check_at = Some(now.saturating_add(timing.slack - age));
+            }
+            None => {
+                self.report_work(false);
+                self.work_check_at = None;
+            }
+        }
+    }
+
+    /// The predicate read, if one is due (the lowest-priority operation).
+    fn next_work_query(&mut self, now: Millis) -> Option<ExecOp> {
+        let timing = self.work_timing?;
+        if !self.work_query && self.work_check_at.is_none_or(|at| at > now) {
+            return None;
+        }
+        self.work_query = false;
+        self.work_check_at = None;
+        self.running = Some(Running::WorkQuery);
+        Some(ExecOp::PendingWork {
+            horizon: timing.horizon(),
+        })
+    }
+
     /// An includable transaction arrived: `PayloadReady{req}` if the latest build was `EMPTY`
     /// (at most once per request). During a build the arrival is remembered: an `EMPTY` answer
-    /// may have read the queue before it, and is followed by `PayloadReady` at once (E55).
+    /// may have read the queue before it, and is followed by `PayloadReady` at once (E55). The
+    /// work predicate is read again (§2.1); the arrival itself reports nothing.
     pub fn transactions_available(&mut self) {
         if self.halted.is_some() {
             return;
         }
-        self.report_work(true);
+        self.work_query = self.work_timing.is_some();
         if let Some(req) = self.pending_ready.take() {
             self.events.push(Event::PayloadReady { req });
         } else if self.build.is_some() || matches!(self.running, Some(Running::Build(_))) {
@@ -1169,7 +1241,10 @@ impl ExecSched {
         }
         let job = if self.deferred_execution.is_some() {
             if !self.execution_retry.ready(now, &self.release_waker) {
-                return self.next_control(now);
+                if let Some(op) = self.next_control(now) {
+                    return Some(op);
+                }
+                return self.next_work_query(now);
             }
             self.deferred_execution
                 .take()
@@ -1177,7 +1252,10 @@ impl ExecSched {
         } else {
             let Some(job) = self.jobs.pop() else {
                 self.prefer_control = false;
-                return self.next_control(now);
+                if let Some(op) = self.next_control(now) {
+                    return Some(op);
+                }
+                return self.next_work_query(now);
             };
             job
         };
@@ -1438,7 +1516,9 @@ impl ExecSched {
                         .commits
                         .front()
                         .map_or(self.applied, |commit| commit.block.header().height),
-                    Some(Running::Discard | Running::Reject) | None => self.applied,
+                    Some(Running::Discard | Running::Reject | Running::WorkQuery) | None => {
+                        self.applied
+                    }
                 };
                 self.running_cancelled = false;
                 if let Some(Running::Execute(job)) = running {
@@ -1579,11 +1659,10 @@ impl ExecSched {
                     self.retry(now, "append", "block store write failed");
                 }
             }
-            (Running::Commit, ExecDone::Committed(result, work)) => match result {
+            (Running::Commit, ExecDone::Committed(result)) => match result {
                 Ok(config) => {
-                    if let Some(pending) = work {
-                        self.report_work(pending);
-                    }
+                    // The apply removed transactions (and may make others includable).
+                    self.work_query = self.work_timing.is_some();
                     self.clear_commit_wait();
                     self.preparation_refusal = None;
                     let commit = self.commits.pop_front()?;
@@ -1813,7 +1892,6 @@ impl ExecSched {
                             self.payload_retry.reset();
                             let empty = payload.is_none();
                             let arrived = std::mem::take(&mut self.arrived_during_build);
-                            self.report_work(!empty || arrived);
                             self.pending_ready = (empty && !arrived).then_some(build.req);
                             self.events.push(Event::PayloadBuilt {
                                 req: build.req,
@@ -1837,6 +1915,7 @@ impl ExecSched {
                 }
             }
             (Running::Discard, ExecDone::Discarded) | (Running::Reject, ExecDone::Rejected) => {}
+            (Running::WorkQuery, ExecDone::WorkHeld(held)) => self.held(now, held),
             (running, done) => {
                 iroha_logger::error!(?running, ?done, "sumeragi executor answer does not match");
                 self.running = Some(running);
@@ -1893,12 +1972,20 @@ impl ExecSched {
             .as_ref()
             .filter(|original| original.body.header().height <= next)
             .map_or(Millis::MAX, |_| self.proposal_retry.deadline());
+        let work = if self.work_timing.is_none() {
+            Millis::MAX
+        } else if self.work_query {
+            0
+        } else {
+            self.work_check_at.unwrap_or(Millis::MAX)
+        };
         witness
             .min(drive)
             .min(inbound)
             .min(payload)
             .min(execution)
             .min(proposal)
+            .min(work)
     }
 
     /// The local events produced so far (answers for the core), in order.

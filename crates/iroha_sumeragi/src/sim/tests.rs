@@ -1097,54 +1097,144 @@ fn exact_quorum_under_genuine_superset_attack() {
     sweep("exact-quorum", scenarios::exact_quorum_adversary, |_| {});
 }
 
-/// Gossip assumption (G) of §2.1, tested and not proved: with work gossiped to every member,
-/// no committed header names an honest member that never crashed, however long the idle views
-/// and whatever `f` faulty signers attest; a member that crashed is named when it failed a view
-/// while others held work.
-#[test]
-fn gossiped_idle_work_never_names_a_running_honest_leader() {
-    let mut totals = (0usize, 0usize, 0usize);
-    sweep_observations(
-        "idle-gossip",
-        scenarios::idle_gossip,
-        |world| {
-            let (mut running, mut crashed, mut views) = (Vec::new(), 0usize, 0usize);
-            for chain in &world.oracle.refs {
-                for block in chain.values() {
-                    views += usize::from(block.view > 0);
-                    for key in &block.header.skipped_leaders {
-                        let Some(&m) = world.key_owner.get(key) else {
-                            continue;
-                        };
-                        let machine = &world.machines[m];
-                        if machine.byz {
-                            continue;
-                        }
-                        if machine.crashes == 0 {
-                            running.push((block.header.height, m));
-                        } else {
-                            crashed += 1;
-                        }
-                    }
+/// Members named in committed headers of an idle-gossip world: running honest members (height,
+/// machine), the number of names of members that crashed, and the heights above view 0.
+fn gossip_names(world: &World) -> (Vec<(u64, usize)>, usize, usize) {
+    let (mut running, mut crashed, mut views) = (Vec::new(), 0usize, 0usize);
+    for chain in &world.oracle.refs {
+        for block in chain.values() {
+            views += usize::from(block.view > 0);
+            for key in &block.header.skipped_leaders {
+                let Some(&m) = world.key_owner.get(key) else {
+                    continue;
+                };
+                let machine = &world.machines[m];
+                if machine.byz {
+                    continue;
+                }
+                if machine.crashes == 0 {
+                    running.push((block.header.height, m));
+                } else {
+                    crashed += 1;
                 }
             }
-            assert!(
-                running.is_empty(),
-                "seed {}: running honest members named (height, machine): {running:?}",
-                world.seed
-            );
-            (crashed, views)
-        },
-        |(crashed, views)| {
-            totals.0 += crashed;
-            totals.1 += views;
-            totals.2 += 1;
-        },
+        }
+    }
+    (running, crashed, views)
+}
+
+/// Gossip assumption (G) of §2.1, tested and not proved: with work gossiped within the gossip
+/// period `Δ_g` and the driver's slack `S = Δ_g + Δ`, no committed header names an honest
+/// member that never crashed, however long the idle views and whatever `f` faulty signers
+/// attest, under sparse and under sustained load; under sustained load a member that crashed is
+/// named (P4), under sparse load rarely (work younger than `S` at the crashed leader's anchor
+/// is not attested).
+#[test]
+fn gossiped_idle_work_never_names_a_running_honest_leader() {
+    let cases: [(&str, Builder); 2] = [
+        ("idle-gossip", scenarios::idle_gossip),
+        ("loaded-gossip", scenarios::loaded_gossip),
+    ];
+    for (name, builder) in cases {
+        let mut totals = (0usize, 0usize, 0usize);
+        sweep_observations(
+            name,
+            builder,
+            |world| {
+                let (running, crashed, views) = gossip_names(world);
+                assert!(
+                    running.is_empty(),
+                    "{name} seed {}: running honest members named (height, machine): {running:?}",
+                    world.seed
+                );
+                (crashed, views)
+            },
+            |(crashed, views)| {
+                totals.0 += crashed;
+                totals.1 += views;
+                totals.2 += 1;
+            },
+        );
+        eprintln!(
+            "{name}: {} worlds, {} heights above view 0, {} names of crashed members",
+            totals.2, totals.1, totals.0
+        );
+        assert!(totals.1 > 0, "{name}: view changes occurred");
+        if name == "loaded-gossip" {
+            assert!(totals.0 > 0, "a crash under load was named");
+        }
+    }
+}
+
+/// The bound of (G) (§2.1), observed: with `Δ_g = 1 s` and the n ≤ 9 defaults
+/// (`T(0) = 2 000`, `build_timeout = 200`), no running honest member is named at `Δ = 290 ms`
+/// (`200 + 6Δ < T(0)`); the names of running honest members are counted beyond it (actual
+/// `Δ = 450 ms` while 250 ms is stated), with gossip slower than the slack (`Δ_g = 3 s`,
+/// `S = 1 250 ms`) and without slack (`S = 0`, `Δ_g` of 1 s and of 3 s). Prints one line per
+/// variant; `SUMERAGI_SIM_SEEDS` sets the worlds per variant.
+#[test]
+fn gossip_bound_names_honest_leaders_only_beyond_it() {
+    let variants: [(&str, Builder); 5] = [
+        ("at the bound, Δ = 290", scenarios::idle_gossip_at_the_bound),
+        (
+            "beyond, Δ = 450 stated 250",
+            scenarios::idle_gossip_beyond_the_delay_bound,
+        ),
+        (
+            "gossip 3 s, S = 1 250",
+            scenarios::idle_gossip_beyond_the_slack,
+        ),
+        ("gossip 1 s, S = 0", scenarios::idle_gossip_without_slack),
+        (
+            "gossip 3 s, S = 0",
+            scenarios::idle_gossip_slow_without_slack,
+        ),
+    ];
+    for (label, builder) in variants {
+        let mut totals = (0usize, 0usize, 0usize, 0usize);
+        sweep_observations(
+            "idle-gossip",
+            builder,
+            |world| {
+                let (running, crashed, views) = gossip_names(world);
+                (running.len(), crashed, views)
+            },
+            |(running, crashed, views)| {
+                totals.0 += running;
+                totals.1 += crashed;
+                totals.2 += views;
+                totals.3 += 1;
+            },
+        );
+        eprintln!(
+            "(G) {label}: {} worlds, {} heights above view 0, {} names of running honest \
+             members, {} of crashed members",
+            totals.3, totals.2, totals.0, totals.1
+        );
+        if label.starts_with("at the bound") {
+            assert_eq!(totals.0, 0, "{label}: no running honest member is named");
+        }
+    }
+}
+
+/// Held work is reported from the selection the replica's payload builder applies (§2.1,
+/// §12.1): a transaction no block can carry is not work, and it does not hide an includable
+/// transaction the builder takes before it.
+#[test]
+fn sim_work_reports_follow_the_builder_selection() {
+    let mut sc = scenarios::smoke(0, 4);
+    sc.workload = None;
+    sc.params.max_block_bytes = 1_024;
+    let mut world = World::new(sc);
+    world.run_until(10);
+    world.offer_tx(0, 5, vec![0; 2_048]);
+    assert!(
+        !world.replicas[0].work_reported,
+        "a transaction larger than a block is not work"
     );
-    eprintln!(
-        "idle-gossip: {} worlds, {} heights above view 0, {} names of crashed members",
-        totals.2, totals.1, totals.0
+    world.offer_tx(0, 3, vec![0; 64]);
+    assert!(
+        world.replicas[0].work_reported,
+        "an includable transaction is"
     );
-    assert!(totals.1 > 0, "idle views occurred");
-    assert!(totals.0 > 0, "a crash under load was named");
 }

@@ -137,9 +137,9 @@ private def matched (c : Cursor) (alreadyAppended : Bool) :=
 /-- Terminal original refusals precede both identity checks. An unrequested
 normal completion is ignored. A mismatched normal completion restores the
 original in-flight operation. Other operation families are projected out, and so
-is the queue's work report a successful publication carries (`report_work`, the
-load attestation's `Event::Work`): it writes only `work_reported` and the event
-queue, neither of which this cursor reads. -/
+is the work query a successful publication schedules (`work_query`, the load
+attestation's work predicate, read later as its own `PendingWork` operation): it
+writes only `work_query`, which this cursor does not read. -/
 def complete (b : DriverPersistence.Backoff) (previous : UInt64) (h : Head) (p : Phase)
     (c : Cursor) (now : UInt64) (answer : Reply) : Result p :=
   match answer with
@@ -527,11 +527,9 @@ def rustRules : List (String × String) := [
     self.retry(now, \"append\", \"block store write failed\");
     }
     }"),
-  ("applyPublish", "(Running::Commit, ExecDone::Committed(result, work)) => match result {
+  ("applyPublish", "(Running::Commit, ExecDone::Committed(result)) => match result {
     Ok(config) => {
-    if let Some(pending) = work {
-    self.report_work(pending);
-    }
+    self.work_query = self.work_timing.is_some();
     self.clear_commit_wait();
     self.preparation_refusal = None;
     let commit = self.commits.pop_front()?;
@@ -635,7 +633,9 @@ def rustRules : List (String × String) := [
     .commits
     .front()
     .map_or(self.applied, |commit| commit.block.header().height),
-    Some(Running::Discard | Running::Reject) | None => self.applied,
+    Some(Running::Discard | Running::Reject | Running::WorkQuery) | None => {
+    self.applied
+    }
     };
     self.running_cancelled = false;
     if let Some(Running::Execute(job)) = running {
@@ -654,7 +654,7 @@ def rustRules : List (String × String) := [
     match self {
     Self::Executed(Err(PublicationError::RecoveryRefusal(original)))
     | Self::Prepared(Err(PublicationError::RecoveryRefusal(original)))
-    | Self::Committed(Err(PublicationError::RecoveryRefusal(original)), _)
+    | Self::Committed(Err(PublicationError::RecoveryRefusal(original)))
     | Self::ProposalAdmissionRecovered(Err(PublicationError::RecoveryRefusal(original)))
     | Self::ControlWitnessBuilt(Err(PublicationError::RecoveryRefusal(original)))
     | Self::ApplicationControlDriven(Err(PublicationError::RecoveryRefusal(original)))

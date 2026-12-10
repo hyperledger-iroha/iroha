@@ -135,11 +135,77 @@ pub fn f01(seed: u64) -> Scenario {
     sc
 }
 
-/// Gossip assumption (G) of §2.1: sporadic work reaches every member at once (gossip), so most
-/// heights pass through idle views that end in TCs. Even seeds crash up to `f` members at
-/// random times (under load or while idle); odd seeds make `f` members faulty signers that
-/// attest load at every leader (`seed % 4 == 1`) or at none (`seed % 4 == 3`).
+/// Gossip period `Δ_g` of the load-attestation scenarios (§2.1 (G)): the node default
+/// transaction gossip period, one second.
+pub const GOSSIP_PERIOD: Millis = 1_000;
+
+/// Idle heights with work arriving every 2–25 s and reaching each member within the gossip
+/// period (§2.1 (G)); even seeds crash `f` members in the first minute, odd seeds give `f`
+/// members `Strategy::AttestLoad` (attest every timeout, or strip every attestation). The
+/// driver's slack is the node's derivation `S = Δ_g + Δ` from its gossip period and the stated
+/// delay `LocalParams::load_delay` (default 250 ms; the network's actual bound is 50 ms).
 pub fn idle_gossip(seed: u64) -> Scenario {
+    idle_gossip_with(seed, GOSSIP_PERIOD, None, None, None)
+}
+
+/// [`idle_gossip`] at the bound: actual and stated one-way delay `Δ = 290 ms`, the largest the
+/// n ≤ 9 defaults admit (`build_timeout + 6Δ = 1 940 < T(0) = 2 000`).
+pub fn idle_gossip_at_the_bound(seed: u64) -> Scenario {
+    idle_gossip_with(seed, GOSSIP_PERIOD, Some(290), Some(290), None)
+}
+
+/// [`idle_gossip`] beyond the bound: actual delay `Δ = 450 ms` (`200 + 6Δ = 2 900 > T(0)`)
+/// while the node states the default 250 ms, which `validate_local` admits.
+pub fn idle_gossip_beyond_the_delay_bound(seed: u64) -> Scenario {
+    idle_gossip_with(seed, GOSSIP_PERIOD, Some(450), None, None)
+}
+
+/// [`idle_gossip`] with gossip slower than the slack assumes: dissemination takes up to 3 s
+/// while the node derives `S = 1 000 + 250` from its gossip period.
+pub fn idle_gossip_beyond_the_slack(seed: u64) -> Scenario {
+    idle_gossip_with(
+        seed,
+        3 * GOSSIP_PERIOD,
+        None,
+        None,
+        Some(GOSSIP_PERIOD + 250),
+    )
+}
+
+/// [`idle_gossip`] without slack (`S = 0`, the rule before the slack): work counts from its
+/// admission, so a leader that receives it up to `Δ_g` later can fail a loaded view.
+pub fn idle_gossip_without_slack(seed: u64) -> Scenario {
+    idle_gossip_with(seed, GOSSIP_PERIOD, None, None, Some(0))
+}
+
+/// [`idle_gossip_without_slack`] with dissemination up to 3 s: `Δ_g + build_timeout + 6Δ`
+/// exceeds `T(0)`, the previous form of (G).
+pub fn idle_gossip_slow_without_slack(seed: u64) -> Scenario {
+    idle_gossip_with(seed, 3 * GOSSIP_PERIOD, None, None, Some(0))
+}
+
+/// [`idle_gossip`] under sustained load (a transaction every 100–300 ms): every running honest
+/// member holds work older than the slack at every anchor, so a crashed leader is named (P4).
+pub fn loaded_gossip(seed: u64) -> Scenario {
+    let mut sc = idle_gossip(seed);
+    sc.name = "loaded-gossip".to_owned();
+    if let Some(workload) = sc.workload.as_mut() {
+        workload.every_min = 100;
+        workload.every_max = 300;
+    }
+    sc
+}
+
+/// The idle-gossip world with dissemination `Δ_g = gossip`, an optional actual one-way delay
+/// bound (default network otherwise), an optional stated `Δ` and an optional slack (default
+/// [`GOSSIP_PERIOD`] plus the stated `Δ`, as the node derives it).
+pub fn idle_gossip_with(
+    seed: u64,
+    gossip: Millis,
+    delay: Option<Millis>,
+    stated: Option<Millis>,
+    slack: Option<Millis>,
+) -> Scenario {
     let n = pick(seed / 2, &[4, 7, 5]);
     let mut sc = sized("idle-gossip", seed, n);
     sc.duration = 120_000;
@@ -148,8 +214,19 @@ pub fn idle_gossip(seed: u64) -> Scenario {
     sc.workload = Some(Workload {
         every_min: 2_000,
         every_max: 25_000,
+        gossip_max: gossip,
         ..Workload::default()
     });
+    if let Some(delay) = delay {
+        sc.net.delay_max = delay;
+    }
+    // Sparse work at a long delay can leave fewer than three heights after the last crash
+    // (seed 20 at Δ = 290 committed two); these variants count names, not progress.
+    let progress = if delay.is_some() { 1 } else { 3 };
+    if let Some(stated) = stated {
+        sc.local.load_delay = stated;
+    }
+    sc.load_slack = slack.unwrap_or(GOSSIP_PERIOD + sc.local.load_delay);
     let members = distinct(&mut rng, n, f);
     if seed.is_multiple_of(2) {
         let mut last = 0;
@@ -167,7 +244,7 @@ pub fn idle_gossip(seed: u64) -> Scenario {
             .collect();
     }
     sc.checks.perf = Perf::None;
-    sc.checks.progress = 3;
+    sc.checks.progress = progress;
     sc
 }
 

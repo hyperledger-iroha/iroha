@@ -177,7 +177,10 @@ pub fn config_compatibility_v1(
                         iroha_core::sumeragi::node::configuration_fingerprint(
                             context.initial_committee_size,
                             &config.sumeragi.local,
-                            &iroha_core::sumeragi::driver::DriverConfig::default(),
+                            &iroha_core::sumeragi::node::node_driver_config(
+                                config.transaction_gossiper.gossip_period,
+                                &config.sumeragi.local,
+                            ),
                             &config.sumeragi.retired_keys,
                         ),
                     ),

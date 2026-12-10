@@ -1595,6 +1595,9 @@ pub fn configuration_fingerprint(
         local.sync_retry,
         u64::from(local.sync_max_bytes),
         u64::from(local.max_observers),
+        local.load_delay,
+        driver.work.map_or(u64::MAX, |work| work.slack),
+        driver.work.map_or(u64::MAX, |work| work.refresh),
         driver.ingress.per_peer[0] as u64,
         driver.ingress.per_peer[1] as u64,
         driver.ingress.per_peer[2] as u64,
@@ -1615,6 +1618,27 @@ pub fn configuration_fingerprint(
     retired.sort();
     bytes.extend_from_slice(&retired.encode());
     Hash::new(bytes)
+}
+
+/// The node's driver configuration: the defaults, with the load-attestation slack derived from
+/// the transaction gossip period and the stated delay `Δ` (`specs/sumeragi.md` §2.1 (G1)).
+/// Release inventory and the running node both use it, so their fingerprints agree.
+#[must_use]
+pub fn node_driver_config(
+    gossip_period: Duration,
+    overrides: &SumeragiLocalOverrides,
+) -> DriverConfig {
+    let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    let load_delay = overrides
+        .load_delay
+        .map_or(LocalParams::default().load_delay, millis);
+    DriverConfig {
+        work: Some(super::driver::WorkTiming::for_gossip(
+            millis(gossip_period),
+            load_delay,
+        )),
+        ..DriverConfig::default()
+    }
 }
 
 /// The core's local parameters for a committee of `n`, with the node's overrides.

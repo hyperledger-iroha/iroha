@@ -1451,6 +1451,12 @@ impl CertifiedTestChain {
         &self.blocks
     }
 
+    /// Attach `queue` to this chain's executor: its builder and its load-attestation predicate
+    /// (`specs/sumeragi.md` §2.1, §12.1) read it.
+    pub fn attach_queue(&self, queue: Arc<crate::queue::Queue>) {
+        self.executor.attach_queue(queue);
+    }
+
     /// Service a node scheduler operation against this chain's original executor and store.
     pub fn replay_worker(
         &mut self,

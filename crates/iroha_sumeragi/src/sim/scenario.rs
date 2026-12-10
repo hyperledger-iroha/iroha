@@ -214,6 +214,9 @@ pub struct Workload {
     /// Every `due_every`-th transaction applies due application work, so the block holding it
     /// is subject to the stale-due-work guard of a [`ClockGuard`] world (§4.5 CT5); 0 = none.
     pub due_every: u64,
+    /// Transaction gossip `Δ_g` (§2.1 (G)): each replica admits a transaction after a delay
+    /// drawn uniformly from `[0, gossip_max]` (0: every replica at once).
+    pub gossip_max: Millis,
 }
 
 impl Workload {
@@ -238,6 +241,7 @@ impl Default for Workload {
             until: Millis::MAX,
             targets: 0,
             due_every: 0,
+            gossip_max: 0,
         }
     }
 }
@@ -424,6 +428,10 @@ pub struct Scenario {
     pub prebuilt_holders: Vec<usize>,
     /// The node implementation of every replica (§13.5; default: the fake driver).
     pub host: HostFactory,
+    /// The driver's load-attestation slack `S` (§2.1 (G)): a replica reports held work only
+    /// once an includable transaction has been in its queue for `S` (0: at once). The node
+    /// derives it from its transaction gossip period and the stated `Δ`.
+    pub load_slack: Millis,
 }
 
 impl Scenario {
@@ -462,6 +470,7 @@ impl Scenario {
             prebuilt: 0,
             prebuilt_holders: Vec::new(),
             host: fake_host,
+            load_slack: 0,
         }
     }
 

@@ -190,6 +190,10 @@ pub struct Replica {
     pub txs: BTreeMap<u64, Vec<u8>>,
     /// The last `Event::Work { pending }` delivered to the core (§2.1).
     pub work_reported: bool,
+    /// When each queued transaction reached this replica (the driver's admission time).
+    pub tx_at: BTreeMap<u64, Millis>,
+    /// When a queued transaction will have been held for the slack (a pending `WorkCheck`).
+    work_check: Option<Millis>,
     /// Quarantined transactions.
     pub quarantine: BTreeSet<u64>,
     /// Applied state: `(height, block hash, result)`.
@@ -285,6 +289,18 @@ enum Ev {
     Script(usize),
     Restart(usize),
     TxGen(usize),
+    /// A transaction of replica `r` has been held for the slack (§2.1 (G)).
+    WorkCheck {
+        r: usize,
+        epoch: u64,
+    },
+    /// A gossiped transaction reaches replica `r` (§2.1 (G)).
+    TxArrive {
+        r: usize,
+        epoch: u64,
+        id: u64,
+        tx: Vec<u8>,
+    },
     AmxTick,
     ByzTick(usize),
     Evict(usize),
@@ -371,6 +387,8 @@ pub struct World {
     /// Write completions per machine so far.
     pub io_completions: Vec<u64>,
     workload: Option<Workload>,
+    /// The driver's load-attestation slack `S` (§2.1 (G), [`Scenario::load_slack`]).
+    pub load_slack: Millis,
     /// Toy two-phase application and independent O-AMX observations, when configured.
     pub amx: Option<super::amx::AmxWorld>,
     /// The application clock guard (§4.5) and O-TIME observations, when configured.
@@ -390,6 +408,19 @@ pub struct World {
     pub verbose: bool,
     /// Source of `Init.nonce` values (seeded from the PRNG).
     nonce_source: std::cell::Cell<u64>,
+}
+
+/// The sim builder's selection (§12.1): the longest prefix, in transaction order, of the
+/// replica's non-quarantined transactions whose total length is within `limit`.
+fn builder_selection(rep: &Replica, limit: u64) -> impl Iterator<Item = (&u64, &Vec<u8>)> {
+    let mut len = 0u64;
+    rep.txs
+        .iter()
+        .filter(|(id, _)| !rep.quarantine.contains(id))
+        .take_while(move |(_, tx)| {
+            len = len.saturating_add(u64::try_from(tx.len()).unwrap_or(u64::MAX));
+            len <= limit
+        })
 }
 
 /// A fresh random 128-bit store id.
@@ -578,6 +609,8 @@ impl World {
                     nic: Nic::default(),
                     txs: BTreeMap::new(),
                     work_reported: false,
+                    tx_at: BTreeMap::new(),
+                    work_check: None,
                     quarantine: BTreeSet::new(),
                     applied: (0, inst.genesis_hash, inst.genesis_result),
                     height: 1,
@@ -645,6 +678,7 @@ impl World {
             io_kill: sc.io_kill,
             io_completions: vec![0; machines_n],
             workload: sc.workload,
+            load_slack: sc.load_slack,
             amx: None,
             clock_guard,
             txs: Vec::new(),
@@ -894,6 +928,22 @@ impl World {
                 }
             }
             Ev::TxGen(inst) => self.gen_tx(inst),
+            Ev::WorkCheck { r, epoch } => {
+                if self.alive(r, epoch) {
+                    self.replicas[r].work_check = None;
+                    self.sync_work(r);
+                }
+            }
+            Ev::TxArrive { r, epoch, id, tx } => {
+                // A copy arriving after the transaction committed is refused, as a node's
+                // admission refuses a transaction already in its chain.
+                let committed = self.txs[self.replicas[r].inst]
+                    .get(&id)
+                    .is_some_and(|(_, _, at)| at.is_some());
+                if self.alive(r, epoch) && !committed {
+                    self.offer_tx(r, id, tx);
+                }
+            }
             Ev::AmxTick => {
                 self.amx_tick();
                 self.schedule(self.now + super::amx::TICK, Ev::AmxTick);
@@ -1984,14 +2034,7 @@ impl World {
             .saturating_sub(self.block_time_bytes());
         let rep = &self.replicas[r];
         let mut payload = Vec::new();
-        for (id, tx) in &rep.txs {
-            if rep.quarantine.contains(id) {
-                continue;
-            }
-            let len = u64::try_from(payload.len() + tx.len()).unwrap_or(u64::MAX);
-            if len > limit {
-                break;
-            }
+        for (_, tx) in builder_selection(rep, limit) {
             payload.extend_from_slice(tx);
         }
         let inst = rep.inst;
@@ -2070,15 +2113,47 @@ impl World {
     }
 
     /// Report a change of the replica's queue between holding no includable transaction and
-    /// holding one to its core (`Event::Work`, §2.1, §12.1).
+    /// holding one to its core (`Event::Work`, §2.1, §12.1). Includable is the builder's own
+    /// selection ([`builder_selection`]) within the governed block bytes, as the node driver's
+    /// predicate is its payload builder's (§12.1); a transaction counts once the replica has
+    /// held it for the slack `S` ([`World::load_slack`]), and a `WorkCheck` re-reads the queue
+    /// when the first selected one will have. Transactions placed in the queue directly
+    /// (without an arrival time) count at once.
     pub(super) fn sync_work(&mut self, r: usize) {
+        let limit = self.work_limit(r);
+        let (now, slack) = (self.now, self.load_slack);
+        let rep = &self.replicas[r];
+        let mut ripens: Option<Millis> = None;
+        let mut pending = false;
+        for (id, _) in builder_selection(rep, limit) {
+            let ripe = rep.tx_at.get(id).map_or(0, |at| at.saturating_add(slack));
+            if ripe <= now {
+                pending = true;
+                break;
+            }
+            ripens = Some(ripens.map_or(ripe, |earliest| earliest.min(ripe)));
+        }
+        if !pending
+            && let Some(at) = ripens
+            && rep.work_check.is_none_or(|check| at < check)
+        {
+            let epoch = self.epoch_of(r);
+            self.replicas[r].work_check = Some(at);
+            self.schedule(at, Ev::WorkCheck { r, epoch });
+        }
         let rep = &mut self.replicas[r];
-        let pending = rep.txs.keys().any(|id| !rep.quarantine.contains(id));
         if pending != rep.work_reported {
             rep.work_reported = pending;
             rep.host.deliver(Event::Work { pending });
             self.refresh(r);
         }
+    }
+
+    /// The bytes a build may fill: the governed block bytes less the block-time record. The
+    /// build's execution budget is a per-request hint, not part of the predicate.
+    fn work_limit(&self, r: usize) -> u64 {
+        u64::from(self.instances[self.replicas[r].inst].params.max_block_bytes)
+            .saturating_sub(self.block_time_bytes())
     }
 
     fn gen_tx(&mut self, inst: usize) {
@@ -2101,7 +2176,14 @@ impl World {
                     .and_then(|bit| 1u64.checked_shl(bit))
                     .is_some_and(|bit| workload.targets & bit != 0);
             if self.replicas[r].inst == inst && self.machines[m].up && targeted {
-                self.offer_tx(r, id, tx.clone());
+                if workload.gossip_max == 0 {
+                    self.offer_tx(r, id, tx.clone());
+                } else {
+                    let at = self.now + self.rng.range(0, workload.gossip_max);
+                    let epoch = self.epoch_of(r);
+                    let tx = tx.clone();
+                    self.schedule(at, Ev::TxArrive { r, epoch, id, tx });
+                }
             }
         }
         let next = self.now + self.rng.range(workload.every_min, workload.every_max);
@@ -2118,10 +2200,12 @@ impl World {
             tx = crate::sim::driver::bind_tx_creation(&tx, creation_ms)
                 .expect("original workload has one immutable transaction creation time");
         }
+        let now = self.now;
         let rep = &mut self.replicas[r];
         if rep.quarantine.contains(&id) {
             return;
         }
+        rep.tx_at.entry(id).or_insert(now);
         rep.txs.insert(id, tx);
         if rep.clock_ready.is_none()
             && let Some(req) = rep.pending_ready.take()
@@ -2437,6 +2521,8 @@ impl World {
             rep.exec.clear();
             rep.nic.clear();
             rep.txs.clear();
+            rep.tx_at.clear();
+            rep.work_check = None;
             rep.work_reported = false;
             rep.busy_until = self.now;
             rep.halted = None;

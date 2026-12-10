@@ -403,7 +403,11 @@ impl Kernel {
             local: VecDeque::new(),
             barrier: Barrier::new(config.held),
             persist: PersistQueue::new(config.backoff),
-            exec: ExecSched::new(applied, config.backoff, registrations),
+            exec: {
+                let mut exec = ExecSched::new(applied, config.backoff, registrations);
+                exec.set_work_timing(config.work);
+                exec
+            },
             serve: ServeSched::new(config.serve),
             out: VecDeque::new(),
             frame_limit: config.frame_limit,
@@ -993,6 +997,45 @@ pub struct DriverConfig {
     pub serve: ServeLimits,
     /// Largest frame the transport accepts (O10); every frame is decoded within it.
     pub frame_limit: u64,
+    /// When the executor's load-attestation predicate is read (§2.1, §12.1); `None`: never
+    /// (the core then attests no load).
+    pub work: Option<WorkTiming>,
+}
+
+/// The timing of the load-attestation predicate (`specs/sumeragi.md` §2.1 (G1), §12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkTiming {
+    /// Slack `S`: a transaction counts as held work once it was admitted at least this long
+    /// ago. (G1) needs `S ≥ Δ_g`, the time an admitted transaction takes to reach every
+    /// running honest member; the node uses its transaction gossip period plus the stated
+    /// one-way delay `Δ` ([`Self::for_gossip`]).
+    pub slack: Millis,
+    /// Held work is read again this often, so that an input that expired stops counting.
+    pub refresh: Millis,
+}
+
+impl WorkTiming {
+    /// The node's derivation: `S = gossip_period + Δ` (a transaction is sent at the next
+    /// gossip tick and arrives within `Δ`), refreshed every gossip period (at least 100 ms).
+    pub fn for_gossip(gossip_period: Millis, load_delay: Millis) -> Self {
+        Self {
+            slack: gossip_period.saturating_add(load_delay),
+            refresh: gossip_period.max(100),
+        }
+    }
+
+    /// Inputs that expire within this many ms are not attested: one refresh period while the
+    /// report stands, plus the slack within which the leader builds on it.
+    pub fn horizon(self) -> Millis {
+        self.refresh.saturating_add(self.slack)
+    }
+}
+
+impl Default for WorkTiming {
+    /// The node defaults: a one-second gossip period and the default stated `Δ` (250 ms).
+    fn default() -> Self {
+        Self::for_gossip(1_000, LocalParams::default().load_delay)
+    }
 }
 
 impl Default for DriverConfig {
@@ -1002,6 +1045,7 @@ impl Default for DriverConfig {
             backoff: Backoff::default(),
             held: HeldLimits::default(),
             serve: ServeLimits::default(),
+            work: Some(WorkTiming::default()),
             // The chain-wide bound committed chain parameters are validated against: a
             // parameter change the chain accepts always fits this node's frames.
             frame_limit: iroha_data_model::sumeragi_finality::CHAIN_TRANSPORT_FRAME_LIMIT,
@@ -2012,14 +2056,14 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
                 executor.commit(&commit.block, &commit.qc).map(Box::new)
             }))
             .unwrap_or_else(|_| Err(PublicationError::RecoveryRequired(failed("commit"))));
-            let work = if committed.is_ok() {
+            if committed.is_ok() {
                 audit::block_applied(&commit.block, &commit.qc);
-                catch_unwind(AssertUnwindSafe(|| executor.pending_work())).unwrap_or(None)
-            } else {
-                None
-            };
-            ExecDone::Committed(committed, work)
+            }
+            ExecDone::Committed(committed)
         }
+        ExecOp::PendingWork { horizon } => ExecDone::WorkHeld(
+            catch_unwind(AssertUnwindSafe(|| executor.pending_work(horizon))).unwrap_or(None),
+        ),
         ExecOp::RecoverProposalAdmission { body, .. } => ExecDone::ProposalAdmissionRecovered(
             catch_unwind(AssertUnwindSafe(|| {
                 executor.recover_proposal_admission(&body)

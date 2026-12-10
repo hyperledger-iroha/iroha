@@ -13,10 +13,11 @@ use iroha_sumeragi::{
 
 use super::{
     super::{
+        WorkTiming,
         exec::{ExecDone, ExecOp, ExecSched},
         persist::Backoff,
         run_exec,
-        traits::{BlockStore, Executor, PublicationError},
+        traits::{BlockStore, Executor, HeldWork, PublicationError},
     },
     block, commit_qc,
     fakes::{FakeBlocks, FakeExecutor},
@@ -416,37 +417,87 @@ fn without_work(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
-/// Load attestation (§2.1): the scheduler tells the core whether its queue holds includable
-/// work, only when that changes. An arrival or a nonempty build reports work; an `EMPTY` build
-/// without an arrival during it, or an apply whose executor reports an empty queue, reports
-/// none; an apply whose executor does not know (`None`) reports nothing.
+/// Run operations until the scheduler is idle, answering each predicate read with the next
+/// scripted answer.
+fn drain_with(rig: &mut Rig, answers: &mut std::collections::VecDeque<Option<HeldWork>>) {
+    while let Some(op) = rig.start() {
+        let done = match op {
+            ExecOp::PendingWork { horizon } => {
+                assert_eq!(horizon, 1_500, "refresh plus slack");
+                ExecDone::WorkHeld(answers.pop_front().expect("a scripted predicate answer"))
+            }
+            op => run_exec(&mut rig.exec, &rig.blocks, op),
+        };
+        rig.sched.done(rig.now, done);
+    }
+    rig.events.extend(rig.sched.take_events());
+    assert!(answers.is_empty(), "every scripted answer was read");
+}
+
+/// Load attestation (§2.1, §12.1): the scheduler reports the executor's predicate to the core,
+/// only when it changes. An arrival or an apply only makes it read the predicate again; a
+/// build of either size reports nothing (the predicate, not the leader's own build, decides,
+/// as at every other member). Held work younger than the slack `S` reports no work and is
+/// read again once it is `S` old; held work is read again every `refresh`. An executor that
+/// does not know is not asked again.
 #[test]
-fn work_reports_follow_the_queue_without_repeats() {
+fn work_reports_follow_the_predicate_with_slack() {
     let mut rig = Rig::new();
+    rig.sched.set_work_timing(Some(WorkTiming {
+        slack: 1_000,
+        refresh: 500,
+    }));
+    let mut answers = std::collections::VecDeque::from([Some(None)]);
+    drain_with(&mut rig, &mut answers);
+    assert_eq!(work_reports(&rig.events), vec![false], "the first read");
+    rig.events.clear();
+    rig.sched.transactions_available();
+    assert!(
+        work_reports(&rig.sched.take_events()).is_empty(),
+        "an arrival alone reports nothing"
+    );
+    answers.push_back(Some(Some(300)));
+    drain_with(&mut rig, &mut answers);
+    assert!(work_reports(&rig.events).is_empty(), "younger than S");
+    assert_eq!(rig.sched.wakeup(), rig.now + 700, "read again when S old");
+    rig.now += 700;
+    answers.push_back(Some(Some(1_000)));
+    drain_with(&mut rig, &mut answers);
+    assert_eq!(work_reports(&rig.events), vec![true]);
+    assert_eq!(rig.sched.wakeup(), rig.now + 500, "held work is refreshed");
+    rig.events.clear();
+    rig.now += 500;
+    answers.push_back(Some(None));
+    drain_with(&mut rig, &mut answers);
+    assert_eq!(work_reports(&rig.events), vec![false], "the input expired");
+    rig.events.clear();
+    // Builds report nothing, EMPTY or not.
     let (b1, h1, r1) = child(1, (G, RG), 1);
     rig.sched.commit(b1.clone(), commit_qc(&b1, r1));
-    rig.drain();
+    answers.push_back(Some(None));
+    drain_with(&mut rig, &mut answers);
     assert!(
         work_reports(&rig.events).is_empty(),
-        "the fake executor does not know its queue"
+        "the apply read it again"
     );
     rig.events.clear();
     rig.sched
         .retain_control_context(Some((applied_parent_context(&b1, r1), 0)));
     rig.sched.build(7, 2, 0, 1024, 100);
-    rig.drain();
-    assert_eq!(work_reports(&rig.events), vec![false], "an EMPTY build");
-    rig.sched.transactions_available();
+    drain_with(&mut rig, &mut answers);
+    assert!(work_reports(&rig.events).is_empty(), "an EMPTY build");
     rig.sched.transactions_available();
     let events = rig.sched.take_events();
-    assert_eq!(work_reports(&events), vec![true], "one report per change");
+    assert!(work_reports(&events).is_empty());
     assert_eq!(without_work(events), vec![Event::PayloadReady { req: 7 }]);
+    answers.push_back(Some(None));
+    drain_with(&mut rig, &mut answers);
     rig.events.clear();
     rig.exec.add_tx(9);
     rig.sched
         .retain_control_context(Some((applied_parent_context(&b1, r1), 1)));
     rig.sched.build(8, 2, 1, 1024, 100);
-    rig.drain();
+    drain_with(&mut rig, &mut answers);
     assert!(
         rig.events
             .iter()
@@ -454,28 +505,29 @@ fn work_reports_follow_the_queue_without_repeats() {
     );
     assert!(
         work_reports(&rig.events).is_empty(),
-        "a nonempty build repeats nothing"
+        "a nonempty build is not work the predicate does not see"
     );
-    // The apply of height 2 with the executor reporting an empty queue afterwards.
+    // The apply of height 2 reads the predicate again.
     let (b2, _, r2) = child(2, (h1, r1), 2);
     rig.sched.commit(b2.clone(), commit_qc(&b2, r2));
     rig.events.clear();
-    while let Some(op) = rig.start() {
-        let done = match run_exec(&mut rig.exec, &rig.blocks, op) {
-            ExecDone::Committed(result, None) => ExecDone::Committed(result, Some(false)),
-            other => other,
-        };
-        rig.sched.done(rig.now, done);
-    }
-    rig.events.extend(rig.sched.take_events());
+    answers.push_back(Some(Some(5_000)));
+    drain_with(&mut rig, &mut answers);
     assert_eq!(rig.sched.applied(), 2);
     assert_eq!(
         work_reports(&rig.events),
-        vec![false],
-        "the apply emptied the queue"
+        vec![true],
+        "held after the apply"
     );
+    // An executor that does not know is not asked again.
+    rig.events.clear();
+    rig.now += 500;
+    answers.push_back(None);
+    drain_with(&mut rig, &mut answers);
+    assert!(work_reports(&rig.events).is_empty());
     rig.sched.transactions_available();
-    assert_eq!(work_reports(&rig.sched.take_events()), vec![true]);
+    assert!(rig.start().is_none(), "no further reads");
+    assert_eq!(rig.sched.wakeup(), Millis::MAX);
 }
 
 /// Requests of heights applied meanwhile are answered on the apply (never left waiting), and
@@ -689,7 +741,7 @@ fn executor_panics_become_local_failures() {
     ));
     assert!(matches!(
         run_exec(&mut exec, &blocks, ExecOp::Commit(commit)),
-        ExecDone::Committed(Err(PublicationError::RecoveryRequired(_)), _)
+        ExecDone::Committed(Err(PublicationError::RecoveryRequired(_)))
     ));
     let built = run_exec(
         &mut exec,
@@ -1113,7 +1165,7 @@ fn terminal_publication_errors_stop_all_scheduled_work() {
         rig.sched.reject(1, 0, bh);
         let error = PublicationError::RecoveryRequired("original owner consumed".into());
         let answer = if failure_in_commit {
-            ExecDone::Committed(Err(error), None)
+            ExecDone::Committed(Err(error))
         } else {
             ExecDone::Prepared(Err(error))
         };
@@ -1198,12 +1250,9 @@ fn checkpoint_durability_deferral_keeps_original_execution_and_append() {
                 assert_eq!(commit.qc, certificate);
                 rig.sched.done(
                     rig.now,
-                    ExecDone::Committed(
-                        Err(PublicationError::Deferred(PublicationDeferral::Checkpoint(
-                            reason,
-                        ))),
-                        None,
-                    ),
+                    ExecDone::Committed(Err(PublicationError::Deferred(
+                        PublicationDeferral::Checkpoint(reason),
+                    ))),
                 );
                 break;
             }
@@ -1279,20 +1328,17 @@ fn original_boundary_config_survives_retry_and_is_delivered_atomically() {
                 assert_eq!(commit.qc, certificate);
                 if refused {
                     assert_eq!(
-                        rig.sched.done(
-                            rig.now,
-                            ExecDone::Committed(Ok(Box::new(original.clone())), None)
-                        ),
+                        rig.sched
+                            .done(rig.now, ExecDone::Committed(Ok(Box::new(original.clone())))),
                         Some(1)
                     );
                     break;
                 }
                 rig.sched.done(
                     rig.now,
-                    ExecDone::Committed(
-                        Err(PublicationError::Retryable("physical refusal".into())),
-                        None,
-                    ),
+                    ExecDone::Committed(Err(PublicationError::Retryable(
+                        "physical refusal".into(),
+                    ))),
                 );
                 assert!(
                     rig.sched

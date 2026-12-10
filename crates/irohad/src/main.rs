@@ -3688,7 +3688,10 @@ impl Iroha {
                                 runtime_deps.sumeragi_assert_fresh_key(),
                             ),
                             observer: Arc::new(iroha_core::sumeragi::node::LogObserver),
-                            driver: iroha_core::sumeragi::driver::DriverConfig::default(),
+                            driver: iroha_core::sumeragi::node::node_driver_config(
+                                config.transaction_gossiper.gossip_period,
+                                &config.sumeragi.local,
+                            ),
                         },
                         network.subscriber_queue_cap().get(),
                     )
@@ -12530,7 +12533,10 @@ mod tests {
                     iroha_core::sumeragi::node::configuration_fingerprint(
                         bootstrap.initial_committee_size,
                         &fixture.config.sumeragi.local,
-                        &iroha_core::sumeragi::driver::DriverConfig::default(),
+                        &iroha_core::sumeragi::node::node_driver_config(
+                            fixture.config.transaction_gossiper.gossip_period,
+                            &fixture.config.sumeragi.local,
+                        ),
                         &fixture.config.sumeragi.retired_keys,
                     )
                     .as_ref(),

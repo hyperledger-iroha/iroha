@@ -390,7 +390,7 @@ _ARMS = {
     "commitWorkerLoop": ("spawnWorkers", "for op in exec_rx {"),
     "applyPrepare": ("applyDoneMethod", "(Running::Prepare, ExecDone::Prepared(result)) => {"),
     "applyAppend": ("applyDoneMethod", "(Running::Append, ExecDone::Appended { durable, deferred }) => {"),
-    "applyPublish": ("applyDoneMethod", "(Running::Commit, ExecDone::Committed(result, work)) => match result {"),
+    "applyPublish": ("applyDoneMethod", "(Running::Commit, ExecDone::Committed(result)) => match result {"),
     "applyUnmatched": ("applyDoneMethod", "(running, done) => {"),
     "routeRecord": ("route", "Action::PersistSafety(record) => {"),
     "routeHeld": ("route", "gated => {"),

@@ -904,3 +904,157 @@ fn global_rescue_carries_a_stalled_lane_transaction_only_within_the_global_budge
     assert_eq!(carried.len(), 1);
     assert_eq!(carried[0].hash_as_entrypoint(), above.hash_as_entrypoint());
 }
+
+/// Accept `transaction` at the lane fixture's mock time.
+fn accept_at(
+    chain: &CertifiedTestChain,
+    time: &TimeSource,
+    transaction: SignedTransaction,
+) -> AcceptedTransaction<'static> {
+    AcceptedTransaction::accept_with_time_source(
+        transaction,
+        &chain.network_id(),
+        Duration::from_secs(1),
+        chain.state().view().world().parameters().transaction(),
+        &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+            iroha_crypto::Algorithm::Ed25519,
+            iroha_crypto::Algorithm::Secp256k1,
+        ])
+        .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
+        time,
+    )
+    .expect("within the transaction cap")
+}
+
+/// Load attestation (`specs/sumeragi.md` §2.1, §12.1) reads the global builder's selection. A
+/// queued input routed to a native lane counts in `active_len` (the predicate the executor
+/// answered before) although a global build leaves it to its lane and is `EMPTY`, so it is
+/// not held work; a global input is, aged from its admission; one larger than the block
+/// bytes is not.
+#[test]
+fn attestable_work_is_the_global_builders_selection() {
+    let (chain, clock, user) = lane_chain();
+    let (handle, time) = TimeSource::new_mock(Duration::from_millis(3_001));
+    let at_lane = accept_at(
+        &chain,
+        &time,
+        sized_lane_carrier(&chain, &user, LANE_FIXTURE_LANE, 3_000),
+    );
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    queue
+        .push(at_lane, chain.state().view())
+        .expect("the lane input is admitted");
+    assert_eq!(
+        queue.active_len(),
+        1,
+        "a lane-routed input counts in active_len"
+    );
+    let global = usize::try_from(LANE_FIXTURE_GLOBAL).unwrap();
+    let now = || iroha_primitives::time::TimeSource::new_system().now();
+    let held = |max_bytes: usize| {
+        attestable_work(
+            &chain.state().view(),
+            &queue,
+            max_bytes,
+            now(),
+            Duration::ZERO,
+        )
+    };
+    assert_eq!(held(global), None, "a lane input is not global work");
+    assert!(
+        select(
+            &chain.state().view(),
+            &queue,
+            global,
+            &MergeProposal::default(),
+            now()
+        )
+        .unwrap()
+        .is_empty(),
+        "a global build is EMPTY"
+    );
+    // The queue ages an input from its admission, the validation time it records on push.
+    handle.set(Duration::from_millis(3_500));
+    let at_global = accept_at(&chain, &time, sized(&chain, &clock, 4_096, 3_000));
+    queue
+        .push(at_global, chain.state().view())
+        .expect("the global input is admitted");
+    handle.set(Duration::from_millis(4_200));
+    assert_eq!(held(global), Some(Duration::from_millis(700)));
+    assert_eq!(
+        held(4_095),
+        None,
+        "an input larger than the block bytes is not work"
+    );
+}
+
+/// The node driver reports held work from the production predicate (§2.1, §12.1): through
+/// its scheduler and the chain's executor, a queue holding only a lane-routed input reports no
+/// work, and a global input reports work once it was admitted the slack ago.
+#[test]
+fn driver_reports_work_from_the_production_predicate() {
+    use crate::sumeragi::driver::{
+        WorkTiming,
+        exec::{ExecSched, ExecutionRegistrations},
+        persist::Backoff,
+    };
+    let (mut chain, clock, user) = lane_chain();
+    // The executor's clock (less the governed drift) is past the inputs' creation time.
+    chain.set_execution_time(Duration::from_secs(100));
+    let (handle, time) = TimeSource::new_mock(Duration::from_millis(3_001));
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    chain.attach_queue(Arc::clone(&queue));
+    let registrations =
+        ExecutionRegistrations::admit(&chain.state().ivm_execution_budget()).unwrap();
+    let mut sched = ExecSched::new(chain.height(), Backoff::default(), registrations);
+    sched.set_work_timing(Some(WorkTiming {
+        slack: 1_000,
+        refresh: 500,
+    }));
+    fn run(sched: &mut ExecSched, chain: &mut CertifiedTestChain, now: u64) -> Vec<bool> {
+        while let Some(op) = sched.next(now) {
+            let done = chain.replay_worker(op);
+            sched.done(now, done);
+        }
+        sched
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                iroha_sumeragi::api::Event::Work { pending } => Some(pending),
+                _ => None,
+            })
+            .collect()
+    }
+    let at_lane = accept_at(
+        &chain,
+        &time,
+        sized_lane_carrier(&chain, &user, LANE_FIXTURE_LANE, 3_000),
+    );
+    let at_global = accept_at(&chain, &time, sized(&chain, &clock, 4_096, 3_000));
+    queue
+        .push(at_lane, chain.state().view())
+        .expect("the lane input is admitted");
+    sched.transactions_available();
+    assert_eq!(
+        run(&mut sched, &mut chain, 0),
+        vec![false],
+        "lane work only"
+    );
+    queue
+        .push(at_global, chain.state().view())
+        .expect("the global input is admitted");
+    sched.transactions_available();
+    assert!(
+        run(&mut sched, &mut chain, 10).is_empty(),
+        "younger than the slack"
+    );
+    assert_eq!(sched.wakeup(), 1_010, "read again once it is the slack old");
+    handle.set(Duration::from_millis(4_001));
+    assert_eq!(run(&mut sched, &mut chain, 1_010), vec![true]);
+}
