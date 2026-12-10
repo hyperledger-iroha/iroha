@@ -165,10 +165,10 @@ cannot be constructed, cloned or kept by a caller. A fresh receipt comes only
 from `PrivateSettlementWithdrawal::decide` over the store's own reopened
 originals and may be returned only after publication. A replay comes only from
 `PrivateSettlementWithdrawal::replay` over markers read from the store's own
-authenticated custody. The native session (`Prepare`, `Run`, `Prepared`,
-`Recover`, `Abort`) has no withdrawal command; native and JavaScript clients
-withdraw by opening the same wallet, journal and artifact directories through
-the Rust operation.
+authenticated custody. Native and JavaScript clients have no withdrawal command:
+the native session (`Prepare`, `Run`, `Prepared`, `Recover`, `Abort`) has
+none. A holder using those clients must use the Rust operation on the same
+wallet, journal and artifact directories to withdraw.
 
 If local reconciliation fails after a verified terminal outcome,
 `ReconciliationPending` retains that outcome, original optional carrier progress

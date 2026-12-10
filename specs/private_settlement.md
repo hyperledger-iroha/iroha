@@ -1473,12 +1473,15 @@ verified context and every authorization against the terms, intent and ordinal,
 recomputes every exact length, checks every leg's class against its cut's mask
 before any fit, and takes as the decision the first leg whose class its cut's
 mask excludes or, if none is excluded, the first leg that does not fit. If every
-leg is admitted and fits, nothing is released, and no error releases anything;
-no reported byte count enters the decision. Otherwise the wallet publishes, in
+leg is admitted and fits, nothing is released; no reported byte count enters the
+decision. Otherwise the wallet publishes, in
 one atomic step, the release of those input exclusions and a marker on every leg
 holding the decision and a disposition digest over the request digest, round,
 original contexts, decision and ordered original identities, and only then
-returns the receipt. If every record is a marker identical to the one this
+returns the receipt. A failed eligibility check preserves custody. If
+publication or its acknowledgement is uncertain, reopen the same wallet and
+retry this invocation to establish its disposition. If every record is a marker
+identical to the one this
 invocation recomputes, it returns the same receipt without publishing, which
 covers an acknowledgement lost after the publication, also across a restart. Any
 other state (a missing, mixed, bound, consumed, aborted, differently withdrawn
@@ -1515,10 +1518,11 @@ never-handed-out staged original, and it publishes the release and a marker
 carrying the receipt's redacted parts atomically before it returns that receipt.
 On a complete matching marker set read from its own custody it returns the
 receipt of `PrivateSettlementWithdrawal::replay` without publishing, and in
-every other state it releases nothing. The native session's commands (`Prepare`,
-`Run`, `Prepared`, `Recover`, `Abort`) include no withdrawal; native and
-JavaScript clients withdraw through the Rust operation opened on the same
-wallet, journal and artifact directories.
+every other state it releases nothing. Native and JavaScript clients have no
+withdrawal command: the native session's commands (`Prepare`, `Run`,
+`Prepared`, `Recover`, `Abort`) include none. A holder using those clients must
+use the Rust operation on the same wallet, journal and artifact directories to
+withdraw.
 
 Within one phase the requests to the four validators of a leg's committee
 overlap, and up to four legs overlap, so at most sixteen requests are in flight.
