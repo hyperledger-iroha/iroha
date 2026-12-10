@@ -4619,11 +4619,8 @@ mod tests {
     fn synthetic_multisig_account_ids(count: usize) -> Vec<AccountId> {
         use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 
-        let (base, _) = gen_account_in("nexus");
-        let public_key = base
-            .try_signatory()
-            .expect("sample account has one signatory")
-            .clone();
+        let (_, base_keys) = gen_account_in("nexus");
+        let public_key = base_keys.public_key().clone();
         (1..=count)
             .map(|weight| {
                 let weight = u16::try_from(weight).expect("synthetic account weight fits u16");

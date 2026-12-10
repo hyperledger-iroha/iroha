@@ -101,24 +101,17 @@ mod tests {
     #[test]
     fn checked_draw_preserves_original_scores_and_bounded_assignments() {
         use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-        let mut candidates: Vec<_> = (1..=4)
+        let keys: Vec<_> = (1..=4)
             .map(|seed| {
-                AccountId::new(
-                    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-                        .public_key()
-                        .clone(),
-                )
+                KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone()
             })
             .collect();
-        let members = candidates
+        let mut candidates: Vec<_> = keys.iter().cloned().map(AccountId::new).collect();
+        let members = keys
             .iter()
-            .map(|account| {
-                MultisigMember::new(
-                    account.try_signatory().expect("single-key fixture").clone(),
-                    1,
-                )
-                .unwrap()
-            })
+            .map(|key| MultisigMember::new(key.clone(), 1).unwrap())
             .collect();
         candidates.push(AccountId::new_multisig(
             MultisigPolicy::new(2, members).unwrap(),

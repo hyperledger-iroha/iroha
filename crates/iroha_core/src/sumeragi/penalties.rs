@@ -2629,6 +2629,8 @@ mod tests {
             .unwrap()
             .1
             .as_ptr();
+        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
+        // until then; a commitment ID retains none, and this accounting term goes.
         let original_account = validator
             .expect_single_signatory()
             .try_to_bytes()
@@ -2944,6 +2946,8 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::SINGLE, validator.clone()))
             .unwrap();
+        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
+        // until then; a commitment ID retains none, and this accounting term goes.
         let source_key = source
             .validator
             .expect_single_signatory()
