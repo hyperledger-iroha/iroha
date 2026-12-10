@@ -63,9 +63,10 @@
  "crates": [
   {"name": "fastpq_isi", "path": "crates/fastpq_isi", "depends_on": []},
   {"name": "soranet_pq", "path": "crates/soranet_pq", "depends_on": []},
+  {"name": "iroha_aigis", "path": "crates/iroha_aigis", "depends_on": []},
   {"name": "iroha_fhe", "path": "crates/iroha_fhe", "depends_on": []},
   {"name": "iroha_execution_stark", "path": "crates/iroha_execution_stark", "depends_on": []},
-  {"name": "iroha_crypto", "path": "crates/iroha_crypto", "depends_on": ["fastpq_isi", "soranet_pq", "iroha_fhe"]},
+  {"name": "iroha_crypto", "path": "crates/iroha_crypto", "depends_on": ["fastpq_isi", "soranet_pq", "iroha_aigis", "iroha_fhe"]},
   {"name": "iroha_zkp_halo2", "path": "crates/iroha_zkp_halo2", "depends_on": ["fastpq_isi", "iroha_fhe", "iroha_crypto"]},
   {"name": "iroha_data_model", "path": "crates/iroha_data_model", "depends_on": ["fastpq_isi", "iroha_crypto"]},
   {
@@ -1492,9 +1493,7 @@
      "symbol": "value_barrier",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {
-      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::canonicalize_i64", "select_u64", "sub_mod_canonical_u64"]
-     }
+     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::canonicalize_i64", "select_u64", "sub_mod_canonical_u64"]}
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -1682,9 +1681,7 @@
      "symbol": "FixedModulus::montgomery_reduce_lazy",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {
-      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"]
-     }
+     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"]}
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -2510,7 +2507,10 @@
      "symbol": "NegacyclicPlan::prime",
      "role": "canonical",
      "callers_exhaustive": false,
-     "callers": {"crates/iroha_fhe/src/bgv/keys.rs": ["SwitchingKey::append_frame", "SwitchingKey::from_bytes", "decode_polys"], "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/keys.rs": ["SwitchingKey::append_frame", "SwitchingKey::from_bytes", "decode_polys"],
+      "crates/iroha_fhe/src/bgv/routing.rs": ["NttCiphertext::accumulate_slot_product"]
+     }
     },
     {"path": "crates/iroha_fhe/src/ntt_plan.rs", "symbol": "NegacyclicPlan::psi", "role": "canonical", "callers_exhaustive": false, "callers": {}},
     {
@@ -2888,8 +2888,16 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "invntt_tomont"},
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_ntt",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
+     "symbol": "scalar_invntt_tomont",
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
+    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
@@ -2902,6 +2910,17 @@
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"},
     {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "ntt"},
     {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"}
+   ]
+  },
+  {
+   "id": "aigis.sig2_arithmetic",
+   "owner": {"crate": "iroha_aigis", "path": "crates/iroha_aigis/src/math.rs"},
+   "tasks": [],
+   "reason": "Aigis-Sig2 polynomial arithmetic in Z_q[X]/(X^256 + 1) with q = 3870721: the negacyclic transform and its inverse over the scheme's twiddle table and the rounding decomposition. The signature algorithm specifies it and the upstream parameter-two vectors test it; like ML-DSA it keeps its algorithm-specific owner and is not an RLWE ring kernel of iroha_fhe.",
+   "symbols": [
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "ntt"},
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "inverse_ntt"},
+    {"path": "crates/iroha_aigis/src/math.rs", "symbol": "decompose"}
    ]
   },
   {
@@ -12431,6 +12450,32 @@
      "kind": "test",
      "literals": ["registered_hkdf_identifier_app"],
      "test_only": true
+    },
+    {
+     "path": "formal/lean/Iroha/Isi/Identity/Claim.lean",
+     "kind": "source_anchor",
+     "literals": ["x.backend == .hkdf"],
+     "note": "Lean model of identifier claims; R.6 retires the hkdf constructor with the backend."
+    },
+    {
+     "path": "formal/lean/Iroha/Isi/Identity/Policy.lean",
+     "kind": "source_anchor",
+     "literals": ["g.backend == .hkdf"],
+     "note": "Lean model of program-policy registration and activation over the hkdf backend."
+    },
+    {
+     "path": "formal/lean/Iroha/Isi/Identity/State.lean",
+     "kind": "source_anchor",
+     "literals": ["inductive Backend where | hkdf"],
+     "note": "The Lean backend type; its hkdf constructor models HkdfSha3_512PrfV1."
+    },
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "test", "literals": ["An active production HKDF program"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "test", "literals": ["A production HKDF program owned by alice"]},
+    {
+     "path": "formal/lean/report.json",
+     "kind": "source_anchor",
+     "literals": ["Iroha.Isi.Identity.Backend.hkdf"],
+     "note": "Generated statement report of the identity models above."
     }
    ],
    "consumer_evidence": [
@@ -12534,7 +12579,7 @@
     {
      "path": "crates/iroha_crypto/src/lib.rs",
      "purpose": "Documentation of ML-DSA seed expansion on KeyPair.",
-     "evidence": "domain-separated HKDF-SHA-512 expansion"
+     "evidence": "suite-specific HKDF-SHA-512 labels"
     },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
@@ -12563,10 +12608,6 @@
     {
      "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/IrohaKeyManager.java",
      "purpose": "Deterministic software key export wrapping."
-    },
-    {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/connect/ConnectCrypto.java",
-     "purpose": "Connect session direction keys and their dependency."
     },
     {
      "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/crypto/export/DeterministicKeyExporter.java",
@@ -12811,7 +12852,14 @@
     {
      "path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock",
      "purpose": "Dependency resolution for the Spartan device fixture records the hkdf crate."
-    }
+    },
+    {
+     "path": "crates/iroha_crypto/src/signature/aigis.rs",
+     "purpose": "Aigis-Sig2-SM3 key-generation seed expansion with HKDF-SHA-512 under its own salt."
+    },
+    {"path": "javascript/iroha_js/src/crypto.browser.js", "purpose": "JavaScript SDK ML-DSA key-generation seed expansion with HKDF-SHA-512."},
+    {"path": "specs/makoto_crate_coverage.json", "purpose": "Makoto coverage evidence that names its HKDF-SHA-256 library port."},
+    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."}
    ]
   },
   "other_derivations": []
@@ -13181,6 +13229,27 @@
    "registered": false,
    "purpose": "Vendored upstream source metadata or generated table; preserved transport dependency, not a RAM-LFE artifact.",
    "evidence": {"path": "vendor/nearby/verify_source.py", "literal": "UPSTREAM.json"}
+  },
+  {
+   "path": "specs/makoto_crate_inventory.tsv",
+   "kind": "generated_inventory",
+   "registered": true,
+   "purpose": "Makoto crate inventory of every workspace and experiment package, the iroha_fhe package and the hkdf crate among them; it owns no arithmetic.",
+   "evidence": {"path": "scripts/makoto_crate_inventory.py", "literal": "INVENTORY = Path(\"specs/makoto_crate_inventory.tsv\")"}
+  },
+  {
+   "path": "formal/lean/anchors.json",
+   "kind": "generated_inventory",
+   "registered": false,
+   "purpose": "Source hashes of the Rust handlers that the Lean instruction catalog models, the RAM-LFE, SoraCloud FHE and MKHE registry handlers among them.",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "ANCHORS = LEAN / \"anchors.json\""}
+  },
+  {
+   "path": "formal/lean/report.json",
+   "kind": "generated_inventory",
+   "registered": false,
+   "purpose": "Statement report of the Lean instruction catalog, including the identity-program statements over the hkdf backend and the SoraCloud FHE statements.",
+   "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "REPORT = LEAN / \"report.json\""}
   }
  ],
  "generated_sdk_code": {
@@ -13216,7 +13285,7 @@
    "component": "workspace",
    "role": "unrelated_hkdf",
    "tasks": [],
-   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export and peer-nearby transcripts. Preserve.",
+   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
    "files": [
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "patterns": ["hkdf"]},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "patterns": ["hkdf"]},
@@ -13264,7 +13333,6 @@
     {"path": "examples/ios/NoritoDemoXcode/NoritoDemoXcode/ContentView.swift", "patterns": ["hkdf"]},
     {"path": "fixtures/confidential/keyset_derivation_v1.json", "patterns": ["hkdf"], "test_only": true},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/IrohaKeyManager.java", "patterns": ["hkdf"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/connect/ConnectCrypto.java", "patterns": ["hkdf"]},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/crypto/export/DeterministicKeyExporter.java", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/src/connect.browser.js", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/test/connect.browser.test.js", "patterns": ["hkdf"], "test_only": true},
@@ -13278,7 +13346,9 @@
      "patterns": ["hkdf"],
      "test_only": true
     },
-    {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]}
+    {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_crypto/src/signature/aigis.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
+    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]}
    ]
   },
   {
@@ -15254,11 +15324,28 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic. The NEON source contains separate forward and inverse transforms. The crate currently calls the scalar module.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_primitives.rs do.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "patterns": ["ntt"]}
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+   ]
+  },
+  {
+   "id": "pq.aigis",
+   "component": "iroha_aigis",
+   "role": "distinct_arithmetic",
+   "tasks": [],
+   "summary": "Aigis-Sig2 ring arithmetic (src/math.rs) and the signature module that calls its transforms. Signature-scheme arithmetic, not FHE ring arithmetic; distinct_arithmetic aigis.sig2_arithmetic records the owner.",
+   "files": [
+    {"path": "crates/iroha_aigis/src/math.rs", "patterns": ["negacyclic", "ntt"], "cfg": ["feature = \"crypto\""]},
+    {"path": "crates/iroha_aigis/src/signature.rs", "patterns": ["ntt"], "cfg": ["feature = \"crypto\""]}
    ]
   },
   {
@@ -15317,13 +15404,18 @@
    "component": "iroha_execution_stark",
    "role": "distinct_arithmetic",
    "tasks": ["B.1", "B.2", "B.3"],
-   "summary": "Goldilocks proof-field transforms of the bounded-integer execution STARK (src/ntt.rs) and the crate root, FRI, prover and verifier that declare or call them. STARK trace and low-degree-extension transforms, not FHE ring arithmetic; distinct_arithmetic execution_stark.goldilocks_transforms records the owner.",
+   "summary": "Goldilocks proof-field transforms of the bounded-integer execution STARK (src/ntt.rs), the crate root, FRI, prover and verifier that declare or call them, and the Metal commitment backend (src/metal.rs) that imports the coset transforms. STARK trace and low-degree-extension transforms, not FHE ring arithmetic; distinct_arithmetic execution_stark.goldilocks_transforms records the owner.",
    "files": [
     {"path": "crates/iroha_execution_stark/src/fri.rs", "patterns": ["ntt"]},
     {"path": "crates/iroha_execution_stark/src/lib.rs", "patterns": ["ntt"]},
     {"path": "crates/iroha_execution_stark/src/ntt.rs", "patterns": ["ntt"]},
     {"path": "crates/iroha_execution_stark/src/prover.rs", "patterns": ["ntt"]},
-    {"path": "crates/iroha_execution_stark/src/verifier.rs", "patterns": ["ntt"]}
+    {"path": "crates/iroha_execution_stark/src/verifier.rs", "patterns": ["ntt"]},
+    {
+     "path": "crates/iroha_execution_stark/src/metal.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"metal\", target_os = \"macos\", target_arch = \"aarch64\")"]
+    }
    ]
   },
   {
@@ -15762,7 +15854,7 @@
    "component": "specs",
    "role": "generated_artifact",
    "tasks": ["V.1"],
-   "summary": "Generated inventories that list RAM-LFE and FHE routes and runtime definitions, environment toggles and panic boundaries.",
+   "summary": "Generated inventories that list RAM-LFE and FHE routes and runtime definitions, environment toggles, panic boundaries and the Makoto crate packages, among them iroha_fhe and the hkdf crate.",
    "files": [
     {"path": "fixtures/sorafs/source_contracts/open_work.tsv", "patterns": ["mkhe"], "test_only": true},
     {"path": "scripts/panic_recovery_boundaries.inventory", "patterns": ["bfv", "ram_lfe", "rns"]},
@@ -15772,7 +15864,8 @@
      "patterns": [],
      "pinned": "Markdown twin of env_var_inventory.json, written by the same generator run."
     },
-    {"path": "specs/sdk_operation_inventory.tsv", "patterns": ["fhe", "ram_lfe"]}
+    {"path": "specs/sdk_operation_inventory.tsv", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "specs/makoto_crate_inventory.tsv", "patterns": ["fhe", "hkdf"]}
    ]
   },
   {
@@ -16002,6 +16095,14 @@
     {"path": "javascript/iroha_js/test/toriiClient.ramLfe.test.js", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"], "test_only": true},
     {"path": "javascript/iroha_js/torii.d.ts", "patterns": ["bfv", "ram_lfe"]}
    ]
+  },
+  {
+   "id": "sdk.javascript.mldsa_keys",
+   "component": "javascript",
+   "role": "sdk",
+   "tasks": [],
+   "summary": "JavaScript SDK ML-DSA key generation and expanded-key check: HKDF-SHA-512 seed expansion, recorded under hkdf.unrelated_preserve, and calls into the FIPS 204 ring transforms of @noble/post-quantum. No FHE, RAM-LFE or ring implementation of its own.",
+   "files": [{"path": "javascript/iroha_js/src/crypto.browser.js", "patterns": ["hkdf", "ntt"]}]
   },
   {
    "id": "sdk.python",
@@ -16384,6 +16485,68 @@
    "tasks": ["C.8", "B.2"],
    "summary": "Ordinary acyclic FastPQ to iroha_fhe dependency and explicit integration-test registration for the canonical RNS relation.",
    "files": [{"path": "crates/fastpq_prover/Cargo.toml", "patterns": ["fhe", "rns"]}]
+  },
+  {
+   "id": "makoto.example_corpora",
+   "component": "iroha_core and iroha_data_model examples",
+   "role": "consumer",
+   "tasks": [],
+   "summary": "Makoto rewrite example corpora: the role-amendment world support probes the CanGovernSoracloudFhe permission, and the typed payload corpus lists the SoraCloud FHE policy and job instructions and the RAM-LFE program-policy instructions by wire name. Examples only; they execute no FHE or RAM-LFE code.",
+   "files": [
+    {"path": "crates/iroha_core/examples/makoto_world_support/role_amendment.rs", "patterns": ["fhe"], "test_only": true},
+    {"path": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true}
+   ]
+  },
+  {
+   "id": "formal.isi_models",
+   "component": "formal/lean",
+   "role": "consumer",
+   "tasks": [],
+   "summary": "Lean models of the instruction handlers (formal/lean/Iroha): the SoraCloud FHE service, permission and witness models, the privacy world-key, BFV parameter and MKHE registry models, the Bootle-Lantern witness that names its negacyclic matrix, and the RAM-LFE identity program models whose hkdf backend constructor stands for HkdfSha3_512PrfV1. They state and prove handler effects on State and execute no FHE, ring or HKDF arithmetic.",
+   "files": [
+    {"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/Registry.lean", "patterns": ["mkhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeyValidation.lean", "patterns": ["bfv", "fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Privacy/WorldKeys.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionBuiltins.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionGrants.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionPolicy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Registry/PermissionRoles.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Admit.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Base.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Decryption.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
+   ]
+  },
+  {
+   "id": "formal.isi_catalog_outputs",
+   "component": "formal/lean",
+   "role": "generated_artifact",
+   "tasks": [],
+   "summary": "Handler anchors and the statement report that scripts/formal/isi_catalog.py keeps for the Lean instruction catalog. They quote handler paths and theorem statements that name SoraCloud FHE, MKHE, RAM-LFE and the HKDF identity backend.",
+   "files": [
+    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
+   ]
   }
  ]
 }
