@@ -615,7 +615,9 @@ def _account_controller(
     account_id: str,
     expected_chain_discriminant: int,
 ) -> tuple[str, bytes]:
-    from .address import AccountAddress, ControllerPayload, CurveId
+    from iroha_torii_client._account_id import AccountKey, read_account_controller
+
+    from .address import AccountAddress, CurveId
     from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
 
     try:
@@ -633,12 +635,11 @@ def _account_controller(
             "missing_signing_public_key",
             "approved account must be a canonical single-key I105 account",
         ) from exc
-    controller = address.controller
-    if (
-        not isinstance(controller, ControllerPayload)
-        or controller.tag not in (ControllerPayload.CONTROLLER_SINGLE_KEY_TAG,
-                                  ControllerPayload.CONTROLLER_SINGLE_KEY_EXTENDED_TAG)
-    ):
+    # TODO(account-id cutover): at the flip the ID carries no key; the key comes
+    # from the configuration or the Connect approval and is bound by derivation
+    # (specs/account_id_commitment.md sections 6.4 and 6.7).
+    controller = read_account_controller(address.canonical_bytes())
+    if not isinstance(controller, AccountKey):
         raise NexusAppError(
             "missing_signing_public_key",
             "approved account must be a canonical single-key I105 account",
