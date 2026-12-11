@@ -434,6 +434,10 @@ impl Fixture {
     }
 }
 fn request() -> Request {
+    request_with_nonce("native-provider-attempt")
+}
+/// The fixture request under another provider request nonce, hence another validation context.
+fn request_with_nonce(request_nonce: &str) -> Request {
     let now = now_ms();
     Request {
         serving_attempt_id: [0x61; 32],
@@ -442,7 +446,7 @@ fn request() -> Request {
             [0x42; 32],
             sorafs_manifest::canonical_manifest_root_cid([0x43; 32]),
             "sorafs.sf1@1.0.0".into(),
-            "native-provider-attempt",
+            request_nonce,
             Some(b"Q2Fub25pY2FsVG9rZW4="),
             StreamTokenRequestRouteV1::car_range(64, 1_023).unwrap(),
         )
@@ -1487,7 +1491,9 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     );
     assert_eq!(signs(), before + 3);
 
-    let mut second = request();
+    // A later serving attempt answers a new provider request. Reusing the original context
+    // with another attempt is a replay-identity conflict that Core rejects.
+    let mut second = request_with_nonce("native-provider-second-attempt");
     second.serving_attempt_id[0] ^= 1;
     let later = runtime.admit(&second, deadline).unwrap().record;
     let before = signs();
