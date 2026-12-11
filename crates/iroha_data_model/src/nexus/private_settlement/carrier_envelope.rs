@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     isi::{
         InstructionBox,
-        private_settlement::{AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1},
+        private_settlement::{
+            AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1,
+            RegisterAtomicPrivateSettlementPrepareV1,
+        },
     },
     parameter::system::resource_coherence::MAX_TRANSACTION_SIGNER_BYTES,
     privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
@@ -16,7 +19,8 @@ use std::{num::NonZeroU32, time::Duration};
 ///
 /// The canonical encoder measures the original sponsor's **entire** controller, fee intent,
 /// network and metadata, the required sequence/height metadata at their largest values, and
-/// fixed V1 Prepare/Commit certificate geometry. The independently measured worst-case signer
+/// fixed V1 Prepare/Commit certificate geometry. An account-bridge Finalize is measured with the
+/// exact ordinary-account plan the Register carries. The independently measured worst-case signer
 /// allowance covers every supported algorithm and up to the native signer bound. It is
 /// intentionally conservative: a smaller quorum need not use all reserved bytes.
 ///
@@ -26,13 +30,15 @@ use std::{num::NonZeroU32, time::Duration};
 /// not required continuation context and do not consume the reservation made here.
 ///
 /// # Errors
-/// Returns the canonical encoder failure or checked length overflow.
+/// Returns the canonical encoder failure, a plan that the prepared deltas do not
+/// authorize, or checked length overflow.
 pub fn private_settlement_required_continuation_bytes_v1(
     original: &SignedTransaction,
-    barrier: &PrivateSettlementPrepareBarrierV1,
+    register: &RegisterAtomicPrivateSettlementPrepareV1,
 ) -> Result<u64, norito::Error> {
     let invalid =
         || norito::Error::Io(std::io::Error::other("invalid private carrier reservation"));
+    let barrier = &register.barrier;
     if original.network_id() != Some(&barrier.manifest.network_id)
         || original.authority() != &barrier.manifest.sponsor
         || original.fee_payment_intent() != &barrier.manifest.public_fee_intent
@@ -62,8 +68,16 @@ pub fn private_settlement_required_continuation_bytes_v1(
             })
             .collect(),
     };
+    let finalize = match &register.account_batch {
+        Some(batch) => FinalizeAtomicPrivateSettlementV1::for_accounts(bundle, batch.clone())
+            .map_err(|_| invalid())?,
+        None => {
+            register.account_authorization().map_err(|_| invalid())?;
+            FinalizeAtomicPrivateSettlementV1::new(bundle)
+        }
+    };
     let instructions: [InstructionBox; 2] = [
-        FinalizeAtomicPrivateSettlementV1::new(bundle).into(),
+        finalize.into(),
         AbortAtomicPrivateSettlementV1::new(
             barrier.manifest.clone(),
             PrivateSettlementAbortReasonV1::Expired,

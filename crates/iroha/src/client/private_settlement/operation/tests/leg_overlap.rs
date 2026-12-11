@@ -64,6 +64,8 @@ struct Committees {
     silent: Mutex<BTreeSet<(usize, usize)>>,
     // A leg whose committee is unavailable for votes.
     refuse_votes: Mutex<Option<usize>>,
+    // (leg, member) pairs whose applied State does not hold the Register block yet.
+    unregistered: Mutex<BTreeSet<(usize, usize)>>,
     // Availability-certificate digest under which a (leg, member) holds its record, when that
     // differs from the journal's: another coordinator certified availability with another valid
     // signer subset and promoted the same record under it. The member keeps that record and
@@ -85,6 +87,19 @@ fn conflict() -> Result<Response<Vec<u8>>> {
         .header("Content-Type", APPLICATION_JSON)
         .body(norito::json::to_vec(
             &iroha_torii_shared::ErrorEnvelope::new("private_settlement_conflict", "Conflict"),
+        )?)?)
+}
+
+// Torii's redacted answer to a Commit vote whose Prepare locks are not in local State.
+fn phase_rejected() -> Result<Response<Vec<u8>>> {
+    Ok(Response::builder()
+        .status(400)
+        .header("Content-Type", APPLICATION_JSON)
+        .body(norito::json::to_vec(
+            &iroha_torii_shared::ErrorEnvelope::new(
+                "private_settlement_phase_rejected",
+                "Bad request",
+            ),
         )?)?)
 }
 
@@ -111,6 +126,7 @@ impl Committees {
             prepare: Mutex::new(BTreeMap::new()),
             commit: Mutex::new(BTreeMap::new()),
             refuse_votes: Mutex::new(None),
+            unregistered: Mutex::new(BTreeSet::new()),
             audit: Mutex::new(PrivateSettlementLifecycleDtoV1::Audited),
             audits: Mutex::new(BTreeMap::new()),
             unreachable: Mutex::new(BTreeSet::new()),
@@ -172,6 +188,11 @@ impl Committees {
         let leg = self.leg_of(payload_digest);
         if *self.refuse_votes.lock().unwrap() == Some(leg) {
             return Err(eyre!("fixture committee is unavailable"));
+        }
+        if phase == PrivateSettlementPhaseV1::Commit
+            && self.unregistered.lock().unwrap().contains(&(leg, member))
+        {
+            return phase_rejected();
         }
         let material = &self.request.0.materials[leg];
         let ordinal = material.statement.leg_ordinal;
@@ -1114,4 +1135,81 @@ fn a_refused_leg_fails_prepare_and_the_later_leg_recovers_its_durable_certificat
         8,
         "every member of both committees now holds its leg's QC"
     );
+}
+
+// Observed on sixteen validators: the Register carrier was certified, three of leg 0's four
+// members were still applying its block and answered the redacted phase rejection, and the
+// payment ended at "Commit, 1/3, leg 0". The collection fails with the typed phase quorum
+// error that names the rejecting members, which the driver repeats (`SettlementDriver::collect`).
+#[test]
+fn commit_waits_for_members_that_have_not_applied_the_register_block() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let journal = checkpoint(&request, &certificates);
+    let barrier = request.barrier(&journal).unwrap();
+    let committees = Committees::new(&request, &certificates, Some(barrier.clone()), None);
+    committees
+        .unregistered
+        .lock()
+        .unwrap()
+        .extend([(0, 0), (0, 1), (0, 2), (1, 3)]);
+    let error = run_phase(&client, &committees, COMMIT, &journal, false)
+        .expect_err("a shortfall of refused Commit votes fails this collection");
+    let PrivateSettlementError::Protocol(report) = &error else {
+        panic!("a refused shortfall is a protocol error: {error:?}");
+    };
+    let shortfall = report
+        .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+        .expect("the typed phase quorum error");
+    assert_eq!(shortfall.verified_votes(), 1);
+    assert_eq!(shortfall.phase_rejected_roster_indices(), [0, 1, 2]);
+    // Leg 1 had three registered members and holds its QC; leg 0 holds none.
+    let held = committees.commit.lock().unwrap().clone();
+    assert_eq!(
+        held.keys().copied().collect::<Vec<_>>(),
+        (0..3).map(|member| (1, member)).collect::<Vec<_>>()
+    );
+    let original = held[&(1, 0)].clone();
+
+    committees.unregistered.lock().unwrap().clear();
+    let transcript = run_phase(&client, &committees, COMMIT, &journal, false)
+        .unwrap()
+        .expect("both legs are certified once every member applied the Register block");
+    let recorded: Vec<PrivateSettlementPhaseCertificateV1> =
+        norito::decode_canonical(&transcript).unwrap();
+    assert_eq!(recorded[1], original, "leg 1 keeps its first QC");
+    assert_eq!(
+        recorded,
+        phase_certificates(
+            &request,
+            &barrier.manifest,
+            PrivateSettlementPhaseV1::Commit,
+            barrier.prepared_bundle_digest,
+        )
+    );
+    // Leg 0 is certified by all four members. Leg 1 is the kept leg: it is not collected again,
+    // so its fourth member, unregistered during the first collection, holds no QC.
+    assert_eq!(
+        committees
+            .commit
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2)]
+    );
+
+    // A Prepare shortfall is not read-only and still ends the phase.
+    let prepare = Committees::new(&request, &certificates, None, None);
+    *prepare.refuse_votes.lock().unwrap() = Some(0);
+    let error = run_phase(
+        &client,
+        &prepare,
+        PREPARE,
+        &journal_with_availability(&request, &certificates),
+        false,
+    )
+    .expect_err("a Prepare round without a quorum fails");
+    assert!(matches!(error, PrivateSettlementError::Protocol(_)));
 }

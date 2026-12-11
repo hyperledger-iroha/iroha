@@ -944,7 +944,7 @@ fn carrier_within_admission_limit_v1(
                 .is_none_or(|register| {
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                         transaction,
-                        &register.barrier,
+                        register,
                     )
                     .is_ok_and(|reserved| reserved <= max_carrier_bytes)
                 })
@@ -7394,7 +7394,7 @@ mod tests {
             .expect("complete Prepare barrier builds a registration request");
         let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
             &unbounded.transaction,
-            &barrier,
+            &RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
         )
         .expect("admission sizes the original continuation");
         let frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
@@ -7415,7 +7415,7 @@ mod tests {
         assert_eq!(
             iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                 &exact.transaction,
-                &barrier,
+                &RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
             )
             .expect("admission sizes the original continuation"),
             reserved

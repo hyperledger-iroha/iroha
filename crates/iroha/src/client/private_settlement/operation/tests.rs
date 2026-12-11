@@ -409,6 +409,60 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
         .is_err()
     );
     assert!(PrivateSettlementRequest::new(Vec::new(), Vec::new(), 1).is_err());
+    // Without a plan the account constructor is the ordinary one. A plan is refused for legs that
+    // were not proved against it: these pools are not the plan's cohort, and no delta carries its
+    // digest.
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            None,
+        )
+        .is_ok()
+    );
+    let network_id = request.0.materials[0].manifest.network_id;
+    let domain = iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap();
+    let rows = |owner: u8, base: u8| {
+        (0..2_u8)
+            .map(
+                |index| iroha_data_model::nexus::account_bridge::PrivateSettlementAccountRowV1 {
+                    ticket: [base + index; 32],
+                    bucket: iroha_data_model::asset::AssetId::new(
+                        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                            domain.clone(),
+                            format!("asset{index}").parse().unwrap(),
+                        ),
+                        iroha_data_model::account::AccountId::new(
+                            iroha_crypto::KeyPair::from_seed(
+                                vec![owner; 32],
+                                iroha_crypto::Algorithm::Ed25519,
+                            )
+                            .public_key()
+                            .clone(),
+                        ),
+                    ),
+                    atomic_scale: 0,
+                    quantity: iroha_primitives::numeric::Quantity::from(7_u32),
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    let batch = iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1 {
+        network_id,
+        debits: rows(1, 0x10),
+        credits: rows(2, 0x20),
+    };
+    assert!(batch.authorization(2).is_ok(), "a balanced two-leg plan");
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            Some(batch),
+        )
+        .is_err()
+    );
 }
 
 #[test]

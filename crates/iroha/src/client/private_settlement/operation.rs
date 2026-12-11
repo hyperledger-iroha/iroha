@@ -52,6 +52,7 @@ const MAX_COMMIT_COLLECTION_REPEATS: u32 = 64;
 #[derive(Clone)]
 pub struct PrivateSettlementRequest(Arc<Prepared>);
 struct Prepared {
+    account_batch: Option<iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
     materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
     endpoints: Vec<Vec<Url>>,
     /// The caller's local allowance for any signed carrier's canonical frame.
@@ -106,7 +107,69 @@ impl PrivateSettlementRequest {
         max_carrier_bytes: u64,
         max_register_carrier_bytes: u64,
     ) -> std::result::Result<Self, PrivateSettlementError> {
+        Self::with_register_limit_and_account_batch(
+            materials,
+            endpoints,
+            max_carrier_bytes,
+            max_register_carrier_bytes,
+            None,
+        )
+    }
+
+    /// Bind the exact ordinary-account payout plan to all proved legs, including on resume.
+    ///
+    /// Every carrier, Register included, is held to `max_carrier_bytes`, as for [`Self::new`].
+    /// # Errors
+    /// Fails when the plan is absent for a funded leg or differs from any proved digest.
+    pub fn with_account_batch(
+        materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
+        endpoints: Vec<Vec<Url>>,
+        max_carrier_bytes: u64,
+        account_batch: Option<
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+        >,
+    ) -> std::result::Result<Self, PrivateSettlementError> {
+        Self::with_register_limit_and_account_batch(
+            materials,
+            endpoints,
+            max_carrier_bytes,
+            max_carrier_bytes,
+            account_batch,
+        )
+    }
+
+    /// [`Self::with_register_limit`] and [`Self::with_account_batch`] together: a separate
+    /// governed Register limit and the exact ordinary-account payout plan.
+    /// # Errors
+    /// As [`Self::with_register_limit`] and [`Self::with_account_batch`].
+    pub fn with_register_limit_and_account_batch(
+        materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
+        endpoints: Vec<Vec<Url>>,
+        max_carrier_bytes: u64,
+        max_register_carrier_bytes: u64,
+        account_batch: Option<
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+        >,
+    ) -> std::result::Result<Self, PrivateSettlementError> {
         let first = materials.first().ok_or(PrivateSettlementError::Binding)?;
+        let batch_digest = account_batch
+            .as_ref()
+            .map(|batch| {
+                if batch.network_id != first.manifest.network_id {
+                    return Err(PrivateSettlementError::Binding);
+                }
+                batch
+                    .authorization_for_pools(
+                        first
+                            .manifest
+                            .legs
+                            .iter()
+                            .map(|leg| (leg.route, leg.pool_id)),
+                    )
+                    .map(iroha_crypto::Hash::new)
+                    .map_err(|_| PrivateSettlementError::Binding)
+            })
+            .transpose()?;
         first
             .manifest
             .validate_provisional()
@@ -131,7 +194,8 @@ impl PrivateSettlementRequest {
                 .map_err(|_| PrivateSettlementError::Binding)?;
             validate_private_settlement_committee_endpoints_v1(endpoints)
                 .map_err(|_| PrivateSettlementError::Binding)?;
-            if material.manifest != first.manifest
+            if material.delta.account_batch_digest != batch_digest
+                || material.manifest != first.manifest
                 || usize::from(material.statement.leg_ordinal) != index
             {
                 return Err(PrivateSettlementError::Binding);
@@ -141,6 +205,7 @@ impl PrivateSettlementRequest {
         let bytes = norito::encode_canonical(&(first.manifest.clone(), bindings))?;
         let digest = domain_digest(b"iroha:private-settlement:prepared-request:v1\0", &[&bytes]);
         Ok(Self(Arc::new(Prepared {
+            account_batch,
             materials,
             endpoints,
             max_carrier_bytes,
@@ -1065,7 +1130,15 @@ impl WorkflowDriver for SettlementDriver {
                     {
                         return Err(failure(&PrivateSettlementError::Unresolved));
                     }
-                    RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()).into()
+                    match &self.request.0.account_batch {
+                        Some(batch) => RegisterAtomicPrivateSettlementPrepareV1::for_accounts(
+                            barrier.clone(),
+                            batch.clone(),
+                        )
+                        .map_err(|_| failure(&PrivateSettlementError::Binding))?,
+                        None => RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
+                    }
+                    .into()
                 }
                 FINALIZE => {
                     self.ledger
@@ -1077,10 +1150,15 @@ impl WorkflowDriver for SettlementDriver {
                         COMMIT,
                     )
                     .map_err(|error| failure(&error))?;
-                    FinalizeAtomicPrivateSettlementV1::new(
-                        build_private_settlement_commit_bundle_v1(&barrier, &commits)
-                            .map_err(|error| failure(&PrivateSettlementError::Protocol(error)))?,
-                    )
+                    let bundle = build_private_settlement_commit_bundle_v1(&barrier, &commits)
+                        .map_err(|error| failure(&PrivateSettlementError::Protocol(error)))?;
+                    match &self.request.0.account_batch {
+                        Some(batch) => {
+                            FinalizeAtomicPrivateSettlementV1::for_accounts(bundle, batch.clone())
+                                .map_err(|_| failure(&PrivateSettlementError::Binding))?
+                        }
+                        None => FinalizeAtomicPrivateSettlementV1::new(bundle),
+                    }
                     .into()
                 }
                 _ => return Err(failure(&PrivateSettlementError::Binding)),
@@ -1150,7 +1228,10 @@ fn check_payload(
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
     {
         validate_prepare_barrier_v1(&register.barrier).map_err(PrivateSettlementError::Protocol)?;
-        if !register.barrier.quorum_equivalent_to(context.barrier()?) {
+        if !register.barrier.quorum_equivalent_to(context.barrier()?)
+            || register.account_batch != request.0.account_batch
+            || register.account_authorization().is_err()
+        {
             return Err(PrivateSettlementError::Binding);
         }
         REGISTER
@@ -1168,7 +1249,10 @@ fn check_payload(
             .map_err(PrivateSettlementError::Protocol)?;
         // Exact checkpoint bytes are used for newly authorized effects. Original successful
         // recovery separately permits valid quorum-equivalent Prepare certificates.
-        if finalize.commit_bundle != expected {
+        if finalize.commit_bundle != expected
+            || finalize.account_batch != request.0.account_batch
+            || finalize.account_authorization().is_err()
+        {
             return Err(PrivateSettlementError::Binding);
         }
         FINALIZE

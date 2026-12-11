@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3659,
+  "proved": 3667,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -6834,6 +6834,8 @@
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn existing_control(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn authenticate<",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_cancel_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled_waterfall.rs::pub(super) fn transfer(",
     "crates/iroha_core/src/smartcontracts/isi/asset/controlled_waterfall.rs::pub(in crate::smartcontracts::isi) fn execute_verified_controlled_waterfall_batch(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
@@ -6936,6 +6938,8 @@
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn existing_control(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn authenticate<",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_drawdown_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled_waterfall.rs::pub(super) fn transfer(",
     "crates/iroha_core/src/smartcontracts/isi/asset/controlled_waterfall.rs::pub(in crate::smartcontracts::isi) fn execute_verified_controlled_waterfall_batch(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
@@ -7038,6 +7042,8 @@
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn existing_control(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn authenticate<",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_expire_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled_waterfall.rs::pub(super) fn transfer(",
     "crates/iroha_core/src/smartcontracts/isi/asset/controlled_waterfall.rs::pub(in crate::smartcontracts::isi) fn execute_verified_controlled_waterfall_batch(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
@@ -7220,7 +7226,7 @@
      "id": "Iroha.Isi.Witness.Lock.controlled_open_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Custody.Locks.Native.ControlledOpen.exec Iroha.Isi.Witness.Lock.ctrl Iroha.Isi.Witness.Lock.openArgs\n        { source := Iroha.Isi.Witness.Escrow.seller, terms := Iroha.Isi.Witness.Lock.terms, key := [1] }).succeeds\n    { ledger := Iroha.Isi.Witness.Escrow.sellerLedger, authz := Iroha.Isi.Witness.Lock.grant,\n      fam :=\n        have __src := Iroha.Isi.Witness.Lock.stateOf Iroha.Isi.Witness.Lock.lock;\n        { native := __src.native, contract := Iroha.Isi.Witness.Lock.contract, orderMarker := __src.orderMarker,\n          channelMarker := __src.channelMarker, encode := __src.encode } } =\n  true",
+     "title": "(Iroha.Isi.Custody.Locks.Native.ControlledOpen.exec Iroha.Isi.Witness.Lock.ctrl Iroha.Isi.Witness.Lock.openArgs\n        { source := Iroha.Isi.Witness.Escrow.seller, terms := Iroha.Isi.Witness.Lock.terms, key := [1] }).succeeds\n    { ledger := Iroha.Isi.Witness.Escrow.sellerLedger, authz := Iroha.Isi.Witness.Lock.grant,\n      fam :=\n        have __src := Iroha.Isi.Witness.Lock.stateOf Iroha.Isi.Witness.Lock.lock;\n        { native := __src.native, contract := Iroha.Isi.Witness.Lock.contract, orderMarker := __src.orderMarker,\n          channelMarker := __src.channelMarker, pinned := __src.pinned, encode := __src.encode } } =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -7590,6 +7596,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::impl Execute for CancelAssetLock {",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_cancel_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn reject_generic_mutation(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement(",
@@ -7689,6 +7697,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::impl Execute for DrawdownAssetLock {",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_drawdown_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn reject_generic_mutation(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement(",
@@ -7788,6 +7798,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::impl Execute for ExpireAssetLock {",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn execute_expire_asset_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn reject_pinned_lock(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_lock_pinned_v1(",
     "crates/iroha_core/src/smartcontracts/isi/escrow/controlled.rs::pub(super) fn reject_generic_mutation(",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement(",
@@ -34209,14 +34221,21 @@
     "crates/iroha_core/src/private_settlement/global_state.rs::fn prepare_barrier_from_receipt_v1(",
     "crates/iroha_core/src/private_settlement/protocol.rs::pub fn verify_private_settlement_receipt_v1(",
     "crates/iroha_data_model/src/nexus/private_settlement.rs::impl PrivateSettlementReceiptV1",
-    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1"
+    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
+    "crates/iroha_data_model/src/isi/private_settlement.rs::fn private_settlement_account_authorization_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::fn finalize_account_redemption_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs::pub(in crate::smartcontracts::isi) fn redeem(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs::fn funding_locks(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_pinned_locks_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Privacy.Settlement.finalize_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (v : Iroha.Isi.Privacy.Settlement.Commit)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState),\n  (Iroha.Isi.Privacy.Settlement.finalize c a v).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.Privacy.Settlement.finalizePlan c w.fam a v = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Privacy.Settlement.finalizeAfter c w.fam p }",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (v : Iroha.Isi.Privacy.Settlement.Commit)\n  (plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState),\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') ↔\n    ∃ p ps l,\n      Iroha.Isi.Privacy.Settlement.finalizePlan c w.fam a v plan = some p ∧\n        Iroha.Isi.Privacy.Settlement.payouts c w.fam w.ledger p.pins (Iroha.Isi.Privacy.Settlement.accountOf c v plan) =\n            some ps ∧\n          Iroha.Isi.Privacy.Settlement.payLedger w.ledger ps = Except.ok l ∧\n            w' = { ledger := l, authz := w.authz, fam := Iroha.Isi.Privacy.Settlement.finalizeAfter c w.fam p ps }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34229,7 +34248,7 @@
      "id": "Iroha.Isi.Privacy.Settlement.finalize_effects",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (v : Iroha.Isi.Privacy.Settlement.Commit),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Privacy.Settlement.finalize c a v)",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (v : Iroha.Isi.Privacy.Settlement.Commit)\n  (plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan),\n  Iroha.Prog.Within Iroha.Effects.transfers (Iroha.Isi.Privacy.Settlement.finalize c a v plan)",
      "location": null,
      "axioms": [
       "propext"
@@ -34241,9 +34260,23 @@
      "id": "Iroha.Isi.Privacy.Settlement.finalize_sponsor",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v).run w = Except.ok ((), w') → a = v.barrier.manifest.sponsor",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') → a = v.barrier.manifest.sponsor",
      "location": null,
      "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
      ],
@@ -34254,7 +34287,73 @@
      "id": "Iroha.Isi.Privacy.Settlement.finalized_spend_persists",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState} {k : Iroha.Isi.Privacy.Settlement.PoolKey × Nat}\n  {r : Iroha.Isi.Privacy.Settlement.Ref},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v).run w = Except.ok ((), w') →\n    w.fam.nullifiers k = some r → w'.fam.nullifiers k = some r",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState} {k : Iroha.Isi.Privacy.Settlement.PoolKey × Nat}\n  {r : Iroha.Isi.Privacy.Settlement.Ref},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') →\n    w.fam.nullifiers k = some r → w'.fam.nullifiers k = some r",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_closes_locks",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') →\n    ∃ pins ps,\n      Iroha.Isi.Privacy.Settlement.payouts c w.fam w.ledger pins (Iroha.Isi.Privacy.Settlement.accountOf c v plan) =\n          some ps ∧\n        (∀ (x : Iroha.Isi.Privacy.Settlement.Payout),\n            x ∈ ps → ∃ r, w'.fam.escrows x.id = some r ∧ r.locked = false ∧ r.remaining = 0) ∧\n          ∀ (id : Nat), (ps.all fun x ↦ x.id != id) = true → w'.fam.escrows id = w.fam.escrows id",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_plain",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v none).run w = Except.ok ((), w') →\n    w'.ledger = w.ledger ∧ w'.fam.escrows = w.fam.escrows",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_pays_locks",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') →\n    ∃ pins ps,\n      Iroha.Isi.Privacy.Settlement.payouts c w.fam w.ledger pins (Iroha.Isi.Privacy.Settlement.accountOf c v plan) =\n          some ps ∧\n        Iroha.Isi.Privacy.Settlement.payLedger w.ledger ps = Except.ok w'.ledger ∧\n          ∀ (x : Iroha.Isi.Privacy.Settlement.Payout),\n            x ∈ ps →\n              w.fam.escrows x.id = some x.lock ∧\n                x.lock.locked = true ∧\n                  x.quantity = x.lock.amount ∧\n                    x.lock.remaining = x.lock.amount ∧\n                      x.quantity ≠ 0 ∧\n                        x.source = { account := x.lock.custody, definition := x.lock.asset, scope := x.source.scope } ∧\n                          x.target.definition = x.lock.asset",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_pays_credits",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {p : Iroha.Isi.Privacy.Settlement.AccountPlan} {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v (some p)).run w = Except.ok ((), w') →\n    ∃ ps,\n      Iroha.Isi.Privacy.Settlement.payLedger w.ledger ps = Except.ok w'.ledger ∧\n        ps.length = p.credits.length ∧\n          ∀ (cr : Iroha.Isi.Privacy.Settlement.AccountRow),\n            cr ∈ p.credits → ∃ x, x ∈ ps ∧ x.target = cr.bucket ∧ x.quantity = cr.quantity",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.finalize_authorized",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {v : Iroha.Isi.Privacy.Settlement.Commit}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.finalize c a v plan).run w = Except.ok ((), w') →\n    (Iroha.Isi.Privacy.Settlement.accountAuthorization c v.barrier.manifest v.barrier.deltas plan).isSome = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34267,7 +34366,7 @@
      "id": "Iroha.Isi.Witness.PrivacySettlement.finalize_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Privacy.Settlement.finalize Iroha.Isi.Witness.PrivacySettlement.finalMaterial Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacySettlement.commit).succeeds\n    Iroha.Isi.Witness.PrivacySettlement.prepared =\n  true",
+     "title": "(Iroha.Isi.Privacy.Settlement.finalize Iroha.Isi.Witness.PrivacySettlement.finalMaterial Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacySettlement.commit none).succeeds\n    Iroha.Isi.Witness.PrivacySettlement.prepared =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34293,14 +34392,19 @@
     "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
-    "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn append_proof_managed_commitments_v1("
+    "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn append_proof_managed_commitments_v1(",
+    "crates/iroha_data_model/src/isi/private_settlement.rs::fn private_settlement_account_authorization_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs::pub(in crate::smartcontracts::isi) fn ensure_settleable_plan(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs::pub(in crate::smartcontracts::isi) fn pin_funding_locks(",
+    "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs::fn funding_locks(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn private_settlement_staged_lock_records_v1("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Privacy.Settlement.prepare_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (b : Iroha.Isi.Privacy.Settlement.Barrier)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState),\n  (Iroha.Isi.Privacy.Settlement.prepare c a b).run w = Except.ok ((), w') ↔\n    ∃ plan,\n      Iroha.Isi.Privacy.Settlement.preparePlan c w.fam a b = some plan ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Privacy.Settlement.prepareAfter w.fam plan }",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (b : Iroha.Isi.Privacy.Settlement.Barrier)\n  (plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState),\n  (Iroha.Isi.Privacy.Settlement.prepare c a b plan).run w = Except.ok ((), w') ↔\n    ∃ p,\n      Iroha.Isi.Privacy.Settlement.preparePlan c w.fam w.ledger a b plan = some p ∧\n        w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Privacy.Settlement.prepareAfter w.fam p }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34313,7 +34417,7 @@
      "id": "Iroha.Isi.Privacy.Settlement.prepare_effects",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (b : Iroha.Isi.Privacy.Settlement.Barrier),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Privacy.Settlement.prepare c a b)",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Material) (a : Iroha.AccountId) (b : Iroha.Isi.Privacy.Settlement.Barrier)\n  (plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Privacy.Settlement.prepare c a b plan)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34326,7 +34430,7 @@
      "id": "Iroha.Isi.Privacy.Settlement.prepare_sponsor",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b).run w = Except.ok ((), w') → a = b.manifest.sponsor",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b plan).run w = Except.ok ((), w') → a = b.manifest.sponsor",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34339,7 +34443,33 @@
      "id": "Iroha.Isi.Privacy.Settlement.prepare_no_finalization",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b).run w = Except.ok ((), w') →\n    w'.fam.pools = w.fam.pools ∧\n      w'.fam.origins = w.fam.origins ∧\n        w'.fam.recipients = w.fam.recipients ∧\n          w'.fam.nullifiers = w.fam.nullifiers ∧ w'.fam.outputs = w.fam.outputs ∧ w'.fam.receipts = w.fam.receipts",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b plan).run w = Except.ok ((), w') →\n    w'.fam.pools = w.fam.pools ∧\n      w'.fam.origins = w.fam.origins ∧\n        w'.fam.recipients = w.fam.recipients ∧\n          w'.fam.nullifiers = w.fam.nullifiers ∧ w'.fam.outputs = w.fam.outputs ∧ w'.fam.receipts = w.fam.receipts",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.prepare_authorized",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b plan).run w = Except.ok ((), w') →\n    (Iroha.Isi.Privacy.Settlement.accountAuthorization c b.manifest b.deltas plan).isSome = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.prepare_settleable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Material} {a : Iroha.AccountId} {b : Iroha.Isi.Privacy.Settlement.Barrier}\n  {plan : Option Iroha.Isi.Privacy.Settlement.AccountPlan}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.CarrierState},\n  (Iroha.Isi.Privacy.Settlement.prepare c a b plan).run w = Except.ok ((), w') →\n    Iroha.Isi.Privacy.Settlement.settleable w.ledger plan = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -34352,7 +34482,7 @@
      "id": "Iroha.Isi.Witness.PrivacySettlement.prepare_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Privacy.Settlement.prepare Iroha.Isi.Witness.PrivacySettlement.bundleMaterial Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacySettlement.barrier).succeeds\n    Iroha.Isi.Witness.PrivacySettlement.bundleWorld =\n  true",
+     "title": "(Iroha.Isi.Privacy.Settlement.prepare Iroha.Isi.Witness.PrivacySettlement.bundleMaterial Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacySettlement.barrier none).succeeds\n    Iroha.Isi.Witness.PrivacySettlement.bundleWorld =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",

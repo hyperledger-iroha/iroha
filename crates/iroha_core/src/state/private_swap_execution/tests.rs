@@ -1621,7 +1621,7 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
         let mut transaction = block.transaction();
         assert!(
             transaction
-                .apply_private_settlement_prepare_locks_v1(&ordinary_barrier)
+                .apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[])
                 .is_err()
         );
         assert_in_step(&tables(&transaction), &held);
@@ -1694,7 +1694,7 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
             let mut transaction = block.transaction();
             assert!(
                 transaction
-                    .apply_private_settlement_prepare_locks_v1(&relabelled_barrier)
+                    .apply_private_settlement_prepare_locks_v1(&relabelled_barrier, &[])
                     .is_err()
             );
             assert_in_step(&tables(&transaction), &held);
@@ -1728,7 +1728,7 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
     let mut transaction = block.transaction();
     assert!(
         transaction
-            .apply_private_settlement_prepare_locks_v1(&ordinary_barrier)
+            .apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[])
             .is_err()
     );
     assert_in_step(&tables(&transaction), &harness.model);
@@ -1752,7 +1752,7 @@ fn both_families_settle_side_by_side_in_one_state() {
         let mut block = harness.state.block(header(CONTEXT_HEIGHT));
         let mut transaction = block.transaction();
         assert_eq!(
-            transaction.apply_private_settlement_prepare_locks_v1(&ordinary_barrier),
+            transaction.apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[]),
             Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
         );
         transaction.apply();

@@ -1,6 +1,7 @@
 import Iroha.Isi.Witness.PrivacySettlement
 import Iroha.Isi.Privacy.SettlementPrepare
 import Iroha.Isi.Privacy.SettlementFinalize
+import Iroha.Isi.Privacy.SettlementReachable
 
 /-! Success witnesses of registering an atomic Prepare and of finalizing the bundle: two legs, in two
 data spaces, each advance their pool by three outputs and spend two nullifiers. The pools are the
@@ -39,7 +40,7 @@ def ciphertext (n : UInt8) : List UInt8 := [73, 80, 78, 69] ++ List.replicate 22
 
 def delta (k : PoolKey) (ordinal : Nat) (outs : List Nat) (recipients : List Nat) : Delta :=
   ⟨1, 55, ordinal, k, 7, (poolOf k).root, crypto.root (grown k outs), 1, 2, [101 + ordinal, 111 + ordinal],
-    outs, (outs.zip recipients).map fun (o, r) => ⟨r, r + 1000, o, ciphertext 1⟩, 3, 4, 5, 2, 1⟩
+    outs, (outs.zip recipients).map fun (o, r) => ⟨r, r + 1000, o, ciphertext 1⟩, 3, 4, 5, 2, 1, none⟩
 
 def delta0 : Delta := delta key1 0 [201, 202, 203] [301, 302, 303]
 def delta1 : Delta := delta key2 1 [211, 212, 213] [311, 312, 313]
@@ -64,16 +65,16 @@ def bundleWire : Wire :=
   { wire with deltaHash := fun _ => some 17, authorityHash := fun _ _ => some 5, preparedHash := fun _ _ _ _ => some 70 }
 
 def bundleMaterial : Material :=
-  { material with toWire := bundleWire, prepareHash := fun _ => some 80 }
+  { material with toWire := bundleWire, prepareHash := fun _ _ => some 80 }
 
 def bundleCarrier : CarrierState :=
   ⟨pools.fam, 1, none, policy, some ⟨70, 80, 100, 100, true, false⟩, [], fun _ => none, fun _ => none,
     fun _ => none, fun _ => none, fun _ => none, fun _ => if true then roster.validators.zip roster.pops else [],
-    fun peer => [(true, peer)], fun _ => some ⟨false, 1, none⟩, fun _ => none⟩
+    fun peer => [(true, peer)], fun _ => some ⟨false, 1, none⟩, fun _ => none, fun _ => none, 0⟩
 
 def bundleWorld : World CarrierState := ⟨emptyLedger, govAuthz, bundleCarrier⟩
 
-theorem prepare_succeeds : (prepare bundleMaterial gov barrier).succeeds bundleWorld = true := by
+theorem prepare_succeeds : (prepare bundleMaterial gov barrier none).succeeds bundleWorld = true := by
   decide +kernel
 witness "iroha.private_settlement.register_atomic_prepare.v1" := prepare_succeeds
 
@@ -85,16 +86,120 @@ def commit : Commit := ⟨barrier, [commitCert 0 key1, commitCert 1 key2]⟩
 
 def finalMaterial : Material :=
   { bundleMaterial with
-    commitPayloadHash := fun _ => some 90, commitInstructionHash := fun _ => some 91,
+    commitPayloadHash := fun _ => some 90, commitInstructionHash := fun _ _ => some 91,
     receiptHash := fun _ => some 92, receiptLength := fun _ => some 1000, referenceEncoding := fun _ => 5 }
 
 /-- The prepared bundle (its locks staged) with a fresh carrier binding for the commit. -/
 def prepared : World CarrierState :=
-  let w := run' (prepare bundleMaterial gov barrier) bundleWorld
+  let w := run' (prepare bundleMaterial gov barrier none) bundleWorld
   { w with fam := { w.fam with binding := some ⟨90, 91, 100, 100, true, false⟩ } }
 
-theorem finalize_succeeds : (finalize finalMaterial gov commit).succeeds prepared = true := by
+theorem finalize_succeeds : (finalize finalMaterial gov commit none).succeeds prepared = true := by
   decide +kernel
 witness "iroha.private_settlement.finalize_atomic_bundle.v1" := finalize_succeeds
+
+/-! ## The account path
+
+A bridge bundle with one debit and one credit per leg, the shape Rust's authorization requires
+(a plan must have exactly as many debits and credits as the bundle has legs). Payer 61 pays 700
+of asset 41 to payer 62, who pays 800 of asset 42 back. Both funding locks are live, unexpired and
+bound to the plan's evidence, and their custody accounts hold exactly the locked amounts. These
+theorems show that the account path of Register and Finalize can succeed, that Register pins both
+locks, that a generic escrow mutation then refuses them, and that Finalize and the expiry sweep
+release them. -/
+
+def bridgeUsd : AssetDefId := ⟨41⟩
+def bridgeJpy : AssetDefId := ⟨42⟩
+def bridgePayerA : AccountId := ⟨61⟩
+def bridgePayerB : AccountId := ⟨62⟩
+
+def bridgePlan : AccountPlan :=
+  ⟨1, [⟨1, ⟨bridgePayerA, bridgeUsd, .global⟩, 700⟩, ⟨2, ⟨bridgePayerB, bridgeJpy, .global⟩, 800⟩],
+    [⟨3, ⟨bridgePayerB, bridgeUsd, .global⟩, 700⟩, ⟨4, ⟨bridgePayerA, bridgeJpy, .global⟩, 800⟩]⟩
+
+/-- The plan digest is 33; a debit's lock id is its ticket; custody of lock `id` is account
+`id + 500`. -/
+def bridgeMaterial : Material :=
+  { finalMaterial with
+    planDigest := fun _ _ => some 33, lockId := fun _ ticket => ticket,
+    lockEvidence := fun _ digest => digest + 1000, custodyAccount := fun _ id _ => ⟨id + 500⟩ }
+
+def bridgeBarrier : Barrier :=
+  { barrier with deltas := [{ delta0 with account := some 33 }, { delta1 with account := some 33 }] }
+
+def bridgeCommit : Commit := ⟨bridgeBarrier, [commitCert 0 key1, commitCert 1 key2]⟩
+
+def fundingLock (payer : AccountId) (asset : AssetDefId) (id amount : Nat) : AccountLock :=
+  ⟨payer, asset, ⟨id + 500⟩, amount, amount, some payer, some payer, some 10000, [1033], true⟩
+
+def bridgeLedger : Ledger :=
+  ⟨fun d => if d = bridgeUsd ∨ d = bridgeJpy then some ⟨none⟩ else none,
+    fun k => if k = ⟨⟨501⟩, bridgeUsd, .global⟩ then some 700
+      else if k = ⟨⟨502⟩, bridgeJpy, .global⟩ then some 800 else none,
+    fun d => if d = bridgeUsd then 700 else if d = bridgeJpy then 800 else 0,
+    fun a => a == bridgePayerA || a == bridgePayerB⟩
+
+def bridgeWorld : World CarrierState :=
+  ⟨bridgeLedger, govAuthz,
+    { bundleCarrier with
+      escrows := fun id => if id = 1 then some (fundingLock bridgePayerA bridgeUsd 1 700)
+        else if id = 2 then some (fundingLock bridgePayerB bridgeJpy 2 800) else none }⟩
+
+theorem prepare_account_succeeds :
+    (prepare bridgeMaterial gov bridgeBarrier (some bridgePlan)).succeeds bridgeWorld = true := by
+  decide +kernel
+
+/-- The registered bridge bundle with a fresh carrier binding for the commit. -/
+def bridgePrepared : World CarrierState :=
+  let w := run' (prepare bridgeMaterial gov bridgeBarrier (some bridgePlan)) bridgeWorld
+  { w with fam := { w.fam with binding := some ⟨90, 91, 100, 100, true, false⟩ } }
+
+theorem finalize_account_succeeds :
+    (finalize bridgeMaterial gov bridgeCommit (some bridgePlan)).succeeds bridgePrepared = true := by
+  decide +kernel
+
+/-- The successful Finalize credits exactly the plan and empties both custody balances. -/
+theorem finalize_account_pays_the_plan :
+    (match (finalize bridgeMaterial gov bridgeCommit (some bridgePlan)).run bridgePrepared with
+      | .ok (_, w) =>
+        w.ledger.amount ⟨bridgePayerB, bridgeUsd, .global⟩ == 700 &&
+          w.ledger.amount ⟨bridgePayerA, bridgeJpy, .global⟩ == 800 &&
+          w.ledger.amount ⟨⟨501⟩, bridgeUsd, .global⟩ == 0 &&
+          w.ledger.amount ⟨⟨502⟩, bridgeJpy, .global⟩ == 0
+      | .error _ => false) = true := by
+  decide +kernel
+
+/-- Register pins both funding locks. -/
+theorem prepare_account_pins_locks :
+    (pinned bridgePrepared.fam.staged 1 && pinned bridgePrepared.fam.staged 2) = true := by
+  decide +kernel
+
+/-- While pinned, a generic escrow mutation of a funding lock (here the payer's cancel) is refused. -/
+theorem escrow_step_refuses_pinned_lock :
+    (escrowStep 1 none ⟨⟨501⟩, bridgeUsd, .global⟩ ⟨bridgePayerA, bridgeUsd, .global⟩ 700).succeeds
+      bridgePrepared = false := by
+  decide +kernel
+
+/-- Finalize releases both pins with the bundle's other rows. -/
+theorem finalize_account_releases_pins :
+    (match (finalize bridgeMaterial gov bridgeCommit (some bridgePlan)).run bridgePrepared with
+      | .ok (_, w) => !pinned w.fam.staged 1 && !pinned w.fam.staged 2
+      | .error _ => false) = true := by
+  decide +kernel
+
+/-- The registered bundle one block after its manifest expired. -/
+def bridgeExpired : World CarrierState :=
+  { bridgePrepared with
+    fam := { bridgePrepared.fam with
+      ctx := { bridgePrepared.fam.ctx with height := bridgeBarrier.manifest.expiry + 1 } } }
+
+/-- The block-start sweep releases both pins of the expired bundle, after which the payer's
+escrow mutation is admitted again. -/
+theorem sweep_releases_account_pins :
+    (match (sweep bridgeMaterial).run bridgeExpired with
+      | .ok (_, w) => !pinned w.fam.staged 1 && !pinned w.fam.staged 2 &&
+          (escrowStep 1 none ⟨⟨501⟩, bridgeUsd, .global⟩ ⟨bridgePayerA, bridgeUsd, .global⟩ 700).succeeds w
+      | .error _ => false) = true := by
+  decide +kernel
 
 end Iroha.Isi.Witness.PrivacySettlement

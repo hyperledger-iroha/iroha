@@ -187,6 +187,95 @@ fn frontier_parts_v1(
         root,
     }
 }
+/// A proof-only append of one externally funded note. The original ledger
+/// frontier is untouched. Only the three certified settlement outputs can be
+/// published as its successor.
+pub struct PrivateSettlementFundingPathV1 {
+    /// Root of the temporary input tree used by the ordinary membership proof.
+    pub root: PrivacyRootV1,
+    /// Position of the new leaf in the temporary tree.
+    pub position: u32,
+    /// Authentication path for the new leaf.
+    pub path: [[u8; 32]; TREE_DEPTH_V1 as usize],
+    leaf: NoteTreeNodeV1,
+}
+
+impl PrivateSettlementFundingPathV1 {
+    /// Update an existing owner's membership path for this single append.
+    /// At the highest bit on which the two positions differ, that earlier
+    /// leaf's sibling is precisely the subtree now containing the funded leaf.
+    ///
+    /// # Errors
+    /// Rejects a purported previous position outside the original prefix.
+    pub fn update_prior_path(
+        &self,
+        position: u32,
+        path: &mut [[u8; 32]; TREE_DEPTH_V1 as usize],
+    ) -> Result<(), ProofManagedAccumulatorErrorV1> {
+        if position >= self.position {
+            return Err(ProofManagedAccumulatorErrorV1::FrontierShape);
+        }
+        let level = (self.position ^ position).ilog2() as usize;
+        let mut node = self.leaf.clone();
+        for (height, sibling) in self.path[..level].iter().enumerate() {
+            let sibling = NoteTreeNodeV1(*sibling);
+            let level = Level::from(height as u8);
+            node = if self.position & (1 << height) == 0 {
+                NoteTreeNodeV1::combine(level, &node, &sibling)
+            } else {
+                NoteTreeNodeV1::combine(level, &sibling, &node)
+            };
+        }
+        path[level] = node.0;
+        Ok(())
+    }
+}
+
+/// Reconstruct a certified frontier and derive the funded note's membership
+/// without persisting a free-standing private claim on refundable collateral.
+///
+/// # Errors
+/// Refuses malformed frontiers, invalid commitments or a full tree.
+pub fn private_settlement_funding_path_v1(
+    namespace: PrivacyRuntimeNamespaceV1,
+    tree_size: u64,
+    leaf: Option<[u8; 32]>,
+    ommers: &[[u8; 32]],
+    expected_root: PrivacyRootV1,
+    funding: PrivacyCommitmentV1,
+) -> Result<PrivateSettlementFundingPathV1, ProofManagedAccumulatorErrorV1> {
+    validate_namespace_v1(namespace)?;
+    let mut frontier = restore_frontier_v1(tree_size, leaf, ommers)?;
+    if PrivacyRootV1::new(frontier.root().0) != expected_root {
+        return Err(ProofManagedAccumulatorErrorV1::RootMismatch);
+    }
+    let position =
+        u32::try_from(tree_size).map_err(|_| ProofManagedAccumulatorErrorV1::TreeFull)?;
+    let leaf = commitment_leaf_v1(namespace, funding, 0)?;
+    if !frontier.append(leaf.clone()) {
+        return Err(ProofManagedAccumulatorErrorV1::TreeFull);
+    }
+    let root = PrivacyRootV1::new(frontier.root().0);
+    let path = frontier
+        .value()
+        .ok_or(ProofManagedAccumulatorErrorV1::FrontierShape)?
+        .witness(TREE_DEPTH_V1, |address| {
+            Some(NoteTreeNodeV1::empty_root(address.level()))
+        })
+        .map_err(|_| ProofManagedAccumulatorErrorV1::FrontierShape)?
+        .into_iter()
+        .map(|node| node.0)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| ProofManagedAccumulatorErrorV1::FrontierShape)?;
+    Ok(PrivateSettlementFundingPathV1 {
+        root,
+        position,
+        path,
+        leaf,
+    })
+}
+
 /// Return the unique depth-32 authentication path for the sole leaf in a
 /// canonical proof-managed frontier.
 ///
@@ -411,6 +500,56 @@ mod tests {
                 program_id: PrivacyProgramIdV1::new([0x42; 32]),
             }),
         )
+    }
+    #[test]
+    fn account_funding_overlay_rewrites_exactly_the_changed_prior_subtree() {
+        let namespace = ivm_namespace();
+        let mut frontier = build_proof_managed_frontier_v1(namespace, &[commitment(1)]).unwrap();
+        let mut previous = Vec::new();
+        for value in 2..=18 {
+            let next = commitment(value);
+            let temporary = private_settlement_funding_path_v1(
+                namespace,
+                frontier.tree_size,
+                frontier.leaf,
+                &frontier.ommers,
+                frontier.root,
+                next,
+            )
+            .unwrap();
+            let successor = append_proof_managed_commitments_v1(
+                namespace,
+                frontier.tree_size,
+                frontier.leaf,
+                &frontier.ommers,
+                frontier.root,
+                &[next],
+            )
+            .unwrap();
+            assert_eq!(temporary.root, successor.root);
+            for (position, leaf, path) in &mut previous {
+                temporary.update_prior_path(*position, path).unwrap();
+                let mut node = commitment_leaf_v1(namespace, *leaf, 0).unwrap();
+                for (level, sibling) in path.iter().enumerate() {
+                    let sibling = NoteTreeNodeV1(*sibling);
+                    let level_id = Level::from(level as u8);
+                    node = if *position & (1 << level) == 0 {
+                        NoteTreeNodeV1::combine(level_id, &node, &sibling)
+                    } else {
+                        NoteTreeNodeV1::combine(level_id, &sibling, &node)
+                    };
+                }
+                assert_eq!(node.0, *successor.root.as_bytes());
+            }
+            let mut path = temporary.path;
+            assert!(
+                temporary
+                    .update_prior_path(temporary.position, &mut path)
+                    .is_err()
+            );
+            previous.push((temporary.position, next, temporary.path));
+            frontier = successor;
+        }
     }
     #[test]
     fn compact_frontier_round_trips_and_advances_in_order() {

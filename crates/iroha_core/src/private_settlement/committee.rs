@@ -27,7 +27,7 @@ use iroha_crypto::Hash;
 use iroha_data_model::nexus::{
     PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
     PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
-    PrivateSettlementPoolStateV1,
+    PrivateSettlementPoolStateV1, PrivateSettlementProofStatementV1,
 };
 use iroha_data_model::{
     nexus::{PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseV1},
@@ -166,20 +166,7 @@ where
                 .is_some()
         })
         .collect::<BTreeSet<_>>();
-    let existing_commitments = statement
-        .output_commitments
-        .iter()
-        .copied()
-        .filter(|commitment| {
-            world
-                .private_settlement_outputs
-                .get(&PrivateSettlementOutputKeyV1 {
-                    pool: pool_key,
-                    commitment: *commitment,
-                })
-                .is_some()
-        })
-        .collect::<BTreeSet<_>>();
+    let existing_commitments = finalized_leg_commitments(world, pool_key, statement);
     let inputs = PrivateSettlementCommitteeValidationInputsV1 {
         material,
         pool_state,
@@ -202,6 +189,30 @@ where
         .stage_verified(payload_digest, verified, current_height)
         .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
     Ok(prepare_body)
+}
+
+// Check every candidate commitment against its exact authoritative pool, including
+// the account-funded input that the verifier will append to its temporary frontier.
+fn finalized_leg_commitments(
+    world: &WorldView<'_>,
+    pool_key: PrivateSettlementPoolKeyV1,
+    statement: &PrivateSettlementProofStatementV1,
+) -> BTreeSet<PrivacyCommitmentV1> {
+    statement
+        .output_commitments
+        .iter()
+        .copied()
+        .chain(statement.account_funding.map(|funding| funding.commitment))
+        .filter(|commitment| {
+            world
+                .private_settlement_outputs
+                .get(&PrivateSettlementOutputKeyV1 {
+                    pool: pool_key,
+                    commitment: *commitment,
+                })
+                .is_some()
+        })
+        .collect()
 }
 
 /// Public-safe committee preparation failure.
@@ -647,6 +658,32 @@ mod tests {
             },
             encrypted_output: fixture.restricted.sidecar.payload.delta.encrypted_outputs[0].clone(),
         }
+    }
+
+    #[test]
+    fn account_funded_input_is_checked_against_already_finalized_commitments() {
+        use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let mut statement = fixture.restricted.sidecar.payload.statement.clone();
+        let pool = PrivateSettlementPoolKeyV1::new(statement.route, statement.pool_id).unwrap();
+        let commitment = PrivacyCommitmentV1::new([0xA5; 32]);
+        assert!(!statement.output_commitments.contains(&commitment));
+        let mut world = world_with_pool(&fixture, fixture.pool.clone());
+        world.private_settlement_outputs.insert(
+            PrivateSettlementOutputKeyV1 { pool, commitment },
+            prior_output_record(&fixture),
+        );
+        assert!(finalized_leg_commitments(&world.view(), pool, &statement).is_empty());
+        statement.account_funding = Some(PrivateSettlementFundingRootV1 {
+            commitment,
+            batch_digest: Hash::new(b"batch"),
+            root: statement.old_root,
+            retirement_nonce: [1; 32],
+        });
+        assert_eq!(
+            finalized_leg_commitments(&world.view(), pool, &statement),
+            BTreeSet::from([commitment])
+        );
     }
 
     #[test]

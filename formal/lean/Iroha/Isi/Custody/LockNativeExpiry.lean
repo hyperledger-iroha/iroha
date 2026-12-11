@@ -30,7 +30,8 @@ private def fixture (base : World State) : World State := Id.run do
   let fam := {base.fam with
     native := ⟨e,n,codec⟩
     orderMarker := fun _ => none
-    channelMarker := fun _ => none}
+    channelMarker := fun _ => none
+    pinned := fun _ => false}
   return ⟨NumericFixture.ledger,⟨fun _ => [],fun _ => [],fun _ => none⟩,fam⟩
 
 private def refunded (s : Except Err (Unit × World State)) : Bool :=

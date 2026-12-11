@@ -156,6 +156,18 @@ impl Case {
         committees: &[CommitteeEndpoints],
         manifest: &AtomicPrivateSettlementV1,
     ) -> Result<Self> {
+        Self::with_accounts(network, sponsor, governed, data, committees, manifest, None)
+    }
+
+    pub(super) fn with_accounts(
+        network: &Network,
+        sponsor: &Client,
+        governed: &[GovernedLeg],
+        data: &[PrivateSettlementLegPrivateData],
+        committees: &[CommitteeEndpoints],
+        manifest: &AtomicPrivateSettlementV1,
+        account_plan: Option<&account_payment::Payment>,
+    ) -> Result<Self> {
         TopologyShape::new(governed.len()).validate()?;
         ensure!(data.len() == governed.len() && committees.len() == governed.len());
         let custody = tempfile::tempdir_in(network.env_dir())?;
@@ -181,8 +193,13 @@ impl Case {
                 },
                 memo: data.memo.clone(),
             };
-            let funding =
-                private_settlement_funding(intent.network_id, &leg.governance, index, data)?;
+            let account_leg = account_plan.map(|plan| (&plan.legs[index], &plan.batch));
+            let funding = match account_leg {
+                Some((row, _)) => row.wallet_funding(),
+                None => {
+                    private_settlement_funding(intent.network_id, &leg.governance, index, data)?
+                }
+            };
             wallet.stage_authorized(
                 &intent,
                 u8::try_from(index)?,
@@ -191,7 +208,14 @@ impl Case {
                     governance: leg.governance.clone(),
                     policy: leg.policy.clone(),
                 },
-                wallet_input::authorize_wallet_leg(&intent, index, &leg.governance, data, funding)?,
+                wallet_input::authorize_with_account_leg(
+                    &intent,
+                    index,
+                    &leg.governance,
+                    data,
+                    funding,
+                    account_leg,
+                )?,
             )?;
             terms.push(business);
         }
@@ -228,6 +252,10 @@ impl Case {
             32 * 1024 * 1024,
             128 * 1024 * 1024,
         )?;
+        let request = match account_plan {
+            Some(plan) => request.with_account_batch(plan.batch.clone())?,
+            None => request,
+        };
         let (send, certificates) = mpsc::channel();
         let (step_sender, checkpoints) = mpsc::channel();
         let journal = Arc::new(ObservedJournal {
@@ -275,8 +303,8 @@ impl Case {
         let runtime = &self.runtime;
         let checkpoints = self.checkpoints;
         let bundle = self.manifest.bundle_id;
-        let (receipt, audits, fee_before_finalization, finished) =
-            thread::scope(|scope| -> Result<_> {
+        let (receipt, audits, fee_before_finalization, finished) = thread::scope(
+            |scope| -> Result<_> {
                 let work = thread::Builder::new()
                     .name("private-benchmark-wallet".into())
                     .stack_size(TEST_STACK_BYTES)
@@ -327,7 +355,19 @@ impl Case {
                 });
                 let (receipt, finished) = work
                     .join()
-                    .map_err(|_| eyre!("one-call SDK worker panicked"))??;
+                    .map_err(|_| eyre!("one-call SDK worker panicked"))?
+                    .wrap_err_with(|| {
+                        let (proved, durable_steps) = self.journal.marks.lock().map_or(
+                            (false, 0),
+                            |marks| (marks.proved.is_some(), marks.steps.iter().flatten().count()),
+                        );
+                        let audit = match &audits {
+                            Some(Err(error)) => format!("independent auditor: {error:#}"),
+                            Some(Ok(_)) => "independent auditors approved and read the proofs".into(),
+                            None => "no certified material reached the auditors".into(),
+                        };
+                        format!("settlement stopped (proofs prepared={proved}, durable steps={durable_steps}); {audit}")
+                    })?;
                 Ok((
                     receipt,
                     audits.ok_or_else(|| eyre!("one-call attempt omitted availability"))??,
@@ -335,7 +375,8 @@ impl Case {
                         .map_err(|_| eyre!("benchmark checkpoint observer panicked"))??,
                     finished,
                 ))
-            })?;
+            },
+        )?;
         ensure!(receipt.receipt().manifest.proof_intent() == self.manifest.proof_intent());
         let TransactionEntrypoint::External(transaction) = receipt.evidence().entrypoint() else {
             return Err(eyre!("verified original Finalize was not external"));

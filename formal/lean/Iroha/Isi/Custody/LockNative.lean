@@ -12,6 +12,8 @@ structure State where
   contract : ContractTables
   orderMarker : Escrow.Id → Option (List UInt8)
   channelMarker : Escrow.Id → Option (List UInt8)
+  /-- Funding locks pinned by registered private-settlement bundles (read-only here). -/
+  pinned : Escrow.Id → Bool
   encode : Escrow.Row → AccountId → Nat → Asset.Uid.Policy → Link → Terms →
     Nat → Nat → Nat → Option EscrowNumeric.Bytes
 
@@ -36,7 +38,7 @@ def fiTables (s : Asset.Fi.Observation) : FiTables where
 
 def localTables (s : State) : Locks.State :=
   ⟨NativeWorld.escrowView s.native,s.contract,fiTables s.native.numeric.fi,s.orderMarker,s.channelMarker,
-    fun r a q p l t x y z => (bindings s r a q p l t x y z).isSome⟩
+    s.pinned,fun r a q p l t x y z => (bindings s r a q p l t x y z).isSome⟩
 
 def lw (w : World State) : World Locks.State := ⟨w.ledger,w.authz,localTables w.fam⟩
 def nw (w : World State) := Joined.sub nativeLens w
@@ -69,6 +71,7 @@ def claim (s : Locks.State) (l : Ledger) (a : AccountId) (c : Corridor) (id : Es
   guard (r.kind == .lock)
   guard ((s.orderMarker id).isNone)
   guard ((s.channelMarker id).isNone)
+  guard (!s.pinned id)
   guard (r.status == .locked)
   guard (mayMutate r c a m)
   let dst ← destination l s.escrow.context.now r m

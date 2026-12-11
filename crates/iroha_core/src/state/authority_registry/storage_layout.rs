@@ -171,6 +171,12 @@ fn capture_runtime_baseline_storage_layouts() {
 }
 
 #[test]
+#[ignore = "prints the current baseline storage layouts for review; never writes the evidence fixture"]
+fn print_runtime_baseline_storage_layouts() {
+    print!("{}", baseline_storage_layouts());
+}
+
+#[test]
 #[should_panic(expected = "has no structural evidence owner")]
 fn an_unowned_semantic_projection_cannot_pass_on_its_nominal_identity() {
     semantic_structure("iroha:state:unowned-test-projection:v1");

@@ -74,8 +74,8 @@ The public record deliberately reveals:
 - committee authorities and exact 3-of-4 QCs through a deduplicated catalog;
 - sponsor, public fee intent, reimbursement commitment, and terminal status.
 
-It does not carry literal account identifiers, literal asset identifiers,
-amounts, memos, or business results outside encrypted audit material. V1 does
+A note-funded carrier keeps literal account identifiers, literal asset identifiers,
+amounts, memos and business results inside encrypted audit material. V1 does
 not hide timing, participant count, dataspace identity, stable-pool activity,
 or possible asset inference when one dataspace hosts only one CBDC.
 
@@ -88,6 +88,122 @@ large for it can still cause an observable refusal. The class is not published
 on chain separately from the policy digest. Which policy a route uses, a
 rotation, the auditor roster size, traffic and timing can still convey
 information, and whole messages are not promised to be of equal size.
+
+## Ordinary-account principal
+
+The account-bridge candidate accepts payer-signed native locks for the complete
+principal. Each lock debits a normal global asset balance into escrow and retains
+a return path to its depositor. The signed evidence binds the network and the
+complete payout plan. Funding and payout tickets are independently blinded and
+both lists are ordered by ticket.
+
+This is atomic multi-asset settlement with a confidential pool-to-asset mapping,
+not a private payment. The payment itself is public:
+
+- each funding lock shows the payer, asset definition, exact quantity, lock
+  expiry and lock id; every lock of a cohort carries the same evidence hash, so
+  the cohort's payers are linked from the funding block onward;
+- Register and Finalize both carry the whole batch: every debit (payer, asset,
+  quantity, scale, ticket) and every credit (recipient, asset, quantity, scale,
+  ticket), plus the leg routes, pool ids and proof statements. Register publishes
+  it before Commit, so a bundle that later aborts or expires still discloses its
+  intended recipients and amounts from its Register block onward;
+- a batch has exactly one debit and one credit per leg, the assets of a cohort
+  are pairwise distinct and each asset balances. Every asset therefore has
+  exactly one debit and one credit, so payer, recipient, asset, amount and
+  timing of every payment are public and always matchable.
+
+Only the assignment of assets to routes, pools and data spaces, and the in-pool
+fee, reimbursement and change values, stay confidential. That holds only while
+every pool's governance `asset_binding_salt`, the reimbursement terms salt and
+the ticket blindings stay secret. Public facts can still reveal the mapping: a
+data space known to use one currency, account aliases under a data-space domain,
+or the owning domain of an asset definition. Participants, operators and each
+data space's auditors see their own leg's asset. With n legs the mapping is one
+of n! orderings before any of these side channels.
+
+A bridge cohort uses distinct globally scoped assets. Every pool ID commits to
+the entire sorted set of eligible assets and the entire ordered set of routes.
+Anyone can recompute a pool ID and confirm the cohort's composition, but the
+derivation pairs no asset with a route. Reusing the same pool in a smaller or
+differently composed group fails. The governed private mapping has a separate
+random salt for each pool.
+
+The reimbursement terms salt must be 32 secret, uniformly random bytes and must
+never be derived from public values. The public reimbursement commitment covers
+the reimbursement leg's route, asset, amount, sponsor, fee digest and expiry. With
+a salt that an observer can recompute, trying each asset of the cohort against
+the commitment reveals one pool-to-asset pair.
+
+For each leg the wallet extends the certified frontier by its first funded
+commitment for proof verification. The committee reconstructs that root and the
+canonical successor independently. The STARK fixes the funded input hash and
+reuses its sixteen amount bytes in the first output hash and both conservation
+sums. That output hashes a verifier-derived retirement authority. Spending it
+would require a preimage under the note spending-key domain. The ordinary
+recipient gets the principal once. Other privately funded roles use their
+existing membership, authorization and balance rules.
+
+The coordinator waits for the audit threshold on every leg before requesting
+Prepare votes, under the binding and observation-window rules of the prepared
+Rust SDK operation below. A committee that lost custody can receive the original
+certified material again. Prepare still requires its own verified QC.
+A member signs Commit only after its own applied State holds the registered
+Prepare locks, which can lag the client's finality proof for Register. Such a
+member answers the uniform phase rejection, and the prepared operation repeats
+its Commit collection within the bounds of step 6 of the lifecycle. A
+substituted signer or a refused Prepare vote still ends the call.
+
+Register checks each funding lock as Finalize will and pins it. The bundle's
+staged row stores the lock ids in debit order, and one staged row per lock
+reserves it, so no other bundle can pin the same lock. Until the bundle
+finalizes, aborts or passes its manifest expiry height, no escrow path can draw
+down, cancel, expire or rewrite a pinned lock, and the lock's own expiry is
+suspended. Finalize checks the cohort, all certified plan digests, the native
+denomination and each pinned lock before paying from custody to normal
+recipient balances, and removes the pins with the bundle's other staged rows.
+Both the private receipt and the public credits use the same State transaction.
+Abort and the block-start expiry sweep release the pins as well; the payers can
+then cancel their locks, and anyone can expire a lock whose own expiry has
+passed. Refunded or expired custody cannot support a credit.
+
+Pinning closes the free option for payers and third parties that are not the
+sponsor. The sponsor may Abort at any time before Finalize, including after
+Commit, and Abort releases every pin. A payer who is the sponsor, or colludes
+with it, can therefore still walk away until Finalize. A counterparty must not
+accept a sponsor who is, or may collude with, another payer. The same holds for
+note-funded bundles.
+
+The sixteen-process integration test uses disposable ordinary accounts and
+pre-existing private liquidity for the sponsor fee. The three principals each
+come from a signed ordinary debit. The test queries all six account balances
+at one global validator before funding, after funding and after redemption.
+Exact global balance queries issued to participant-only Torii endpoints can be
+proxied. For each of the sixteen validators the test instead authenticates the
+monetary block and execution result and brackets that validator's own State
+publication on one host monotonic clock.
+The requested interval runs from the first applied funding debit to the last
+validator publishing the recipient credit. Independent payer funding transactions
+can proceed in parallel. Balance observers run alongside the wallet after funding
+confirmation. The test also scans the certified public block bytes for the
+restricted pool salts and ticket openings, and recomputes the public
+reimbursement and asset-binding commitments for every route and asset from
+public values to check that none matches.
+
+The figures below were measured on the Round 1 source of the account bridge and
+have not been re-measured on this source. Three runs of this test on one Apple
+M3 Max host (16 cores) completed with
+verified balances and all sixteen validators' evidence accepted. The sixteen
+processes are four global validators and three data-space committees of four.
+The global chain's committee is four. The validator binary was a `local-release`
+build with the evidence-only `test-network-private-settlement-route-control`
+feature. The host's one-minute load was 125-237 from unrelated builds. All
+three debits landed in one block and the credits share the Finalize block, so
+the funding and redemption sub-intervals are zero by construction. The first
+debit to last credit took 73.8, 82.0 and 79.6 s across all validators. Almost
+all of that is proving, audit, Prepare, Register and Commit, and the test
+starts proving only after funding is confirmed. This is not a performance
+qualification. Still open: ten fresh N=3 runs, the 5 s target and fault cases.
 
 ## Canonical Norito objects
 
@@ -197,11 +313,12 @@ sidecars bind the complete padded bytes. The shared profile descriptor commits
 this mandatory wire rule. Fixed proof length does not by itself qualify packet
 boundaries, other capture surfaces or the secret-only differential release gate.
 
-The relation enforces a balanced confidential transition and rejects the
-directional public-balance bridge. It binds the network, manifest proof-binding
-digest, bundle and leg ordinal, exact route, salted opaque asset/pool binding,
-old/new root and epoch, fixed nullifiers and output ciphertexts, capsule and
-policy digests, key epoch, sponsor, public fee intent, and reimbursement terms.
+The relation enforces a balanced confidential note transition. The account
+bridge also binds the temporary funding root and retires the full principal.
+It binds the network, manifest proof-binding digest, bundle and leg ordinal,
+exact route, salted opaque asset/pool binding, old/new root and epoch, fixed
+nullifiers and output ciphertexts, capsule and policy digests, key epoch,
+sponsor, public fee intent, and reimbursement terms.
 When honestly generated, one-time recipient/view keys reduce on-ledger account
 linkability. A proof is accepted only after native verification of the exact
 public statement.

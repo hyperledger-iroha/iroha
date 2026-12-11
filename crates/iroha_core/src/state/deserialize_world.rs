@@ -8117,6 +8117,19 @@ fn validate_private_swap_persistence(world: &World) -> Result<(), json::Error> {
 #[path = "private_swap_snapshot_tests.rs"]
 mod private_swap_persistence_tests;
 
+/// Refuse a snapshot whose registered bundles pin a funding lock that is not a live
+/// native lock (see `validate_private_settlement_pinned_escrows_v1`).
+fn validate_private_settlement_pin_persistence(world: &World) -> Result<(), json::Error> {
+    crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1(
+        &world.private_settlement_staged_locks.view(),
+        &world.asset_escrows.view(),
+    )
+    .map_err(|error| json::Error::InvalidField {
+        field: "world.private_settlement_staged_locks".to_owned(),
+        message: error.to_string(),
+    })
+}
+
 fn validate_account_signing_key_persistence(world: &World) -> Result<(), json::Error> {
     validate_account_signing_key_persistence_cut(
         &world.account_signing_keys.view(),
@@ -9796,6 +9809,7 @@ fn parse_world(
 ) -> Result<World, StateRestoreError> {
     let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
     validate_private_swap_persistence(&world)?;
+    validate_private_settlement_pin_persistence(&world)?;
     child_runtime_snapshot::validate_world(&world, execution_budget)?;
     generic_carrier_snapshot::validate_world(&world, execution_budget)?;
     runtime_support_restore::validate(&world.view())?;
@@ -13510,6 +13524,47 @@ mod decode_tests {
             json::to_json(&restored).expect("re-encode prepared settlement World"),
             encoded,
             "prepared restart must preserve every staged-lock byte"
+        );
+    }
+
+    #[test]
+    fn private_settlement_bridged_snapshot_roundtrip_keeps_the_pinned_locks() {
+        let (encoded, bundle_id, pinned) =
+            crate::private_settlement::global_state::tests::account_pins::bridged_prepared_world_json();
+        let ivm = IVM::new(0);
+        let restored = parse_world(
+            &iroha_allocation::AllocationBudget::new(
+                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+            ),
+            SnapshotJsonMap::parse_world_fixture(&encoded).expect("parse bridged settlement World"),
+            &IvmSeed {
+                ivm: &ivm,
+                _marker: PhantomData,
+            },
+        )
+        .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+        .expect("restore the bridged staged-lock map");
+        let locks = restored.private_settlement_staged_locks.view();
+        assert_eq!(
+            crate::private_settlement::global_state::private_settlement_pinned_locks_v1(
+                &locks, &bundle_id
+            ),
+            pinned,
+            "a snapshot round trip keeps the pins in debit order"
+        );
+        for id in &pinned {
+            assert!(
+                crate::private_settlement::global_state::private_settlement_lock_pinned_v1(
+                    &locks, id
+                ),
+                "a snapshot round trip keeps every pin row"
+            );
+        }
+        drop(locks);
+        assert_eq!(
+            json::to_json(&restored).expect("re-encode bridged settlement World"),
+            encoded,
+            "a snapshot round trip must preserve every pinned staged-lock byte"
         );
     }
 

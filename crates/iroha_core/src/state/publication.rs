@@ -30,6 +30,26 @@ pub(super) use retained_musubi_group::{
     original_musubi_admission_live_layout_for_test, retained_musubi_group_control_layout_for_test,
 };
 
+/// Tracing target of the balance-publication clock sample.
+///
+/// Benchmark instrumentation only: the sixteen-validator settlement test reads it to
+/// bracket each validator's State publication on one host clock. It runs only when this
+/// target is enabled at debug level, reads the host clock after the State is published,
+/// and has no consensus effect: nothing it samples reaches State, blocks or votes.
+#[cfg(unix)]
+const BALANCE_PUBLICATION_CLOCK: &str = "iroha_core::state::publication::balance_clock";
+
+// The same OS monotonic clock is comparable across all processes on one boot.
+// Sampling failure affects diagnostics only.
+#[cfg(unix)]
+fn visibility_monotonic_ns() -> Option<u64> {
+    let stamp = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(stamp.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(stamp.tv_nsec).ok()?)
+}
+
 /// Local result of attempting publication of the exact retained State.
 #[derive(Debug)]
 pub enum StatePublicationOutcome {
@@ -903,9 +923,10 @@ impl<'state> StateBlock<'state> {
         // Only the exact certified native publication may advance durable runtime
         // history. Authenticate its boundary before acquiring Kura's geometry
         // leases, then persist the prepared bytes immediately before visibility.
-        let runtime_history_boundary = if native_execution_tip.get().is_some_and(|tip| {
-            tip.height() == block_height && tip.iroha_hash() == block_header_hash
-        }) {
+        let published_tip = native_execution_tip
+            .get()
+            .filter(|tip| tip.height() == block_height && tip.iroha_hash() == block_header_hash);
+        let runtime_history_boundary = if published_tip.is_some() {
             let now_ms = u64::try_from(_curr_block.creation_time().as_millis())
                 .map_err(|_| TransactionsBlockError::PublicationRecoveryRequired)?;
             crate::runtime::checkpoint::history_boundary(&*world, now_ms)
@@ -959,6 +980,12 @@ impl<'state> StateBlock<'state> {
                 }
             })?;
         }
+        #[cfg(unix)]
+        let clock = published_tip.filter(
+            |_| tracing::enabled!(target: BALANCE_PUBLICATION_CLOCK, tracing::Level::DEBUG),
+        );
+        #[cfg(unix)]
+        let release_lower;
         {
             let state_write_lock_wait_start = Instant::now();
             // Live queue admission acquires this fence before its State view and holds it
@@ -1192,6 +1219,24 @@ impl<'state> StateBlock<'state> {
                     "state write lock held (block commit)"
                 );
             }
+            // Bracket release of the generation and State writer, before post-publication work.
+            #[cfg(unix)]
+            {
+                release_lower = clock.and_then(|_| visibility_monotonic_ns());
+            }
+        }
+        #[cfg(unix)]
+        if let (Some(lower), Some(tip)) = (release_lower, clock)
+            && let Some(upper) = visibility_monotonic_ns()
+        {
+            iroha_logger::debug!(
+                target: BALANCE_PUBLICATION_CLOCK,
+                process_id = std::process::id(), height = block_height,
+                block = %tip.core_hash(), result = %tip.result(),
+                clock = "host_monotonic", visibility_lower_ns = lower,
+                visibility_upper_ns = upper,
+                "native State balances published"
+            );
         }
         if let Some(post) = lifecycle_post_publication.as_mut() {
             post.capture_snapshot(
@@ -1512,3 +1557,27 @@ pub(in crate::state) mod musubi_materializer_test_support {
 #[cfg(test)]
 #[path = "publication/migration_tests.rs"]
 mod migration_tests;
+
+#[cfg(all(test, unix))]
+mod balance_clock_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_clock_is_the_host_monotonic_clock_in_nanoseconds() {
+        let before = std::time::Instant::now();
+        let first = visibility_monotonic_ns().expect("monotonic clock sample");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = visibility_monotonic_ns().expect("monotonic clock sample");
+        let elapsed = u64::try_from(before.elapsed().as_nanos()).unwrap();
+        assert!(first > 0);
+        assert!(second >= first + 5_000_000, "nanoseconds, never backwards");
+        assert!(
+            second - first <= elapsed,
+            "both samples fall inside an interval measured by the process's own monotonic clock"
+        );
+        assert_eq!(
+            BALANCE_PUBLICATION_CLOCK, "iroha_core::state::publication::balance_clock",
+            "the benchmark reader filters on this target"
+        );
+    }
+}

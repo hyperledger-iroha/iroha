@@ -90,6 +90,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/private_settlement/committee.rs",
+        "finalized_leg_commitments",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the leg's own output and account-funded input commitments that already have an output record in the leg's pool: existing record identities, no digest over a table or cell",
+        ),
+    ),
+    function(
         "crates/iroha_core/src/private_settlement/global_state.rs",
         "rebuild_private_settlement_lock_indexes_v1",
         1,

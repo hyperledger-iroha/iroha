@@ -2512,7 +2512,7 @@ async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_
             .unwrap();
         iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
             &register.transaction,
-            &barrier,
+            &iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
         )
         .unwrap()
     };

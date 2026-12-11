@@ -8,6 +8,8 @@
 //! The included release-harness entrypoint parameterizes the same production
 //! workflow across N=2,3,4,8,16 and publishes only measured process evidence.
 
+#[path = "atomic_private_settlement_account_payment.rs"]
+mod account_payment;
 #[cfg(feature = "atomic-private-settlement-smoke")]
 #[path = "atomic_private_settlement_onecall.rs"]
 mod atomic_private_settlement_onecall;
@@ -644,6 +646,14 @@ fn localnet_builder(shape: TopologyShape) -> NetworkBuilder {
 
 /// One cadence is signed into both the Global genesis and the participant lane policy.
 fn localnet_builder_with_cadence(shape: TopologyShape, block_cadence: Duration) -> NetworkBuilder {
+    localnet_builder_with_genesis(shape, block_cadence, Vec::new())
+}
+
+fn localnet_builder_with_genesis(
+    shape: TopologyShape,
+    block_cadence: Duration,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
     let validator_worker_threads = i64::try_from(REAL_PROCESS_VALIDATOR_WORKER_THREADS)
         .expect("validator worker width fits i64");
     NetworkBuilder::new()
@@ -669,14 +679,16 @@ fn localnet_builder_with_cadence(shape: TopologyShape, block_cadence: Duration) 
                         .map(|entry| entry.peer.clone()),
                 );
                 assert_eq!(process_topology.len(), shape.process_count());
+                let mut genesis = genesis_post_topology(
+                    shape,
+                    &process_topology,
+                    &committee_validator_entries,
+                    block_cadence,
+                );
+                genesis.extend(extra_genesis.iter().cloned());
                 unexecuted_genesis_factory_with_post_topology(
                     Vec::new(),
-                    genesis_post_topology(
-                        shape,
-                        &process_topology,
-                        &committee_validator_entries,
-                        block_cadence,
-                    ),
+                    genesis,
                     topology,
                     topology_entries,
                     genesis_staking_policy(),
@@ -864,6 +876,13 @@ const N3_DIAGNOSTIC_LOG_FILTER: &str = concat!(
 );
 
 fn n3_smoke_builder(shape: TopologyShape) -> NetworkBuilder {
+    n3_smoke_builder_with_genesis(shape, Vec::new())
+}
+
+fn n3_smoke_builder_with_genesis(
+    shape: TopologyShape,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
     // Keep the production-like four-second cadence so a release host running
     // sixteen independent validators has enough time to validate and relay the
     // mandatory DA payload before the view deadline. Native protocol defaults
@@ -871,7 +890,7 @@ fn n3_smoke_builder(shape: TopologyShape) -> NetworkBuilder {
     // The authenticated test controller exposes the same financial-state
     // observation route used by the release fault campaign. No fault rule is
     // installed by the positive smoke test.
-    localnet_builder(shape)
+    localnet_builder_with_genesis(shape, REAL_PROCESS_BLOCK_CADENCE, extra_genesis)
         .with_private_settlement_route_control()
         .with_config_layer(|layer| {
             // This diagnostic-only smoke retains the shared admission filter.
@@ -1341,6 +1360,47 @@ fn governed_legs_with_asset_definitions_and_classes(
     asset_definition_ids: Option<&[AssetDefinitionId]>,
     classes: &[PrivateSettlementCapsulePaddingV1],
 ) -> Result<Vec<GovernedLeg>> {
+    governed_legs_with_classes_for_pools(
+        routes,
+        authority_context_height,
+        expiry_height,
+        asset_definition_ids,
+        classes,
+        None,
+    )
+}
+
+/// Governed legs for an ordinary-account cohort: every class `KiB16`, and one account pool per
+/// route when `account_pools` is given.
+fn governed_legs_for_pools(
+    routes: &[PrivateSettlementRouteV1],
+    authority_context_height: u64,
+    expiry_height: u64,
+    asset_definition_ids: Option<&[AssetDefinitionId]>,
+    account_pools: Option<&[PrivacyPoolIdV1]>,
+) -> Result<Vec<GovernedLeg>> {
+    governed_legs_with_classes_for_pools(
+        routes,
+        authority_context_height,
+        expiry_height,
+        asset_definition_ids,
+        &vec![PrivateSettlementCapsulePaddingV1::KiB16; routes.len()],
+        account_pools,
+    )
+}
+
+fn governed_legs_with_classes_for_pools(
+    routes: &[PrivateSettlementRouteV1],
+    authority_context_height: u64,
+    expiry_height: u64,
+    asset_definition_ids: Option<&[AssetDefinitionId]>,
+    classes: &[PrivateSettlementCapsulePaddingV1],
+    account_pools: Option<&[PrivacyPoolIdV1]>,
+) -> Result<Vec<GovernedLeg>> {
+    ensure!(
+        account_pools.is_none_or(|pools| pools.len() == routes.len()),
+        "incomplete account cohort"
+    );
     if let Some(asset_definition_ids) = asset_definition_ids {
         ensure!(
             asset_definition_ids.len() == routes.len(),
@@ -1355,9 +1415,18 @@ fn governed_legs_with_asset_definitions_and_classes(
         .iter()
         .enumerate()
         .map(|(ordinal, route)| {
-            let auditor_signing = signing_key(0x30 + ordinal as u8);
+            let auditor_signing = if account_pools.is_some() {
+                KeyPair::random_with_algorithm(Algorithm::Ed25519)
+            } else {
+                signing_key(0x30 + ordinal as u8)
+            };
             let auditor_id = AccountId::new(auditor_signing.public_key().clone());
-            let mut rng = iroha_crypto::rng_from_seed_slice(&bytes(0x40 + ordinal as u8));
+            let encryption_seed = zeroize::Zeroizing::new(if account_pools.is_some() {
+                rand::random()
+            } else {
+                bytes(0x40 + ordinal as u8)
+            });
+            let mut rng = iroha_crypto::rng_from_seed_slice(encryption_seed.as_slice());
             let auditor_encryption = HybridKeyPair::generate(&mut rng)?;
             let policy = PrivateSettlementAuditPolicyV1::new(PrivateSettlementAuditPolicyBodyV1 {
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
@@ -1379,12 +1448,19 @@ fn governed_legs_with_asset_definitions_and_classes(
             })?;
             let governance = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
                 *route,
-                PrivacyPoolIdV1::new(bytes(0x60 + ordinal as u8)),
+                account_pools.map_or_else(
+                    || PrivacyPoolIdV1::new(bytes(0x60 + ordinal as u8)),
+                    |pools| pools[ordinal],
+                ),
                 asset_definition_ids.map_or_else(
                     || cbdc_asset_definition_id(ordinal),
                     |ids| ids[ordinal].clone(),
                 ),
-                bytes(0x70 + ordinal as u8),
+                if account_pools.is_some() {
+                    rand::random()
+                } else {
+                    bytes(0x70 + ordinal as u8)
+                },
                 &policy,
                 PrivateSettlementPoolGovernanceLifecycleV1 {
                     governance_revision: 1,
@@ -1774,6 +1850,7 @@ fn private_settlement_reimbursement_terms_salt_for_terms(
     // The bundle binds this commitment: its salt excludes bundle_id to avoid a cycle.
     let mut digest = sha2::Sha256::new();
     digest.update(PRIVATE_SETTLEMENT_REIMBURSEMENT_SALT_DOMAIN_V1);
+    digest.update(governance.body.asset_binding_salt);
     digest.update(network_id.as_bytes());
     digest.update(authority_context_height.to_le_bytes());
     digest.update(expiry_height.to_le_bytes());
@@ -1832,6 +1909,7 @@ fn reimbursement_commitment(
 ) -> Result<Hash> {
     let payer = signing_key(0x91);
     let probe = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
         bundle_id: hash(0x92),
@@ -2099,6 +2177,7 @@ fn stage_leg_with_private_data_and_rngs(
         placeholder_encrypted_output(0x15 + ordinal as u8 * 6),
     ];
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -2226,6 +2305,7 @@ fn stage_leg_with_private_data_and_rngs(
     let change = 7;
     let amount = private_data.amount;
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
         bundle_id: manifest.bundle_id,
