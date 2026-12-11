@@ -581,29 +581,37 @@ fn native_validation_rejects_stale_geometry_da_proof_policy() {
 #[test]
 fn native_validation_rejects_da_cursor_regression() {
     let mut fixture = NativeValidationFixture::new();
-    let record = |sequence, byte| {
-        DaCommitmentRecord::new(
+    // A block carries a DA commitment only with its producer-authorized pin intent.
+    fixture.install_da_policy();
+    let paired = |fixture: &NativeValidationFixture, sequence, byte| {
+        let intent = fixture.pin_intent(
             LaneId::SINGLE,
-            2,
+            1,
             sequence,
-            BlobDigest::new([byte; 32]),
-            ManifestDigest::new([byte; 32]),
-            DaProofScheme::SorafsPorBlake3,
-            BlobDigest::new([byte; 32]),
-            None,
-            RetentionClass::default(),
             StorageTicketId::new([byte; 32]),
-            checked_da_ack_signature(byte),
+            ManifestDigest::new([byte; 32]),
+        );
+        let record = crate::da::test_pin_commitment(
+            &intent.authorization,
+            intent.storage_ticket,
+            intent.manifest_hash,
+        );
+        (
+            Some(DaCommitmentBundle::new(vec![record])),
+            Some(DaPinIntentBundle::new(vec![intent])),
         )
     };
     let mut predecessor =
         fixture.proposal(vec![fixture.transaction(2_001, None)], fixture.cadence());
-    predecessor.set_da_commitments(Some(DaCommitmentBundle::new(vec![record(3, 0xAB)])));
+    let (records, pins) = paired(&fixture, 3, 0xAB);
+    predecessor.set_da_commitments(records);
+    predecessor.set_da_pin_intents(pins);
     fixture.chain.commit_proposal(
         predecessor,
         crate::sumeragi::test_chain::Signers::Quorum,
         iroha_sumeragi::types::ControlWitness::default(),
     );
+    let committed = fixture.chain.height();
     {
         let cursors = fixture
             .chain
@@ -611,10 +619,12 @@ fn native_validation_rejects_da_cursor_regression() {
             .da_shard_cursor_index()
             .expect("original DA hydration");
         let cursor = cursors.get(0, LaneId::SINGLE).unwrap();
-        assert_eq!((cursor.epoch, cursor.sequence), (2, 3));
+        assert_eq!((cursor.epoch, cursor.sequence), (1, 3));
     }
     let mut proposal = fixture.proposal(vec![fixture.transaction(2_010, None)], fixture.cadence());
-    proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record(2, 0xBC)])));
+    let (records, pins) = paired(&fixture, 2, 0xBC);
+    proposal.set_da_commitments(records);
+    proposal.set_da_pin_intents(pins);
     let generation = fixture.chain.state().state_view_generation();
     let receipts = fixture
         .chain
@@ -631,7 +641,7 @@ fn native_validation_rejects_da_cursor_regression() {
             BlockValidationError::DaReceiptCursor(
                 crate::da::receipts::DaReceiptCursorError::Regression {
                     lane: LaneId::SINGLE,
-                    epoch: 2,
+                    epoch: 1,
                     observed: 2,
                     recorded: 3,
                 }
@@ -647,7 +657,7 @@ fn native_validation_rejects_da_cursor_regression() {
     let cursor = cursors.get(0, LaneId::SINGLE).unwrap();
     assert_eq!(
         (cursor.epoch, cursor.sequence, cursor.last_block_height),
-        (2, 3, 3)
+        (1, 3, committed)
     );
     assert_eq!(
         fixture
@@ -659,7 +669,10 @@ fn native_validation_rejects_da_cursor_regression() {
         receipts
     );
     assert_eq!(fixture.chain.state().state_view_generation(), generation);
-    assert_eq!(fixture.chain.state().view().height(), 3);
+    assert_eq!(
+        fixture.chain.state().view().height(),
+        usize::try_from(committed).unwrap()
+    );
 }
 
 #[test]
