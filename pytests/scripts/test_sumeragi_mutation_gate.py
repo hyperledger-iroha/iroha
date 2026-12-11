@@ -6210,7 +6210,7 @@ def test_account_cause_mutation_owns_all_actual_parser_address_projections():
     assert parser.count('AccountIdParseError::from_address_error') == 1
     assert 'address::parse_account_literal(input).map_err(|error| match error' in parser
     assert 'error => AccountIdParseError::from_address_error(error)' in parser
-    assert 'Ok(Self { controller })' in parser
+    assert 'Ok(Self::from_embedded_controller(controller))' in parser
     address = (ROOT / "crates/iroha_data_model/src/account/address.rs").read_text()
     entry = named_rust_function(address, "parse_account_literal")
     assert 'decode::account_literal(input, &decode::Ordinary)?.to_account_controller()' in entry
