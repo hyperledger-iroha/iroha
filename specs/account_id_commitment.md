@@ -197,13 +197,37 @@ AccountAlgorithmError>` with `NotSingleKey` and `UnassignedCurve(u8)`, and
 identifier (`curve.rs`), becomes `CurveId::try_algorithm() -> Option<Algorithm>`.
 No path from ID bytes may reach a panic.
 
-Norito encodes an `AccountId` as its canonical ID bytes in one byte-string
-field, decoded with this parser; its JSON form stays the I105 literal. Every
-other byte carrier (Torii hex headers, off-chain envelopes, SCCP codec 3, IVM
-pointer-ABI payloads) uses the same 50 bytes. **OPEN** (assumed codec
-behaviour, section 11 item 10): the vectors in section 10 pin ID bytes and I105
-text, not Norito frames; the address-vector generator must emit the frames when
-it is regenerated.
+Norito encodes an `AccountId` as a byte string of its 50 ID bytes: the
+`AccountId` payload is exactly the payload of a `Vec<u8>` holding them, with no
+field prefix, tag or header of its own (today's `AccountId` is likewise
+transparent over its controller's payload). Under `norito.md`'s byte-sequence
+rule that payload is the count followed by the raw bytes: an 8-byte
+little-endian count in the minor-0 layouts, with or without `COMPACT_LEN`, and
+a shortest-form varint in the dense layout. The count is always 50 (`0x32`); it
+is there because every byte string carries its count, not because the length
+varies. A decoder reads the counted bytes under the active decode limits and
+passes them to this parser, so any other count gets the parser's error for
+those bytes. Where an `AccountId` sits inside another value, that value frames
+it as it frames any other child: a record field, an `Option` payload, a
+sequence element, a tuple member and a map key or value each put the active
+layout's per-value length prefix in front of it, and an `Option` puts its
+one-byte tag before that prefix. A map keyed by `AccountId` orders its entries
+by the ID bytes (`Ord` below). For V1 of section 10 (ID bytes
+`0401e8e8…486e10`, written `ID`):
+
+| Position | Default layout (`COMPACT_LEN`) | Fixed prefixes (flags `0x00`) | Dense (minor 1) |
+| --- | --- | --- | --- |
+| Bare payload | `32 00 00 00 00 00 00 00` ID, 58 bytes | the same, 58 bytes | `32` ID, 51 bytes |
+| Record field, sequence element, tuple member, map key | `3a` then the bare payload, 59 bytes | `3a 00 00 00 00 00 00 00` then the bare payload, 66 bytes | `33` then the dense payload, 52 bytes |
+| `Option<AccountId>` field, `Some` | `3c 01 3a` then the bare payload, 61 bytes | `43 00 00 00 00 00 00 00 01 3a 00 00 00 00 00 00 00` then the bare payload, 75 bytes | `35 01 33` then the dense payload, 54 bytes |
+| `Option<AccountId>` field, `None` | `01 00` | `01 00 00 00 00 00 00 00 00` | `01 00` |
+
+A sequence or map adds its count before its elements (8 bytes little-endian in
+the minor-0 layouts, a varint in the dense one). The JSON form, as a value and
+as an object key, stays the I105 literal (`canonical_i105`). Every other byte
+carrier (Torii hex headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI
+payloads) uses the 50 bytes alone, with no count. The vectors of section 10 do
+not pin these frames yet (section 11 item 10).
 
 `Ord` on `AccountId` is lexicographic order of the ID bytes: single-key IDs sort
 before multisig IDs, which sort before protocol IDs.
@@ -1420,9 +1444,13 @@ later only together with that contract.
 `ConnectControlV1::Approve` (`iroha_torii_shared/src/connect.rs`) gains
 `account_public_key: PublicKey` immediately after `account_id`.
 `connect_sdk::build_approve_preimage` adds
-`push_tagged(b"account_public_key", <canonical Norito PublicKey bytes>)`
+`push_tagged(b"account_public_key", <the key's canonical Norito frame>)`
 immediately after the `account_id` field, so the key is inside the signed
-preimage. Verification (relay `connect.rs`, then
+preimage. The frame is `norito::encode_canonical(&account_public_key)`, the
+40-byte Norito header followed by the bare `PublicKey` payload, the same bytes
+the native bridge takes (below); `push_tagged` writes the tag's length as a
+little-endian `u16`, the tag, the value's length as a little-endian `u64`
+and the value. Verification (relay `connect.rs`, then
 `connect_sdk::verify_wallet_approval_signature`) checks, in order: the account
 literal parses and is single key; the key is canonical (it is decoded with the
 frame); the app key and the wallet ciphertext are valid; the `sig_wallet`
@@ -4180,6 +4208,13 @@ The open items in detail:
 10. Norito frame vectors: section 10 pins ID bytes and I105 text only. The
     regenerated `address_vectors.json` must add the Norito frames of the
     `AccountId` and of the witness-bearing objects, produced by the Rust codec.
+    The `AccountId` frame is fixed in section 2.3: the payload of a `Vec<u8>`
+    of the 50 ID bytes. A fixed `[u8; 50]` was the alternative. It would
+    save the count, one byte in the dense layout, but the default layout
+    frames each element of a byte array as `[len = 1][byte]`, so the bare
+    payload would grow from 58 to 100 bytes; the byte string is also how the
+    witness carries its keys (section 5.2). SDK codecs keep the frame in one
+    function each, so the vectors can confirm it.
     JSON spelling is settled: witness fields use their Rust names
     (`authority_witness`, `authority_key`, ...) and the existing JSON forms
     of `PublicKey`, `AccountController` and `MultisigPolicy`.
