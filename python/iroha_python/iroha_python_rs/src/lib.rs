@@ -832,10 +832,11 @@ fn require_single_key_algorithm(
     })
 }
 /// The key bytes of a transaction's single-key authority, read from the
-/// witness it carries (`specs/account_id_commitment.md` section 5.2), and
-/// `None` for a multisig authority.
+/// witness it carries once steps W1 to W4 bind it to the authority
+/// (`specs/account_id_commitment.md` sections 5.2 and 5.3), and `None` for a
+/// multisig authority or a witness that does not bind.
 fn single_authority_key_bytes(transaction: &SignedTransaction) -> Option<&[u8]> {
-    match transaction.authority_witness() {
+    match transaction.bound_authority_witness().ok()?.view() {
         iroha_data_model::account::AuthorityWitnessRef::Single { key, .. } => Some(key),
         iroha_data_model::account::AuthorityWitnessRef::Multisig(_) => None,
     }
@@ -5265,6 +5266,11 @@ mod tests {
                 .expect("Ed25519 transaction signs");
         let (_, expected) = keypair.public_key().to_bytes();
         assert_eq!(single_authority_key_bytes(&signed), Some(expected));
+        // A witness that does not bind the authority yields no key (W4).
+        let other = KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::Ed25519)
+            .expect("derive second Ed25519 fixture key");
+        let repointed = signed.with_authority(AccountId::new(other.public_key().clone()));
+        assert_eq!(single_authority_key_bytes(&repointed), None);
     }
     #[test]
     fn query_signer_must_hold_the_authority_key() {

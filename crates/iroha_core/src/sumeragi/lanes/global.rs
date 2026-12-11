@@ -178,6 +178,25 @@ impl StatelessChecks {
     }
 }
 
+/// Lane certification's verdict on a transaction's own signature checks (steps W1 to W4, the
+/// bundle checks and S). Step A's local half: a referenced key this build does not implement
+/// is a local deferral, as at merge, never a rejection another build would not make. Merge
+/// applies the committed limits and algorithm policy (`specs/sumeragi_lanes.md`).
+fn intrinsic_signature_verdict(
+    result: Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+    result.map_err(|error| {
+        match error {
+        iroha_data_model::transaction::signed::TransactionSignatureError::UnsupportedImplementation(
+            original,
+        ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+        ),
+        error => crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string()),
+    }
+    })
+}
+
 impl TransactionCheck for StatelessChecks {
     fn check(
         &self,
@@ -200,17 +219,13 @@ impl TransactionCheck for StatelessChecks {
                 if signed.network_id() != Some(&self.network) {
                     return Err("the transaction belongs to another network".into());
                 }
-                signed.verify_signature().map_err(|error| {
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string())
-                })
+                intrinsic_signature_verdict(signed.verify_signature())
             }
             TransactionEntrypoint::SealedCommitment(commitment) => {
                 if commitment.payload().network_id != self.network {
                     return Err("the transaction belongs to another network".into());
                 }
-                commitment.verify_signature().map_err(|error| {
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error.to_string())
-                })
+                intrinsic_signature_verdict(commitment.verify_signature())
             }
         }
     }
@@ -374,6 +389,112 @@ impl LaneTransactions for QueueLaneTransactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certification_defers_an_unimplemented_key_and_rejects_a_forged_witness() {
+        use crate::execution_attempt::ExecutionAttemptError;
+        use iroha_data_model::transaction::signed::TransactionSignatureError;
+        let original = iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Secp256k1,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        };
+        assert!(matches!(
+            intrinsic_signature_verdict(Err(TransactionSignatureError::UnsupportedImplementation(
+                original
+            ))),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        assert!(intrinsic_signature_verdict(Ok(())).is_ok());
+        // The forgery input of `specs/account_id_commitment.md` section 4 as a lane entry: the
+        // victim's payload with another key's witness and that key's valid signature.
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"lane certification witness"),
+        ));
+        let victim =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap();
+        let attacker =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap();
+        let honest = iroha_data_model::transaction::TransactionBuilder::new(
+            network,
+            iroha_data_model::account::AccountId::new(victim.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([iroha_data_model::isi::Log::new(
+            iroha_data_model::level::Level::INFO,
+            "lane certification".to_owned(),
+        )])
+        .sign(victim.private_key());
+        let forged = crate::unit_test_support::forged_witness_transaction(&honest, &attacker);
+        let checks = StatelessChecks::new(network);
+        assert!(
+            checks
+                .check(&TransactionEntrypoint::External(honest), 0)
+                .is_ok()
+        );
+        match checks.check(&TransactionEntrypoint::External(forged), 0) {
+            Err(ExecutionAttemptError::Rejected(reason)) => assert_eq!(
+                reason,
+                TransactionSignatureError::AuthorityWitnessMismatch.to_string()
+            ),
+            other => panic!("a forged witness is a completed rejection: {other:?}"),
+        }
+    }
+
+    /// The standalone sealed commitment's arm classifies its signature result with the same
+    /// mapper as the external and reveal arms: a verified commitment passes, a completed
+    /// signature failure is a rejection, and an unimplemented key would be a deferral. Every
+    /// algorithm an account ID can carry is compiled into the test build, so the deferral is
+    /// pinned on the mapper (`certification_defers_an_unimplemented_key_...`).
+    #[test]
+    fn certification_classifies_a_sealed_commitment_with_the_shared_mapper() {
+        use crate::execution_attempt::ExecutionAttemptError;
+        use iroha_data_model::transaction::signed::{
+            SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
+            TransactionSignatureError,
+        };
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"lane certification commitment"),
+        ));
+        let owner =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap();
+        let other =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap();
+        let sealed = |signer: &iroha_crypto::KeyPair| {
+            TransactionEntrypoint::SealedCommitment(SignedSealedTransactionCommitment::sign(
+                SealedTransactionCommitmentPayload::new(
+                    network,
+                    iroha_data_model::account::AccountId::new(owner.public_key().clone()),
+                    iroha_crypto::Hash::new(b"lane certification commitment"),
+                    2,
+                    9,
+                    None,
+                ),
+                signer.private_key(),
+            ))
+        };
+        let checks = StatelessChecks::new(network);
+        assert!(checks.check(&sealed(&owner), 0).is_ok());
+        let TransactionEntrypoint::SealedCommitment(foreign) = sealed(&other) else {
+            unreachable!("a sealed commitment")
+        };
+        let expected = foreign
+            .verify_signature()
+            .expect_err("another key's signature does not verify");
+        assert!(!matches!(
+            expected,
+            TransactionSignatureError::UnsupportedImplementation(_)
+        ));
+        match checks.check(&TransactionEntrypoint::SealedCommitment(foreign), 0) {
+            Err(ExecutionAttemptError::Rejected(reason)) => {
+                assert_eq!(reason, expected.to_string());
+            }
+            other => panic!("a bad commitment signature is a completed rejection: {other:?}"),
+        }
+    }
 
     #[test]
     fn lane_anchor_time_requires_original_canonical_execution_history() {

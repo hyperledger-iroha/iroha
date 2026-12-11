@@ -305,11 +305,6 @@ impl MultisigPolicy {
     pub fn members(&self) -> &[MultisigMember] {
         &self.members
     }
-    /// Look up a signer's weight in the canonical member vector.
-    pub(crate) fn member_weight(&self, signer: &PublicKey) -> Option<u16> {
-        let index = self.member_index(signer)?;
-        Some(self.members[index].weight())
-    }
     /// Index of `signer` in the canonical member vector, if it is a member.
     pub(crate) fn member_index(&self, signer: &PublicKey) -> Option<usize> {
         let key = policy_key(signer).ok()?;
@@ -798,7 +793,7 @@ mod tests {
         assert_eq!(policy.version(), MultisigPolicy::CURRENT_VERSION);
     }
     #[test]
-    fn multisig_member_weight_matches_linear_lookup_in_mixed_policy() {
+    fn multisig_member_index_matches_linear_lookup_in_mixed_policy() {
         let algorithms = [
             Algorithm::Secp256k1,
             Algorithm::Ed25519,
@@ -833,7 +828,12 @@ mod tests {
                 .iter()
                 .find(|member| member.public_key() == signer)
                 .map(MultisigMember::weight);
-            assert_eq!(policy.member_weight(signer), expected);
+            assert_eq!(
+                policy
+                    .member_index(signer)
+                    .map(|index| policy.members()[index].weight()),
+                expected
+            );
             let expected_index = policy
                 .members()
                 .iter()

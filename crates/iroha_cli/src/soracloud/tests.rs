@@ -63,6 +63,17 @@ fn prepared_inrou_authority_key_comes_from_the_bound_ed25519_witness() {
             .to_string(),
         "prepared Inrou authority must use an Ed25519 key"
     );
+    // The carried witness binds the original authority only.
+    let other = KeyPair::from_seed(vec![0x2b; 32], Algorithm::Ed25519);
+    let foreign = transaction
+        .clone()
+        .with_authority(AccountId::new(other.public_key().clone()));
+    assert_eq!(
+        prepared_inrou_authority_ed25519_key(&foreign)
+            .unwrap_err()
+            .to_string(),
+        "prepared Inrou authority witness does not bind the authority"
+    );
     let multisig = transaction.with_authority(prepared_inrou_multisig_authority(&key));
     assert_eq!(
         prepared_inrou_authority_ed25519_key(&multisig)

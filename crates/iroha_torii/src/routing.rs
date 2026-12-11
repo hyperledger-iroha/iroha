@@ -9791,6 +9791,49 @@ mod multisig_guard_tests {
         }
     }
 }
+/// Ordinary admission's checks before step S of `specs/account_id_commitment.md` section 5.3
+/// (the envelope, then steps L, W1 to W4 with the bundle checks, and A) under the committed
+/// parameters and the current time.
+///
+/// A route that builds or relays a transaction for live submission runs these right after it
+/// authenticates the request or artifact, then verifies the signature (step S), and only then
+/// applies its own restrictions (its network, time window, size, instruction shape or receipt
+/// comparisons) to the admitted transaction. So a refusal keeps the precedence ordinary
+/// admission gives it: a foreign network is `TransactionDomainMismatch`, a witness that does
+/// not bind is `AuthorityWitnessMismatch` and a denied algorithm is `AlgorithmNotPermitted`,
+/// whatever the route would refuse. Exact authenticated replay and artifact-only inspection
+/// do not call this, so they stay independent of live policy.
+///
+/// # Errors
+///
+/// [`Error::TransactionAdmissionDeferred`] without a committed crypto policy or for a local
+/// implementation deferral; otherwise [`Error::AcceptTransaction`] with Core's refusal.
+pub(crate) fn submission_pre_signature_checks(
+    state: &CoreState,
+    tx: &SignedTransaction,
+) -> Result<()> {
+    let admission = crate::TransactionAdmissionContext::committed(
+        state,
+        iroha_core::tx::AdmissionTime::capture(),
+    )
+    .ok_or_else(|| {
+        Error::TransactionAdmissionDeferred(
+            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+        )
+    })?;
+    iroha_core::tx::AcceptedTransaction::check_before_signature(
+        tx,
+        &admission.network_id,
+        admission.max_clock_drift,
+        admission.limits,
+        &admission.policy,
+        &admission.at,
+    )
+    .map_err(|error| match error.into_execution_deferred() {
+        Ok(original) => Error::TransactionAdmissionDeferred(original),
+        Err(completed) => Error::AcceptTransaction(completed),
+    })
+}
 /// Validate a transaction at Torii ingress and return the accepted form.
 pub fn accept_transaction_for_ingress(
     state: &Arc<CoreState>,
@@ -9822,31 +9865,6 @@ pub fn accept_transaction_for_ingress(
             ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
         )
     })?;
-    if let TransactionEntrypoint::External(signed) = &tx
-        && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
-    {
-        iroha_logger::warn!(
-            authority = %signed.authority(),
-            "rejecting transaction directly signed by multisig account"
-        );
-        #[cfg(feature = "telemetry")]
-        telemetry.with_metrics(|tel| {
-            tel.inc_torii_multisig_direct_sign_reject();
-            let signature_count = signed.signature_count() as u64;
-            let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = authority_class_label(signed.authority());
-            tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
-        });
-        #[cfg(feature = "telemetry")]
-        observe_route_stage_latency(
-            telemetry,
-            "transaction",
-            "verify",
-            "error",
-            verify_started.elapsed(),
-        );
-        return Err(Error::AcceptTransaction(rejection));
-    }
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = match &tx {
         TransactionEntrypoint::External(signed) => {
@@ -9880,6 +9898,37 @@ pub fn accept_transaction_for_ingress(
         crypto_policy,
     ) {
         Ok(tx) => {
+            // Direct signing by a registered multisig account is refused only once Core has
+            // admitted the transaction, and its State lookup runs only then, so Core's
+            // refusals (the envelope, the limits, witness binding and bundle presence of
+            // `specs/account_id_commitment.md` section 5.3, then the signatures) keep their
+            // order for a registered multisig authority as for any other.
+            if let TransactionEntrypoint::External(signed) = tx.entrypoint()
+                && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
+            {
+                iroha_logger::warn!(
+                    authority = %signed.authority(),
+                    "rejecting transaction directly signed by multisig account"
+                );
+                #[cfg(feature = "telemetry")]
+                telemetry.with_metrics(|tel| {
+                    tel.inc_torii_multisig_direct_sign_reject();
+                    tel.inc_torii_signature_limit_reject(
+                        signature_count,
+                        signature_limit,
+                        authority_label,
+                    );
+                });
+                #[cfg(feature = "telemetry")]
+                observe_route_stage_latency(
+                    telemetry,
+                    "transaction",
+                    "verify",
+                    "error",
+                    verify_started.elapsed(),
+                );
+                return Err(Error::AcceptTransaction(rejection));
+            }
             #[cfg(feature = "telemetry")]
             observe_route_stage_latency(
                 telemetry,
@@ -9933,21 +9982,42 @@ pub fn accept_transaction_for_ingress(
         }
     }
 }
-/// Validate an already decoded signed transaction at Torii ingress.
+/// Validate an already decoded signed transaction at Torii ingress, at an instant captured
+/// now, verifying its signature.
 pub fn accept_decoded_signed_transaction_for_ingress(
     state: &Arc<CoreState>,
     tx: DecodedVersionedSignedTransaction,
     telemetry: &MaybeTelemetry,
 ) -> Result<iroha_core::tx::AcceptedTransaction<'static>> {
-    accept_decoded_signed_transaction_for_ingress_with_precheck(state, tx, telemetry, false, None)
+    let admission = crate::TransactionAdmissionContext::committed(
+        state.as_ref(),
+        iroha_core::tx::AdmissionTime::capture(),
+    );
+    accept_decoded_signed_transaction_for_ingress_at(
+        state,
+        tx,
+        telemetry,
+        admission.as_ref(),
+        iroha_core::tx::Ed25519BatchVerdict::NotInBatch,
+    )
 }
-/// Validate an already decoded signed transaction at Torii ingress after Ed25519 precheck.
-pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
+/// Validate an already decoded signed transaction at Torii ingress under `admission` (the
+/// committed parameters and the instant of its batch, or of its own submission) with the
+/// verdict an Ed25519 batch formed under `admission` reached for it.
+///
+/// Every input of a batch is admitted here at the batch's `admission`, so its clock drift,
+/// expiry and NTS health are judged at the batch instant whatever its neighbours' signatures.
+/// A batch verdict is consumed at step S of `specs/account_id_commitment.md` section 5.3,
+/// after every earlier check has run again at that instant, so an earlier refusal keeps its
+/// precedence over a failed equation; an input the batch did not verify
+/// ([`iroha_core::tx::Ed25519BatchVerdict::NotInBatch`]) is verified at step S. `None`
+/// (no committed crypto policy) defers the input.
+pub(crate) fn accept_decoded_signed_transaction_for_ingress_at(
     state: &Arc<CoreState>,
     tx: DecodedVersionedSignedTransaction,
     telemetry: &MaybeTelemetry,
-    single_ed25519_prechecked: bool,
-    precheck_rejection: Option<AcceptTransactionFail>,
+    admission: Option<&crate::TransactionAdmissionContext>,
+    verdict: iroha_core::tx::Ed25519BatchVerdict,
 ) -> Result<iroha_core::tx::AcceptedTransaction<'static>> {
     reject_emergency_fast_transaction_ingress(state.as_ref())?;
 
@@ -9965,61 +10035,61 @@ pub fn accept_decoded_signed_transaction_for_ingress_with_precheck(
     );
     #[cfg(feature = "telemetry")]
     let verify_started = std::time::Instant::now();
-    let parameters = state.transaction_admission_parameters();
-    let max_clock_drift = parameters.sumeragi().max_clock_drift();
-    let tx_limits = parameters.transaction();
-    let crypto_policy = parameters.require_crypto_policy().map_err(|_| {
+    let admission = admission.ok_or_else(|| {
         Error::TransactionAdmissionDeferred(
             ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
         )
     })?;
-    if let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), tx.signed()) {
-        iroha_logger::warn!(
-            authority = %tx.authority(),
-            "rejecting transaction directly signed by multisig account"
-        );
-        #[cfg(feature = "telemetry")]
-        telemetry.with_metrics(|tel| {
-            tel.inc_torii_multisig_direct_sign_reject();
-            let signature_count = tx.signed().signature_count() as u64;
-            let signature_limit = tx_limits.max_signatures().get();
-            let authority_label = authority_class_label(tx.authority());
-            tel.inc_torii_signature_limit_reject(signature_count, signature_limit, authority_label);
-        });
-        #[cfg(feature = "telemetry")]
-        observe_route_stage_latency(
-            telemetry,
-            "transaction",
-            "verify",
-            "error",
-            verify_started.elapsed(),
-        );
-        return Err(Error::AcceptTransaction(rejection));
-    }
     #[cfg(feature = "telemetry")]
     let (signature_count, signature_limit, authority_label) = {
         let authority_label = authority_class_label(tx.authority());
         (
             tx.signed().signature_count() as u64,
-            tx_limits.max_signatures().get(),
+            admission.limits.max_signatures().get(),
             authority_label,
         )
     };
-    let network_id = *state.network_id_ref();
-    let accepted = if let Some(err) = precheck_rejection {
-        Err(err)
-    } else if single_ed25519_prechecked {
-        tx.into_accepted_after_single_ed25519_precheck(
-            &network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_policy,
-        )
-    } else {
-        tx.into_accepted(&network_id, max_clock_drift, tx_limits, crypto_policy)
-    };
+    let accepted = tx.into_accepted_at(
+        &admission.network_id,
+        admission.max_clock_drift,
+        admission.limits,
+        &admission.policy,
+        admission.at,
+        verdict,
+    );
     match accepted {
         Ok(tx) => {
+            // Direct signing by a registered multisig account is refused only once Core has
+            // admitted the transaction, and its State lookup runs only then, so Core's
+            // refusals (the envelope, the limits, witness binding and bundle presence of
+            // `specs/account_id_commitment.md` section 5.3, then the signatures) keep their
+            // order for a registered multisig authority as for any other.
+            if let TransactionEntrypoint::External(signed) = tx.entrypoint()
+                && let Some(rejection) = reject_direct_multisig_signing(state.as_ref(), signed)
+            {
+                iroha_logger::warn!(
+                    authority = %signed.authority(),
+                    "rejecting transaction directly signed by multisig account"
+                );
+                #[cfg(feature = "telemetry")]
+                telemetry.with_metrics(|tel| {
+                    tel.inc_torii_multisig_direct_sign_reject();
+                    tel.inc_torii_signature_limit_reject(
+                        signature_count,
+                        signature_limit,
+                        authority_label,
+                    );
+                });
+                #[cfg(feature = "telemetry")]
+                observe_route_stage_latency(
+                    telemetry,
+                    "transaction",
+                    "verify",
+                    "error",
+                    verify_started.elapsed(),
+                );
+                return Err(Error::AcceptTransaction(rejection));
+            }
             #[cfg(feature = "telemetry")]
             observe_route_stage_latency(
                 telemetry,
@@ -14623,11 +14693,15 @@ async fn submit_asset_transfer_request(
                 .map_err(|_| {
                     conversion_error("public_key_hex does not control authority".to_owned())
                 })?;
-            transaction.verify_signature().map_err(|error| {
-                conversion_error(format!(
-                    "asset transfer detached signature verification failed: {error}"
-                ))
-            })?;
+            let verify_signature = |transaction: &SignedTransaction| {
+                transaction.verify_signature().map_err(|error| {
+                    conversion_error(format!(
+                        "asset transfer detached signature verification failed: {error}"
+                    ))
+                })
+            };
+            // The transaction hash names the payload, not the signature, so nothing is
+            // reported for it until the signature verifies.
             let transaction_hash = transaction.hash();
             let payload_signing_hash_hex = hex::encode(HashOf::new(transaction.payload()).as_ref());
             let transaction_hash_hex = hex::encode(transaction_hash.as_ref());
@@ -14635,18 +14709,35 @@ async fn submit_asset_transfer_request(
             let disposition = if let Some(disposition) =
                 known_asset_transfer_submission(queue.as_ref(), state.as_ref(), transaction_hash)
             {
+                // An exact replay is reconciled without live policy, which may have
+                // expired it; only its signature is checked (artifact inspection).
+                verify_signature(&transaction)?;
                 disposition
-            } else if let Err(error) = validate_asset_transfer_time(
-                transfer.creation_time_ms,
-                transfer.transaction_ttl_ms,
-                now_ms,
-            ) {
-                known_asset_transfer_submission(
+            } else if let Err(error) =
+                // A live submission is admitted first (`specs/account_id_commitment.md`
+                // section 5.3): ordinary admission's checks before step S, then the
+                // signature, and only then the route's own time window on the admitted
+                // transaction, so the route never masks an earlier refusal (review F5).
+                submission_pre_signature_checks(state.as_ref(), &transaction)
+                    .and_then(|()| verify_signature(&transaction))
+                    .and_then(|()| {
+                        validate_asset_transfer_time(
+                            transfer.creation_time_ms,
+                            transfer.transaction_ttl_ms,
+                            now_ms,
+                        )
+                    })
+            {
+                // The payload may have become known meanwhile (a concurrent submission):
+                // reconcile it as an exact replay.
+                let disposition = known_asset_transfer_submission(
                     queue.as_ref(),
                     state.as_ref(),
                     transaction_hash,
                 )
-                .ok_or(error)?
+                .ok_or(error)?;
+                verify_signature(&transaction)?;
+                disposition
             } else {
                 match handle_transaction_with_metrics(
                     Arc::clone(&queue),
@@ -15534,20 +15625,50 @@ mod asset_transfer_request_tests {
             ASSET_TRANSFER_MAX_TTL_MS,
         );
         assert_ne!(unknown_hash, transaction_hash);
+        // Review F5: an unknown transaction is admitted before the route's own time window
+        // is applied, so ordinary admission's expiry refusal (`specs/account_id_commitment.md`
+        // section 5.3, the envelope) is the one reported, not the route's window.
         let expiry_error = submit_asset_transfer_request(
-            chain_id,
+            Arc::clone(&chain_id),
             Arc::clone(&queue),
-            state,
-            telemetry,
+            Arc::clone(&state),
+            telemetry.clone(),
             unknown_request,
             "/v1/assets/transfer",
         )
         .await
         .expect_err("expiry bypass must be restricted to the exact committed transaction hash");
-        let expiry_message = asset_transfer_conversion_message(expiry_error);
         assert!(
-            expiry_message.contains("no more than 5 minutes old"),
-            "unexpected unknown-transaction expiry error: {expiry_message}"
+            matches!(
+                &expiry_error,
+                Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })
+            ),
+            "unexpected unknown-transaction expiry error: {expiry_error:?}"
+        );
+        assert_eq!(queue.active_len(), 0);
+        // A transaction admission accepts is still held to the route's own window: created
+        // more than five minutes ago, it has not expired, and the route refuses it.
+        let (stale_request, _, _) = signed_fixture_request(
+            &unknown_keypair,
+            &state,
+            &queue,
+            now_ms.saturating_sub(ASSET_TRANSFER_MAX_CREATION_AGE_MS + 1_000),
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let window_error = submit_asset_transfer_request(
+            chain_id,
+            Arc::clone(&queue),
+            state,
+            telemetry,
+            stale_request,
+            "/v1/assets/transfer",
+        )
+        .await
+        .expect_err("the route's creation-age window applies to an admitted transaction");
+        let window_message = asset_transfer_conversion_message(window_error);
+        assert!(
+            window_message.contains("no more than 5 minutes old"),
+            "unexpected route window error: {window_message}"
         );
         assert_eq!(queue.active_len(), 0);
     }
@@ -15713,6 +15834,8 @@ pub fn prepare_contract_call_request(
             .clone()
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| conversion_error("public_key_hex does not match authority".to_owned()))?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state, &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "contract call detached signature verification failed: {err}"
@@ -25596,6 +25719,8 @@ pub async fn handle_post_contract_call_multisig_propose(
             .map_err(|_| {
                 conversion_error("public_key_hex does not match signer_account_id".to_owned())
             })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call propose detached signature verification failed: {err}"
@@ -25776,6 +25901,8 @@ pub async fn handle_post_contract_call_multisig_approve(
             .map_err(|_| {
                 conversion_error("public_key_hex does not match signer_account_id".to_owned())
             })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig contract-call approve detached signature verification failed: {err}"
@@ -25886,6 +26013,8 @@ pub async fn handle_post_multisig_cancel(
             .map_err(|_| {
                 conversion_error("public_key_hex does not match signer_account_id".to_owned())
             })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig cancel detached signature verification failed: {err}"
@@ -26068,6 +26197,8 @@ pub async fn handle_post_multisig_propose(
             .map_err(|_| {
                 conversion_error("public_key_hex does not match signer_account_id".to_owned())
             })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig propose detached signature verification failed: {err}"
@@ -26201,6 +26332,8 @@ pub async fn handle_post_multisig_approve(
             .map_err(|_| {
                 conversion_error("public_key_hex does not match signer_account_id".to_owned())
             })?;
+        // Ordinary admission's checks before step S come first (review F6).
+        submission_pre_signature_checks(state.as_ref(), &tx)?;
         tx.verify_signature().map_err(|err| {
             conversion_error(format!(
                 "multisig approve detached signature verification failed: {err}"
@@ -26640,6 +26773,8 @@ instruction: iroha_data_model::isi::InstructionBox,
                 .map_err(|_| {
                     conversion_error("public_key_hex does not match signer_account_id".to_owned())
                 })?;
+            // Ordinary admission's checks before step S come first (review F6).
+            submission_pre_signature_checks(state.as_ref(), &transaction)?;
             transaction.verify_signature().map_err(|error| {
                 conversion_error(format!(
                     "{action} detached signature verification failed: {error}"
@@ -30304,6 +30439,9 @@ pub async fn handle_post_sorafs_register_manifest(
     telemetry: MaybeTelemetry,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let register = validate_sorafs_pin_register_transaction(state.network_id_ref(), &transaction)?;
     let manifest_constraints =
         manifest_pin_policy_constraints_from_config(&state.gov.sorafs_pin_policy);
@@ -30455,6 +30593,9 @@ pub async fn handle_post_sorafs_register_capacity_declaration(
     sorafs_limits: Arc<SorafsQuotaEnforcer>,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let declaration =
         validate_sorafs_capacity_declaration_transaction(state.network_id_ref(), &transaction)?;
     ensure_sorafs_quota_authority_registered(state.as_ref(), &transaction)?;
@@ -30489,6 +30630,9 @@ pub async fn handle_post_sorafs_record_capacity_telemetry(
     sorafs_limits: Arc<SorafsQuotaEnforcer>,
     transaction: SignedTransaction,
 ) -> Result<impl IntoResponse> {
+    // Live admission first (review F5): ordinary admission's checks before step S, then
+    // the route validator's signature check and its own restrictions, the network included.
+    submission_pre_signature_checks(state.as_ref(), &transaction)?;
     let submit =
         validate_sorafs_capacity_telemetry_transaction(state.network_id_ref(), &transaction)?;
     ensure_sorafs_quota_authority_registered(state.as_ref(), &transaction)?;
@@ -31580,7 +31724,10 @@ mod sorafs_pin_tests {
             let _guard = norito::core::DecodeFlagsGuard::enter(0);
             norito::to_bytes(&manifest).expect("noncanonical manifest fixture encoding")
         };
-        let (queue, state, telemetry) = handler_context(|_| {});
+        let (queue, state, telemetry) = handler_context(|state| {
+            // Route validation runs after ordinary admission's checks before step S.
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
+        });
         let transaction = transaction_from_instructions(
             *state.network_id_ref(),
             [dm::InstructionBox::from(
@@ -31605,7 +31752,10 @@ mod sorafs_pin_tests {
     #[tokio::test]
     #[cfg(feature = "app_api")]
     async fn register_manifest_handler_rejects_empty_manifest_payload_before_decode() {
-        let (queue, state, telemetry) = handler_context(|_| {});
+        let (queue, state, telemetry) = handler_context(|state| {
+            // Route validation runs after ordinary admission's checks before step S.
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
+        });
         let transaction = transaction_from_instructions(
             *state.network_id_ref(),
             [dm::InstructionBox::from(
@@ -31632,6 +31782,7 @@ mod sorafs_pin_tests {
         let mut manifest = default_manifest();
         manifest.governance.council_signatures.clear();
         let (queue, state, telemetry) = handler_context(|state| {
+            crate::test_utils::author_ready_fixture_crypto_policy(&mut state.world);
             state.gov.sorafs_pin_policy.require_council_signatures = true;
         });
         let transaction = transaction_from_manifest(*state.network_id_ref(), &manifest);
@@ -31774,15 +31925,17 @@ mod sorafs_pin_tests {
             "sorafs_pin_transaction_network_mismatch"
         );
         let other_key = checked_pin_keypair(0x79, "tampered pin authority");
-        let tampered =
-            transaction.with_authority(dm::AccountId::new(other_key.public_key().clone()));
-        assert_eq!(
-            app_validation_error(
-                validate_sorafs_pin_register_transaction(&network_id, &tampered)
-                    .expect_err("invalid signature must fail")
-            )
-            .0,
-            "sorafs_pin_transaction_signature_invalid"
+        // Another key's witness with that key's valid signature over the final payload:
+        // verification refuses it at the witness binding (W4), whatever the signature.
+        let tampered = crate::forged_witness_transaction_for_test(&transaction, &other_key);
+        let (code, message) = app_validation_error(
+            validate_sorafs_pin_register_transaction(&network_id, &tampered)
+                .expect_err("invalid signature must fail"),
+        );
+        assert_eq!(code, "sorafs_pin_transaction_signature_invalid");
+        assert!(
+            message.contains("transaction authority witness does not match the authority"),
+            "{message}"
         );
     }
     routing_test! { async register_manifest_accepts_alias_binding
@@ -32538,6 +32691,70 @@ mod sorafs_capacity_tests {
             .is_err(),
             "the queue must reject replay of the same signed transaction"
         );
+    }
+    routing_test! { async capacity_telemetry_route_admits_before_its_own_checks
+        // Review F5/F6: the route runs ordinary admission's checks before step S ahead of
+        // its validator (network, signature, instruction shape). The forgery input (another
+        // key's witness with that key's valid signature over the final payload) is refused
+        // at W4 with Core's code, not the route's signature code, and a foreign network is
+        // refused by admission's envelope check, not by the route's network code. Nothing is
+        // queued.
+        let key_pair = checked_capacity_keypair(0x98, "derive capacity witness fixture key");
+        let other = checked_capacity_keypair(0x99, "derive capacity substitute authority key");
+        let (mut state, queue, telemetry) = test_state_components([
+            dm::AccountId::new(key_pair.public_key().clone()),
+            dm::AccountId::new(other.public_key().clone()),
+        ]);
+        crate::test_utils::author_ready_fixture_crypto_policy(
+            &mut Arc::get_mut(&mut state)
+                .expect("unshared capacity witness fixture")
+                .world,
+        );
+        let forged = crate::forged_witness_transaction_for_test(
+            &signed_capacity_telemetry_transaction(
+                *state.network_id_ref(),
+                &other,
+                sample_capacity_telemetry_record(),
+            ),
+            &key_pair,
+        );
+        let foreign_network = signed_capacity_telemetry_transaction(
+            test_network_id(0x66),
+            &other,
+            sample_capacity_telemetry_record(),
+        );
+        let cases = [("forged witness", forged), ("foreign network", foreign_network)];
+        for (case, transaction) in cases {
+            let error = handle_post_sorafs_record_capacity_telemetry(
+                Arc::clone(&queue),
+                Arc::clone(&state),
+                telemetry.clone(),
+                Arc::new(SorafsQuotaEnforcer::unlimited()),
+                transaction,
+            )
+            .await
+            .err()
+            .expect("admission refuses the input");
+            match (case, error) {
+                (
+                    "forged witness",
+                    crate::Error::AcceptTransaction(
+                        iroha_core::tx::AcceptTransactionFail::SignatureVerification(failure),
+                    ),
+                ) => assert_eq!(
+                    failure.code(),
+                    iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+                ),
+                (
+                    "foreign network",
+                    crate::Error::AcceptTransaction(
+                        iroha_core::tx::AcceptTransactionFail::TransactionDomainMismatch(_),
+                    ),
+                ) => {}
+                (case, other) => panic!("{case}: expected admission's refusal, got {other:?}"),
+            }
+        }
+        assert!(queue.all_transactions(&state.view()).next().is_none());
     }
     routing_test! { sync capacity_telemetry_rejects_invalid_accounting_and_replay_nonce
         let network_id = test_network_id(0x65);
@@ -50203,6 +50420,8 @@ fn canonical_prepared_transaction_wire(
     Ok((transaction_hash_hex, hex::encode(wire), wire_sha256))
 }
 
+/// Decode the exact prepared artifact the envelope's hashes name, checking only its identity;
+/// [`authenticate_prepared_transaction_for_submission`] checks it before a live submission.
 fn decode_canonical_prepared_transaction(
     transaction_hash_hex: &str,
     wire_hex: &str,
@@ -50246,12 +50465,28 @@ fn decode_canonical_prepared_transaction(
             "prepared transaction wire, hash, or canonical re-encoding changed identity",
         ));
     }
+    Ok(transaction)
+}
+
+/// The live admission of a decoded prepared transaction: ordinary admission's checks before
+/// step S of `specs/account_id_commitment.md` section 5.3, then its signature (review F6).
+///
+/// A prepared route runs it once its server-signed envelope is authenticated and a known
+/// exact hash has been reconciled, and before its own restrictions (the binding deadline,
+/// the prepared work and the receipt comparisons), so those never mask an admission refusal
+/// (review F5). Decoding establishes only the exact artifact the envelope binds, so a replay
+/// of a known exact hash returns its recorded outcome without live policy; the transaction
+/// with that hash was authenticated when it was first admitted.
+fn authenticate_prepared_transaction_for_submission(
+    state: &CoreState,
+    transaction: &SignedTransaction,
+) -> Result<()> {
+    submission_pre_signature_checks(state, transaction)?;
     transaction.verify_signature().map_err(|error| {
         prepared_transaction_invalid(format!(
             "prepared transaction signature is invalid: {error}"
         ))
-    })?;
-    Ok(transaction)
+    })
 }
 
 #[cfg(all(test, feature = "app_api"))]
@@ -50294,6 +50529,197 @@ routing_test! { sync prepared_transaction_wire_validation_is_canonical_and_hash_
         &wire_sha256,
     )
     .is_err());
+}
+
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { sync prepared_submission_runs_admission_checks_before_the_signature
+    // Review F6: a prepared transaction's live submission refuses a foreign witness at W4
+    // before its signature is verified, and refuses a signature by another key over the
+    // same payload as the prepared route's signature failure.
+    let signer = checked_routing_fixture_keypair(
+        0xb8,
+        Algorithm::Ed25519,
+        "derive prepared submission signer",
+    );
+    let other = checked_routing_fixture_keypair(
+        0xb9,
+        Algorithm::Ed25519,
+        "derive prepared submission substitute key",
+    );
+    let authority = AccountId::new(signer.public_key().clone());
+    let mut world = iroha_core::state::World::with(
+        [],
+        [iroha_data_model::account::Account::new(authority.clone()).build(&authority)],
+        [],
+    );
+    crate::test_utils::bind_fixture_root(
+        &mut world,
+        iroha_data_model::block::consensus::SumeragiRootScope::Global,
+    );
+    crate::test_utils::author_ready_fixture_crypto_policy(&mut world);
+    let state = iroha_core::state::State::new_for_testing(
+        world,
+        iroha_core::kura::Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    let honest = TransactionBuilder::new(
+        *state.network_id_ref(),
+        authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "prepared submission".to_owned())])
+    .sign(signer.private_key());
+    authenticate_prepared_transaction_for_submission(&state, &honest)
+        .expect("the honest prepared transaction is admitted");
+    let mut resigned = honest.clone();
+    resigned.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(other.private_key(), resigned.payload()),
+    ));
+    assert!(matches!(
+        authenticate_prepared_transaction_for_submission(&state, &resigned),
+        Err(Error::AppQueryValidation { code: "prepared_transaction_invalid", .. })
+    ));
+    // The forgery input: `other`'s witness with `other`'s valid signature over the final
+    // payload. It is refused at the binding (W4), not as the route's signature failure.
+    let substituted = crate::forged_witness_transaction_for_test(&honest, &other);
+    match authenticate_prepared_transaction_for_submission(&state, &substituted) {
+        Err(Error::AcceptTransaction(iroha_core::tx::AcceptTransactionFail::SignatureVerification(
+            failure,
+        ))) => assert_eq!(
+            failure.code(),
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+        ),
+        other => panic!("expected the witness mismatch, got {other:?}"),
+    }
+}
+
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { async faucet_prepared_submission_is_admitted_before_its_own_checks
+    // Review F5: once the server-signed envelope is authenticated and no outcome is known
+    // for its exact hash, the transaction is admitted before the route's own checks (the
+    // binding deadline, the claim's work and the receipt comparisons). Here the envelope
+    // authenticates the forgery input (another key's witness with that key's valid
+    // signature over the final payload) for a claim whose work the route would refuse:
+    // admission's witness refusal (W4) is the one reported, and nothing is queued.
+    use crate::tests_runtime_handlers::checked_torii_test_ed25519_keypair;
+    let faucet_key = checked_torii_test_ed25519_keypair(0x63, "prepared faucet signer");
+    let attacker = checked_torii_test_ed25519_keypair(0x64, "prepared faucet witness attacker");
+    let faucet_authority = AccountId::new(faucet_key.public_key().clone());
+    let claimant = AccountId::new(
+        checked_torii_test_ed25519_keypair(0x65, "prepared faucet claimant")
+            .public_key()
+            .clone(),
+    );
+    let definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+        DomainId::try_new("wonderland", "universal").expect("domain id"),
+        Name::from_str("xor").expect("asset name"),
+    );
+    let amount = iroha_primitives::numeric::Quantity::from(5_u32);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+        crate::tests_runtime_handlers::world_with_account(&faucet_authority),
+    );
+    Arc::get_mut(&mut app)
+        .expect("unique prepared faucet app")
+        .account_faucet = Some(iroha_config::parameters::actual::ToriiFaucet {
+        authority: faucet_authority.clone(),
+        private_key_file: "/runtime-only/prepared-faucet.key".into(),
+        signer: faucet_key.clone(),
+        asset_definition_id: definition_id.to_string(),
+        amount: amount.clone(),
+        pow_difficulty_bits: std::num::NonZeroU8::new(1).expect("nonzero"),
+        pow_scrypt_log_n: 1,
+        pow_scrypt_r: 1,
+        pow_scrypt_p: 1,
+        pow_max_anchor_age_blocks: std::num::NonZeroU64::new(1).expect("nonzero"),
+        pow_adaptive_lookback_blocks: 1,
+        pow_adaptive_claims_per_extra_bit: 1,
+        pow_adaptive_max_extra_bits: 1,
+        pow_beacon_seed_enabled: false,
+    });
+    let claim = AccountFaucetRequestDto {
+        account_id: claimant.to_string(),
+        pow_anchor_height: 42,
+        pow_nonce_hex: "0001020304050607".to_owned(),
+    };
+    let semantic_hash_hex = hex::encode(faucet_claim_hash(&claim).as_ref());
+    let binding = PreparedOperationBindingV1 {
+        schema: PreparedOperationBindingV1::SCHEMA.to_owned(),
+        semantic_hash_hex: semantic_hash_hex.clone(),
+        kind: AccountFaucetPreparedTransactionDto::OPERATION.to_owned(),
+        request_id: "63".repeat(32),
+        execution_expires_at_unix_ms: 4_102_444_800_000,
+    };
+    let metadata = prepared_transaction_metadata(
+        &binding,
+        AccountFaucetPreparedTransactionDto::OPERATION,
+        &semantic_hash_hex,
+    )
+    .expect("prepared faucet metadata");
+    let honest = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        faucet_authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_metadata(metadata)
+    .with_instructions([iroha_data_model::isi::Log::new(
+        iroha_data_model::Level::INFO,
+        "prepared faucet forgery".to_owned(),
+    )])
+    .sign(faucet_key.private_key());
+    let forged = crate::forged_witness_transaction_for_test(&honest, &attacker);
+    let (transaction_hash_hex, signed_transaction_wire_hex, signed_transaction_wire_sha256) =
+        canonical_prepared_transaction_wire(&forged).expect("canonical faucet wire");
+    let payload = AccountFaucetPreparedSignaturePayloadV1 {
+        schema: AccountFaucetPreparedTransactionDto::SCHEMA.to_owned(),
+        binding,
+        operation: AccountFaucetPreparedTransactionDto::OPERATION.to_owned(),
+        claim,
+        semantic_hash_hex,
+        account_id: claimant.to_string(),
+        asset_definition_id: definition_id.to_string(),
+        asset_id: iroha_data_model::asset::AssetId::new(definition_id, claimant).to_string(),
+        amount,
+        transaction_hash_hex,
+        signed_transaction_wire_hex,
+        signed_transaction_wire_sha256,
+        fee_payment: forged.payload().fee_payment.clone(),
+    };
+    let server_signature = sign_prepared_transaction_payload(&payload, faucet_key.private_key())
+        .expect("sign prepared faucet envelope");
+    let prepared = AccountFaucetPreparedTransactionDto {
+        schema: payload.schema,
+        binding: payload.binding,
+        operation: payload.operation,
+        claim: payload.claim,
+        semantic_hash_hex: payload.semantic_hash_hex,
+        account_id: payload.account_id,
+        asset_definition_id: payload.asset_definition_id,
+        asset_id: payload.asset_id,
+        amount: payload.amount,
+        transaction_hash_hex: payload.transaction_hash_hex,
+        signed_transaction_wire_hex: payload.signed_transaction_wire_hex,
+        signed_transaction_wire_sha256: payload.signed_transaction_wire_sha256,
+        fee_payment: payload.fee_payment,
+        server_signature,
+    };
+    let error = handle_v1_accounts_faucet_submit_prepared(
+        app.clone(),
+        crate::JsonOnly(prepared),
+        app.telemetry.clone(),
+    )
+    .await
+    .err()
+    .expect("the forged witness is refused");
+    match error {
+        Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(failure)) => {
+            assert_eq!(
+                failure.code(),
+                iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+            )
+        }
+        other => panic!("expected admission's witness refusal, got {other:?}"),
+    }
+    assert_eq!(app.queue.active_len(), 0);
 }
 
 #[cfg(all(test, feature = "app_api"))]
@@ -52348,6 +52774,10 @@ pub async fn handle_v1_accounts_onboard_submit_prepared(
         ));
     }
 
+    // Live admission of the authenticated exact transaction precedes this route's own
+    // restrictions (its binding deadline, the work it prepared and the receipt comparisons
+    // below; review F5).
+    authenticate_prepared_transaction_for_submission(app.state.as_ref(), &transaction)?;
     validate_prepared_mutation_binding(
         &prepared.binding,
         AccountOnboardingPreparedTransactionDto::OPERATION,
@@ -52770,6 +53200,10 @@ pub async fn handle_v1_accounts_faucet_submit_prepared(
         ));
     }
 
+    // Live admission of the authenticated exact transaction precedes this route's own
+    // restrictions (its binding deadline, the claim's work and the comparisons below;
+    // review F5).
+    authenticate_prepared_transaction_for_submission(app.state.as_ref(), &transaction)?;
     validate_prepared_mutation_binding(
         &prepared.binding,
         AccountFaucetPreparedTransactionDto::OPERATION,

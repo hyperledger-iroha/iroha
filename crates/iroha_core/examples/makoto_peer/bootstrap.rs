@@ -194,7 +194,9 @@ mod tests {
             .external_transactions()
             .next()
             .ok_or("empty test genesis")?
-            .authority_witness()
+            .bound_authority_witness()
+            .map_err(|_| "test genesis witness does not bind its authority")?
+            .view()
             .single_public_key()
             .map_err(|_| "missing test genesis key")?;
         let mut config = actual::Genesis {

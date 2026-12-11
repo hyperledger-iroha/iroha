@@ -231,10 +231,13 @@ pub fn validate_prepared_genesis_bundle(
             return Err(not_single_key());
         }
         Err(_) => {
-            let embedded_signer = first
-                .authority_witness()
-                .single_public_key()
-                .map_err(|_| not_single_key())?;
+            // The carried witness names the signer only once it is bound to
+            // the authority (section 5.3, W1 to W4).
+            let witness = first
+                .bound_authority_witness()
+                .map_err(|error| eyre!("signed genesis authority witness is refused: {error}"))?
+                .view();
+            let embedded_signer = witness.single_public_key().map_err(|_| not_single_key())?;
             return Err(eyre!(
                 "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
             ));

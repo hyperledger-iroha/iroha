@@ -76,6 +76,32 @@ async fn assert_unsupported_current_admission(response: Response) {
     assert_eq!(envelope.code, "unsupported_transaction_admission");
 }
 
+/// The status, reject code and error envelope message of a refused current admission.
+#[cfg(feature = "connect")]
+async fn current_admission_refusal(response: Response) -> (StatusCode, Option<String>, String) {
+    let status = response.status();
+    let code = torii_response_header(&response, "x-iroha-reject-code").map(str::to_owned);
+    let is_json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let envelope: iroha_torii_shared::ErrorEnvelope = if is_json {
+        norito::json::from_slice(&bytes).unwrap()
+    } else {
+        norito::decode_from_bytes(&bytes).unwrap()
+    };
+    assert_eq!(
+        Some(&envelope.code),
+        code.as_ref(),
+        "the header names the envelope code"
+    );
+    (status, code, envelope.message)
+}
+
 #[cfg(feature = "connect")]
 #[tokio::test]
 async fn current_http_admission_retains_exact_canonical_input_in_local_custody() {
@@ -104,6 +130,291 @@ async fn current_http_admission_retains_exact_canonical_input_in_local_custody()
                 .has_committed_entrypoint(transaction.hash_as_entrypoint())
         );
     }
+}
+
+#[cfg(feature = "connect")]
+#[tokio::test]
+async fn current_http_admission_refuses_a_forged_witness_before_local_custody() {
+    // Every transaction route (single, entrypoint, batch with its Ed25519 batch
+    // precheck) refuses the forgery input at the witness binding (section 5.3, W4),
+    // although its signature verifies under the carried key, and leaves every custody
+    // this harness can observe untouched (review round 3B, F2): the queue and its pending
+    // wire, the batch precheck's Ed25519 evidence writer, the pipeline status cache and the
+    // proxy forwarder. Torii hands nothing to gossip itself: gossip takes its inputs from
+    // the queue, which stays empty; no gossiper runs in this harness.
+    for endpoint in [
+        route_catalog::pipeline::TRANSACTION.path(),
+        route_catalog::pipeline::TRANSACTION_ENTRYPOINT.path(),
+        route_catalog::pipeline::TRANSACTIONS_BATCH.path(),
+    ] {
+        let (app, key, _, _) = lifecycle_ordinary_fixture(true);
+        let victim = lifecycle_ordinary_transaction(
+            &app,
+            &key,
+            vec![Log::new(Level::INFO, "forged witness".to_owned()).into()],
+        );
+        let attacker =
+            checked_torii_test_ed25519_keypair(0xD6, "current admission forged witness attacker");
+        let forged = crate::forged_witness_transaction_for_test(&victim, &attacker);
+        let proxy_sequence = app
+            .torii_proxy_sequence
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let response = current_admission_http(app.clone(), &forged, endpoint).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+        assert_eq!(
+            torii_response_header(&response, "x-iroha-reject-code"),
+            Some(iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()),
+            "{endpoint}"
+        );
+        assert_eq!(app.queue.active_len(), 0, "{endpoint}");
+        assert!(lifecycle_pending_wire(&app).is_empty(), "{endpoint}");
+        assert!(
+            !crate::ed25519_evidence_issued_for_test(&app.state, &forged),
+            "{endpoint}: no evidence for the forged signature"
+        );
+        // The status cache is keyed by the payload hash, which the forgery shares with
+        // the victim: neither may gain an entry.
+        assert_eq!(forged.hash(), victim.hash());
+        assert!(
+            app.pipeline_status_cache.lookup(&forged.hash()).is_none(),
+            "{endpoint}: no pipeline status"
+        );
+        assert_eq!(
+            app.torii_proxy_sequence
+                .load(std::sync::atomic::Ordering::Relaxed),
+            proxy_sequence,
+            "{endpoint}: no proxy request was created"
+        );
+        assert!(
+            app.torii_proxy_pending.lock().is_empty(),
+            "{endpoint}: no proxy request is pending"
+        );
+    }
+    // Control: the honest victim through the batch route is queued, and the precheck's
+    // writer issues evidence for its signature, so the evidence observation above can see
+    // an issued record.
+    let (app, key, _, _) = lifecycle_ordinary_fixture(true);
+    let victim = lifecycle_ordinary_transaction(
+        &app,
+        &key,
+        vec![Log::new(Level::INFO, "forged witness".to_owned()).into()],
+    );
+    let response = current_admission_http(
+        app.clone(),
+        &victim,
+        route_catalog::pipeline::TRANSACTIONS_BATCH.path(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(app.queue.active_len(), 1);
+    assert!(crate::ed25519_evidence_issued_for_test(&app.state, &victim));
+}
+
+#[cfg(feature = "connect")]
+#[tokio::test]
+async fn current_http_admission_gives_single_and_batch_inputs_the_same_first_refusal() {
+    // Review F4/F5 and section D: an earlier refusal keeps its precedence over a bad
+    // signature on the single route and in a batch (whose Ed25519 precheck would
+    // otherwise refuse the signature first), and a registered multisig authority
+    // without its bundle is refused at W2b, not by the direct-signing guard. Each refusal
+    // is pinned by its code and its detail.
+    async fn refusal(
+        app: &SharedAppState,
+        transaction: &SignedTransaction,
+        endpoint: &str,
+    ) -> (StatusCode, Option<String>, String) {
+        current_admission_refusal(current_admission_http(app.clone(), transaction, endpoint).await)
+            .await
+    }
+    let (app, key, _, _) = lifecycle_ordinary_fixture(true);
+    let builder = || {
+        TransactionBuilder::new(
+            *app.state.network_id_ref(),
+            AccountId::new(key.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "first refusal".to_owned())])
+    };
+    // A well-formed signature over another payload: the Ed25519 batch refuses it.
+    let other_signature = builder()
+        .with_instructions([Log::new(Level::INFO, "another payload".to_owned())])
+        .sign(key.private_key())
+        .signature()
+        .clone();
+    let mut expired_builder = builder();
+    expired_builder.set_creation_time(Duration::from_millis(1));
+    expired_builder.set_ttl(Duration::from_secs(1));
+    let mut expired = expired_builder.sign(key.private_key());
+    expired.set_signature(other_signature);
+    // A retired fee metadata key makes the fee intent invalid; signing forms that
+    // validate the payload refuse it, so the transaction carries a signature over other
+    // bytes, which the Ed25519 batch would refuse.
+    let mut legacy_fee = iroha_model_base::metadata::Metadata::default();
+    legacy_fee.insert(
+        "fee_sponsor".parse().expect("metadata key"),
+        Json::new("legacy".to_owned()),
+    );
+    let invalid_fee = builder()
+        .with_metadata(legacy_fee)
+        .try_build_with_signature(
+            Signature::try_new(key.private_key(), b"other bytes").expect("fixture signature"),
+            key.public_key(),
+        )
+        .expect("the key controls the authority");
+    // The expiry detail ends with the admission instant, which differs per request.
+    let expired_detail = "failed to accept transaction: Transaction expired at `1001` ms since Unix epoch \
+         (current time `";
+    let invalid_fee_detail = "failed to accept transaction: invalid fee payment intent: \
+         legacy transaction metadata key `fee_sponsor` is not supported";
+    for (case, transaction, code, detail, exact) in [
+        (
+            "expired",
+            &expired,
+            "transaction_rejected",
+            expired_detail,
+            false,
+        ),
+        (
+            "invalid fee",
+            &invalid_fee,
+            iroha_core::tx::SignatureRejectionCode::MalformedSignature.as_str(),
+            invalid_fee_detail,
+            true,
+        ),
+    ] {
+        for endpoint in [
+            route_catalog::pipeline::TRANSACTION.path(),
+            route_catalog::pipeline::TRANSACTIONS_BATCH.path(),
+        ] {
+            let (status, reject_code, message) = refusal(&app, transaction, endpoint).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case} {endpoint}");
+            assert_eq!(reject_code.as_deref(), Some(code), "{case} {endpoint}");
+            if exact {
+                assert_eq!(message, detail, "{case} {endpoint}");
+            } else {
+                assert!(message.starts_with(detail), "{case} {endpoint}: {message}");
+            }
+            assert_eq!(app.queue.active_len(), 0, "{case} {endpoint}");
+        }
+    }
+
+    let member = checked_torii_test_ed25519_keypair(0xD7, "first refusal multisig member");
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(member.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    let app = native_ingress_app_with_world_for_test(World::with(
+        [],
+        [Account::new(multisig.clone()).build(&multisig)],
+        [],
+    ));
+    let bundled = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        multisig,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "direct multisig".to_owned())])
+    .sign_multisig_with_policy(&policy, [member.private_key()]);
+    let mut fields = norito::json::to_value(&bundled).expect("signed transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert("multisig_signatures".to_owned(), norito::json::Value::Null);
+    let unbundled: SignedTransaction =
+        norito::json::from_value(fields).expect("a multisig envelope without a bundle decodes");
+    for endpoint in [
+        route_catalog::pipeline::TRANSACTION.path(),
+        route_catalog::pipeline::TRANSACTIONS_BATCH.path(),
+    ] {
+        assert_eq!(
+            refusal(&app, &unbundled, endpoint).await,
+            (
+                StatusCode::BAD_REQUEST,
+                Some(
+                    iroha_core::tx::SignatureRejectionCode::MissingSignatures
+                        .as_str()
+                        .to_owned()
+                ),
+                "failed to accept transaction: missing multisig signatures for multisig authority"
+                    .to_owned(),
+            ),
+            "{endpoint}"
+        );
+        assert_eq!(app.queue.active_len(), 0, "{endpoint}");
+    }
+}
+
+#[cfg(feature = "connect")]
+#[tokio::test]
+async fn current_http_admission_returns_the_witness_diagnostic_under_one_code() {
+    // Review F6 (`specs/account_id_commitment.md` section 4): a witness that breaks its
+    // structure (section 5.3, step W3) is refused under one fixed code on every route, and
+    // the submitter gets the diagnostic, which tells two malformed witnesses apart.
+    let (app, key, _, _) = lifecycle_ordinary_fixture(true);
+    let transaction = lifecycle_ordinary_transaction(
+        &app,
+        &key,
+        vec![Log::new(Level::INFO, "malformed witness".to_owned()).into()],
+    );
+    // The transaction with its witness key replaced by a known algorithm's key of the wrong
+    // length: decoding checks no key structure (section 5.2), so it decodes, and step W3
+    // refuses it before the binding (W4) and the signature are looked at.
+    let malformed = |literal: &str| -> SignedTransaction {
+        let content = norito::json::to_string(&transaction).expect("signed transaction JSON");
+        let old_key = norito::json::to_string(key.public_key()).expect("witness key JSON");
+        assert_eq!(
+            content.matches(&old_key).count(),
+            1,
+            "one witness key literal"
+        );
+        let new_key = norito::json::to_string(literal).expect("malformed key JSON");
+        norito::json::from_str(&content.replace(&old_key, &new_key))
+            .expect("decoding reads the key's algorithm and bytes only")
+    };
+    let mut details = Vec::new();
+    for (literal, algorithm) in [("ed0101AA", "ed25519"), ("e70101AA", "secp256k1")] {
+        let candidate = malformed(literal);
+        assert!(matches!(
+            candidate.bound_authority_witness(),
+            Err(iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_))
+        ));
+        let mut route_details = Vec::new();
+        for endpoint in [
+            route_catalog::pipeline::TRANSACTION.path(),
+            route_catalog::pipeline::TRANSACTION_ENTRYPOINT.path(),
+            route_catalog::pipeline::TRANSACTIONS_BATCH.path(),
+        ] {
+            let (status, code, message) = current_admission_refusal(
+                current_admission_http(app.clone(), &candidate, endpoint).await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{literal} {endpoint}");
+            assert_eq!(
+                code.as_deref(),
+                Some(iroha_core::tx::SignatureRejectionCode::MalformedSignature.as_str()),
+                "{literal} {endpoint}"
+            );
+            assert!(
+                message.starts_with(
+                    "failed to accept transaction: malformed transaction authority witness: "
+                ) && message.contains(algorithm),
+                "{literal} {endpoint}: {message}"
+            );
+            assert_eq!(app.queue.active_len(), 0, "{literal} {endpoint}");
+            route_details.push(message);
+        }
+        route_details.dedup();
+        assert_eq!(route_details.len(), 1, "every route returns one diagnostic");
+        details.extend(route_details);
+    }
+    assert_ne!(
+        details[0], details[1],
+        "the diagnostic tells the witnesses apart"
+    );
 }
 
 #[cfg(feature = "connect")]
@@ -420,7 +731,9 @@ fn anonymous_ballot_refusals_expose_only_allowlisted_stable_codes() {
 mod committed_crypto_policy_admission {
     use super::*;
     use crate::routing::MaybeTelemetry;
-    use iroha_core::tx::{DecodedVersionedSignedTransaction, SignatureRejectionCode};
+    use iroha_core::tx::{
+        DecodedVersionedSignedTransaction, Ed25519BatchVerdict, SignatureRejectionCode,
+    };
     use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
     use iroha_version::codec::EncodeVersioned as _;
 
@@ -453,6 +766,62 @@ mod committed_crypto_policy_admission {
         (state, transaction)
     }
 
+    fn decode(candidate: &SignedTransaction) -> DecodedVersionedSignedTransaction {
+        DecodedVersionedSignedTransaction::decode_versioned(&candidate.encode_versioned()).unwrap()
+    }
+
+    /// The committed admission context of `state` now; the fixture commits a crypto policy.
+    fn committed_admission(state: &IrohaState) -> crate::TransactionAdmissionContext {
+        crate::TransactionAdmissionContext::committed(
+            state,
+            iroha_core::tx::AdmissionTime::capture(),
+        )
+        .expect("the fixture commits a crypto policy")
+    }
+
+    /// One Ed25519 batch over `candidates` under `admission`: each input's decoded form with
+    /// the verdict Core's batch reached for it.
+    fn batch(
+        state: &Arc<IrohaState>,
+        candidates: &[&SignedTransaction],
+        admission: &crate::TransactionAdmissionContext,
+    ) -> Vec<(DecodedVersionedSignedTransaction, Ed25519BatchVerdict)> {
+        let decoded: Vec<_> = candidates
+            .iter()
+            .map(|candidate| decode(candidate))
+            .collect();
+        let verdicts =
+            precheck_transaction_batch_ed25519(&decoded, 8, Some(admission), Some(state));
+        decoded.into_iter().zip(verdicts).collect()
+    }
+
+    /// Admit one input of a batch formed under `admission` with `verdict`.
+    fn admit(
+        state: &Arc<IrohaState>,
+        decoded: DecodedVersionedSignedTransaction,
+        admission: &crate::TransactionAdmissionContext,
+        verdict: Ed25519BatchVerdict,
+    ) -> Result<AcceptedTransaction<'static>, Error> {
+        routing::accept_decoded_signed_transaction_for_ingress_at(
+            state,
+            decoded,
+            &MaybeTelemetry::disabled(),
+            Some(admission),
+            verdict,
+        )
+    }
+
+    fn signature_code(
+        outcome: Result<AcceptedTransaction<'static>, Error>,
+    ) -> SignatureRejectionCode {
+        match outcome.expect_err("the input is refused") {
+            Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(failure)) => {
+                failure.code()
+            }
+            other => panic!("expected a signature verdict, got {other:?}"),
+        }
+    }
+
     fn ingress(
         state: &Arc<IrohaState>,
         transaction: &SignedTransaction,
@@ -462,24 +831,35 @@ mod committed_crypto_policy_admission {
         if mode == 0 {
             return routing::accept_transaction_for_ingress(state, transaction.clone(), &telemetry);
         }
-        let decoded =
-            DecodedVersionedSignedTransaction::decode_versioned(&transaction.encode_versioned())
-                .unwrap();
         if mode == 1 {
             return routing::accept_decoded_signed_transaction_for_ingress(
-                state, decoded, &telemetry,
+                state,
+                decode(transaction),
+                &telemetry,
             );
         }
-        let mut prechecks =
-            precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8, None);
-        let precheck = prechecks.remove(0);
-        assert!(precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none());
-        routing::accept_decoded_signed_transaction_for_ingress_with_precheck(
+        let admission = crate::TransactionAdmissionContext::committed(
             state,
-            decoded,
+            iroha_core::tx::AdmissionTime::capture(),
+        );
+        let mut decoded = vec![decode(transaction)];
+        let verdict =
+            precheck_transaction_batch_ed25519(&decoded, 8, admission.as_ref(), Some(state))
+                .remove(0);
+        // Without a committed policy no batch forms, and under one that denies Ed25519 the
+        // checks refuse the input before it joins a batch: its admission refuses it itself.
+        assert_eq!(
+            verdict.is_verified(),
+            admission
+                .as_ref()
+                .is_some_and(|admission| admission.policy.allows(iroha_crypto::Algorithm::Ed25519))
+        );
+        routing::accept_decoded_signed_transaction_for_ingress_at(
+            state,
+            decoded.remove(0),
             &telemetry,
-            precheck.single_ed25519_prechecked,
-            precheck.precheck_rejection,
+            admission.as_ref(),
+            verdict,
         )
     }
 
@@ -538,6 +918,333 @@ mod committed_crypto_policy_admission {
                     )
                 }
                 other => panic!("expected explicit policy denial, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_ingress_path_refuses_a_witness_that_does_not_bind_before_any_signature() {
+        // The forgery input of `specs/account_id_commitment.md` section 4: the registered
+        // account's payload with another key's witness and that key's signature over the
+        // final payload, which verifies under the witness key. The checks before step S run
+        // before batching (section 5.3, "Batch prechecks"), so it joins no batch. The last
+        // path presents the strongest positive verdict a faulty caller could: the honest
+        // input's own `Verified` receipt. Admission must still refuse at the binding (W4)
+        // before any verdict or signature is looked at.
+        let (state, transaction) = fixture(Some(
+            CryptoAdmissionPolicyV1::new(vec![iroha_crypto::Algorithm::Ed25519]).unwrap(),
+        ));
+        let signer = checked_torii_test_ed25519_keypair(0xD4, "unbound witness signer");
+        let foreign = crate::forged_witness_transaction_for_test(&transaction, &signer);
+        let admission = committed_admission(&state);
+        assert!(
+            decode(&foreign)
+                .single_ed25519_batch_parts(
+                    &admission.network_id,
+                    admission.max_clock_drift,
+                    admission.limits,
+                    &admission.policy,
+                    &admission.at,
+                )
+                .is_none()
+        );
+        let mut inputs = batch(&state, &[&transaction, &foreign], &admission);
+        let (foreign_decoded, foreign_verdict) = inputs.remove(1);
+        let (_, honest_verdict) = inputs.remove(0);
+        assert!(matches!(foreign_verdict, Ed25519BatchVerdict::NotInBatch));
+        assert!(honest_verdict.is_verified());
+        let telemetry = MaybeTelemetry::disabled();
+        let outcomes = [
+            routing::accept_transaction_for_ingress(&state, foreign.clone(), &telemetry),
+            routing::accept_decoded_signed_transaction_for_ingress(
+                &state,
+                decode(&foreign),
+                &telemetry,
+            ),
+            admit(&state, foreign_decoded, &admission, foreign_verdict),
+            admit(&state, decode(&foreign), &admission, honest_verdict),
+        ];
+        for outcome in outcomes {
+            assert_eq!(
+                signature_code(outcome),
+                SignatureRejectionCode::AuthorityWitnessMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn a_negative_batch_verdict_keeps_the_envelope_refusal_first() {
+        // Review F4. Batch selection runs the same checks before step S as admission, so
+        // an input with an envelope refusal (here its network) and a bad signature joins
+        // no batch, and its admission at the batch instant gives the envelope refusal. A
+        // negative verdict is consumed at step S only: even with one (here a copy's failed
+        // ticket), the envelope refusal comes first, as for an individual submission. With a
+        // valid envelope the batch verdict stands.
+        let (state, transaction) = fixture(Some(
+            CryptoAdmissionPolicyV1::new(vec![iroha_crypto::Algorithm::Ed25519]).unwrap(),
+        ));
+        let key = checked_torii_test_ed25519_keypair(0xD3, "committed policy admission signer");
+        // A well-formed signature over another payload.
+        let wrong_signature = |mut candidate: SignedTransaction| {
+            candidate.set_signature(
+                TransactionBuilder::new(
+                    *state.network_id_ref(),
+                    transaction.authority().clone(),
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+                .with_instructions([Log::new(Level::INFO, "another payload".to_owned())])
+                .sign(key.private_key())
+                .signature()
+                .clone(),
+            );
+            candidate
+        };
+        let foreign = wrong_signature(
+            TransactionBuilder::new(
+                NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                    Hash::new(b"foreign batch verdict genesis"),
+                )),
+                transaction.authority().clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "foreign network".to_owned())])
+            .sign(key.private_key()),
+        );
+        let local = wrong_signature(transaction.clone());
+        let admission = committed_admission(&state);
+        // The local input appears twice: both copies share its failed equation, and each
+        // carries its own ticket.
+        let mut inputs = batch(&state, &[&foreign, &local, &local], &admission);
+        let (local_decoded, local_verdict) = inputs.remove(2);
+        let (_, copy_verdict) = inputs.remove(1);
+        let (foreign_decoded, foreign_verdict) = inputs.remove(0);
+        assert!(matches!(foreign_verdict, Ed25519BatchVerdict::NotInBatch));
+        for verdict in [&local_verdict, &copy_verdict] {
+            assert!(
+                verdict.failure_detail().is_some(),
+                "the batch refuses the local signature"
+            );
+        }
+        // The foreign input's own verdict (none) and a negative verdict for another input:
+        // admission at the batch instant refuses its network either way.
+        for (decoded, verdict) in [
+            (foreign_decoded, foreign_verdict),
+            (decode(&foreign), copy_verdict),
+        ] {
+            assert!(matches!(
+                admit(&state, decoded, &admission, verdict).expect_err("the input is refused"),
+                Error::AcceptTransaction(AcceptTransactionFail::TransactionDomainMismatch(_))
+            ));
+        }
+        assert_eq!(
+            signature_code(admit(&state, local_decoded, &admission, local_verdict)),
+            SignatureRejectionCode::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn an_input_in_a_failed_chunk_is_verified_on_its_own_signature() {
+        // A failed chunk names only its first bad equation, so the other inputs' equations
+        // are unknown. They get no verdict and their admission verifies them itself at the
+        // batch instant: a valid input is admitted, not dropped or refused with its chunk.
+        let (state, transaction) = fixture(Some(
+            CryptoAdmissionPolicyV1::new(vec![iroha_crypto::Algorithm::Ed25519]).unwrap(),
+        ));
+        let key = checked_torii_test_ed25519_keypair(0xD3, "committed policy admission signer");
+        let mut invalid = TransactionBuilder::new(
+            *state.network_id_ref(),
+            transaction.authority().clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "invalid in its chunk".to_owned())])
+        .sign(key.private_key());
+        invalid.set_signature(transaction.signature().clone());
+        let admission = committed_admission(&state);
+        let mut inputs = batch(&state, &[&transaction, &invalid], &admission);
+        let (invalid_decoded, invalid_verdict) = inputs.remove(1);
+        let (valid_decoded, valid_verdict) = inputs.remove(0);
+        assert!(matches!(valid_verdict, Ed25519BatchVerdict::NotInBatch));
+        assert!(invalid_verdict.failure_detail().is_some());
+        let accepted = admit(&state, valid_decoded, &admission, valid_verdict)
+            .expect("the valid input is admitted on its own signature");
+        assert_eq!(accepted.external(), Some(&transaction));
+        assert_eq!(
+            signature_code(admit(&state, invalid_decoded, &admission, invalid_verdict)),
+            SignatureRejectionCode::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn a_batch_input_is_judged_at_the_batch_instant_whatever_its_neighbour() {
+        // Review F2. Every input of a batch is admitted at the instant its batch was formed,
+        // whether the batch verified it or its chunk failed at a neighbour's equation. Two
+        // inputs cross a time boundary between the batch instant and their admission: one
+        // valid then and expired after, one beyond the clock-drift bound then and within it
+        // after. Each gets its verdict at the batch instant, the same beside a valid and an
+        // invalid neighbour.
+        let (state, transaction) = fixture(Some(
+            CryptoAdmissionPolicyV1::new(vec![iroha_crypto::Algorithm::Ed25519]).unwrap(),
+        ));
+        let key = checked_torii_test_ed25519_keypair(0xD3, "committed policy admission signer");
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past the epoch");
+        let admission = committed_admission(&state);
+        let window = Duration::from_millis(1_500);
+        let build = |label: &str, creation_time: Duration, ttl: Duration| {
+            let mut builder = TransactionBuilder::new(
+                *state.network_id_ref(),
+                transaction.authority().clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, label.to_owned())]);
+            builder.set_creation_time(creation_time);
+            builder.set_ttl(ttl);
+            builder.sign(key.private_key())
+        };
+        let expiring = build("expiring input", before, window);
+        let early = build(
+            "early input",
+            before + admission.max_clock_drift + window - Duration::from_millis(500),
+            Duration::from_secs(60),
+        );
+        let neighbour = build("valid neighbour", before, Duration::from_secs(60));
+        let mut bad_neighbour = neighbour.clone();
+        bad_neighbour.set_signature(transaction.signature().clone());
+        let valid_batch = batch(&state, &[&expiring, &early, &neighbour], &admission);
+        let failed_batch = batch(&state, &[&expiring, &early, &bad_neighbour], &admission);
+        assert!(valid_batch[0].1.is_verified());
+        assert!(matches!(failed_batch[0].1, Ed25519BatchVerdict::NotInBatch));
+        assert!(failed_batch[2].1.failure_detail().is_some());
+
+        // Cross both boundaries, and check that an admission captured now sees them crossed.
+        let crossed = before + window + Duration::from_millis(200);
+        while std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past the epoch")
+            < crossed
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let telemetry = MaybeTelemetry::disabled();
+        assert!(matches!(
+            routing::accept_decoded_signed_transaction_for_ingress(
+                &state,
+                decode(&expiring),
+                &telemetry
+            ),
+            Err(Error::AcceptTransaction(
+                AcceptTransactionFail::TransactionExpired { .. }
+            ))
+        ));
+        routing::accept_decoded_signed_transaction_for_ingress(&state, decode(&early), &telemetry)
+            .expect("within the drift bound now");
+
+        for (neighbour_valid, inputs) in [(true, valid_batch), (false, failed_batch)] {
+            let mut inputs = inputs.into_iter();
+            let (decoded, verdict) = inputs.next().expect("the expiring input");
+            let accepted = admit(&state, decoded, &admission, verdict).unwrap_or_else(|error| {
+                panic!("valid at the batch instant (neighbour valid: {neighbour_valid}): {error:?}")
+            });
+            assert_eq!(accepted.external(), Some(&expiring));
+            let (decoded, verdict) = inputs.next().expect("the early input");
+            match admit(&state, decoded, &admission, verdict) {
+                Err(Error::AcceptTransaction(AcceptTransactionFail::TransactionInTheFuture {
+                    now_ms,
+                    ..
+                })) => assert!(
+                    now_ms < crossed.as_millis(),
+                    "judged at the batch instant (neighbour valid: {neighbour_valid})"
+                ),
+                other => panic!(
+                    "beyond the drift bound at the batch instant (neighbour valid: \
+                     {neighbour_valid}): {other:?}"
+                ),
+            }
+            let (decoded, verdict) = inputs.next().expect("the neighbour");
+            let outcome = admit(&state, decoded, &admission, verdict);
+            if neighbour_valid {
+                outcome.expect("the valid neighbour is admitted");
+            } else {
+                assert_eq!(
+                    signature_code(outcome),
+                    SignatureRejectionCode::InvalidSignature
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_multisig_refusal_follows_the_core_admission_checks() {
+        // A registered multisig authority signing directly is refused (multisig
+        // propose/approve is the route), but only after Core admits the transaction:
+        // without its bundle it is refused at W2b (`specs/account_id_commitment.md`
+        // section 5.3), registered or not.
+        let member = checked_torii_test_ed25519_keypair(0xD5, "direct multisig member");
+        let policy = iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(member.public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let authority = AccountId::new_multisig(policy.clone());
+        for registered in [true, false] {
+            let accounts = if registered {
+                vec![Account::new(authority.clone()).build(&authority)]
+            } else {
+                Vec::new()
+            };
+            let world = World::with([], accounts, []);
+            let mut block = world.block();
+            block
+                .set_parameter_for_testing(
+                    CryptoAdmissionPolicyV1::new(vec![iroha_crypto::Algorithm::Ed25519])
+                        .unwrap()
+                        .into_parameter()
+                        .unwrap(),
+                )
+                .unwrap();
+            block.commit();
+            let state = Arc::new(IrohaState::new_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            ));
+            let bundled = TransactionBuilder::new(
+                *state.network_id_ref(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "direct multisig".to_owned())])
+            .sign_multisig_with_policy(&policy, [member.private_key()]);
+            let mut fields = norito::json::to_value(&bundled).expect("signed transaction JSON");
+            fields
+                .as_object_mut()
+                .expect("signed transaction object")
+                .insert("multisig_signatures".to_owned(), norito::json::Value::Null);
+            let unbundled: SignedTransaction = norito::json::from_value(fields)
+                .expect("a multisig envelope without a bundle decodes");
+            for mode in 0..2 {
+                let code =
+                    |transaction: &SignedTransaction| match ingress(&state, transaction, mode) {
+                        Err(Error::AcceptTransaction(
+                            AcceptTransactionFail::SignatureVerification(failure),
+                        )) => Some(failure.code()),
+                        Ok(_) => None,
+                        Err(other) => panic!("unexpected refusal: {other:?}"),
+                    };
+                assert_eq!(
+                    code(&unbundled),
+                    Some(SignatureRejectionCode::MissingSignatures),
+                    "registered={registered} mode={mode}"
+                );
+                assert_eq!(
+                    code(&bundled),
+                    registered.then_some(SignatureRejectionCode::UnsupportedAuthority),
+                    "registered={registered} mode={mode}"
+                );
             }
         }
     }
@@ -603,6 +1310,33 @@ mod committed_crypto_policy_admission {
                     .get("x-iroha-transactions-accepted")
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_length_is_a_retryable_local_refusal() {
+        // Core refuses step L as `LengthUnmeasured` when an enclosing encode-work budget stops
+        // the canonical length count: a local resource refusal, never a verdict on the
+        // transaction, so Torii defers it (503, retryable) and sends no reject code.
+        let expected = ivm::error::ExecutionDeferral::ActiveMemoryCapacity;
+        for direct in [false, true] {
+            let failure = AcceptTransactionFail::LengthUnmeasured(expected);
+            let error = if direct {
+                Error::AcceptTransaction(failure)
+            } else {
+                Error::from(failure)
+            };
+            assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+            let Error::TransactionAdmissionDeferred(original) =
+                error.classify_transaction_admission()
+            else {
+                panic!("an unmeasured length is unfinished local admission");
+            };
+            assert_eq!(original.reason(), expected);
+            let response = Error::TransactionAdmissionDeferred(original).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+            assert!(response.headers().get("x-iroha-reject-code").is_none());
         }
     }
 }

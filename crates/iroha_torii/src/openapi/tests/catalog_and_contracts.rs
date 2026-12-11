@@ -3002,6 +3002,7 @@ fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
             SignatureRejectionCode::MissingSignatures,
             SignatureRejectionCode::UnknownSigner,
             SignatureRejectionCode::InsufficientWeight,
+            SignatureRejectionCode::AuthorityWitnessMismatch,
         ]
         .map(SignatureRejectionCode::as_str),
     );

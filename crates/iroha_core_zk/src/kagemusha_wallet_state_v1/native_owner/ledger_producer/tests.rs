@@ -3,8 +3,8 @@
 //! provider with test hardware. Proof acceptance and execution rows remain synthetic: these
 //! tests cover custody and claim binding, not execution by a ledger or a payout.
 use super::super::ledger_outcome::tests::{
-    advance, boundary, bytes, certify, genesis, ledger_wallet, original, other_quorum, rejected,
-    restart, signed_action, successor_epoch_block,
+    advance, boundary, bytes, certify, forged_witness_wire, genesis, ledger_wallet, original,
+    other_quorum, rejected, restart, signed_action, successor_epoch_block,
 };
 use super::*;
 use crate::kagemusha_wallet_state_v1::tests::{Wallet, fixture};
@@ -611,4 +611,29 @@ fn first_load_uses_real_provider_archive_and_checkpoint_on_disk() {
     );
     wallet.close_archive_call(true).unwrap();
     assert_eq!(wallet.manifest().unwrap().0, selected);
+}
+
+/// An Unload envelope signed by another key and carrying that key as its witness names a
+/// submitter it does not bind: no original is read from it.
+#[test]
+fn signed_unload_reads_no_original_from_a_witness_that_does_not_bind_the_submitter() {
+    let native = NativeFinalityFixture::start("unload-forged-witness");
+    let claim = claim();
+    let attacker = KeyPair::from_seed(vec![80; 32], Algorithm::Ed25519);
+    let forged = forged_witness_wire(
+        &native,
+        &relayer(),
+        &attacker,
+        claim.scheme,
+        KagemushaWalletLedgerActionV1::Unload(claim.original.clone()),
+    );
+    let network = native.network_id();
+    assert!(matches!(
+        signed_unload_relay_original(&forged, &network),
+        Err(Error::Invalid("Unload single account key"))
+    ));
+    assert!(matches!(
+        signed_unload(&forged, &network, &claim.scheme, &claim.original),
+        Err(Error::Invalid("Unload single account key"))
+    ));
 }

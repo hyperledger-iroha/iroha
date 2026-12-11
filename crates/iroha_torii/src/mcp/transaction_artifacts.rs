@@ -433,6 +433,14 @@ pub enum SignatureFailureCode {
     GenesisDomainRequired,
     /// The multisignature weight is below the threshold.
     InsufficientMultisigWeight,
+    /// The authority is a protocol account, which never signs.
+    ProtocolAuthority,
+    /// The authority witness is of another class than the authority, or does
+    /// not bind it.
+    AuthorityWitnessMismatch,
+    /// The authority witness breaks its structure rules, or a key the
+    /// transaction uses does not decode.
+    MalformedAuthorityWitness,
 }
 
 impl SignatureFailureCode {
@@ -453,6 +461,9 @@ impl SignatureFailureCode {
             Self::GenesisDomainNotAllowed => "genesis_domain_not_allowed",
             Self::GenesisDomainRequired => "genesis_domain_required",
             Self::InsufficientMultisigWeight => "insufficient_multisig_weight",
+            Self::ProtocolAuthority => "protocol_authority",
+            Self::AuthorityWitnessMismatch => "authority_witness_mismatch",
+            Self::MalformedAuthorityWitness => "malformed_authority_witness",
         }
     }
 }
@@ -750,6 +761,18 @@ fn signature_error_code(
         TransactionSignatureError::InsufficientMultisigWeight { .. } => {
             SignatureFailureCode::InsufficientMultisigWeight
         }
+        TransactionSignatureError::ProtocolAuthority => SignatureFailureCode::ProtocolAuthority,
+        // The builder alone raises `AuthorityPolicyMismatch`; admission names
+        // the same failure as a witness that does not bind the authority
+        // (`specs/account_id_commitment.md` section 4).
+        TransactionSignatureError::AuthorityWitnessMismatch
+        | TransactionSignatureError::AuthorityPolicyMismatch => {
+            SignatureFailureCode::AuthorityWitnessMismatch
+        }
+        // The text is a diagnostic; the MCP code is fixed.
+        TransactionSignatureError::MalformedAuthorityWitness(_) => {
+            SignatureFailureCode::MalformedAuthorityWitness
+        }
     })
 }
 
@@ -1009,6 +1032,24 @@ mod tests {
                 },
                 "insufficient_multisig_weight",
             ),
+            (
+                TransactionSignatureError::ProtocolAuthority,
+                "protocol_authority",
+            ),
+            (
+                TransactionSignatureError::AuthorityWitnessMismatch,
+                "authority_witness_mismatch",
+            ),
+            (
+                TransactionSignatureError::MalformedAuthorityWitness(
+                    "private witness diagnostic".into(),
+                ),
+                "malformed_authority_witness",
+            ),
+            (
+                TransactionSignatureError::AuthorityPolicyMismatch,
+                "authority_witness_mismatch",
+            ),
         ];
 
         for (error, expected_code) in cases {
@@ -1021,6 +1062,11 @@ mod tests {
             assert!(value.get("message").is_none());
             assert!(value.get("algorithm").is_none());
             assert!(value.get("operation").is_none());
+            assert!(
+                !norito::json::to_string(&value)
+                    .expect("signature verification JSON")
+                    .contains("diagnostic")
+            );
         }
     }
 
@@ -1190,6 +1236,18 @@ fn signature_failure_codes_preserve_closed_wire_names() {
         (
             SignatureFailureCode::InsufficientMultisigWeight,
             "insufficient_multisig_weight",
+        ),
+        (
+            SignatureFailureCode::ProtocolAuthority,
+            "protocol_authority",
+        ),
+        (
+            SignatureFailureCode::AuthorityWitnessMismatch,
+            "authority_witness_mismatch",
+        ),
+        (
+            SignatureFailureCode::MalformedAuthorityWitness,
+            "malformed_authority_witness",
         ),
     ] {
         assert_eq!(code.as_str(), expected);

@@ -13,8 +13,8 @@ use super::{
 use crate::{
     NetworkId,
     account::{
-        AccountClass, AccountController, AccountId, AuthorityWitnessRef, MultisigPolicy,
-        SignerKeyError,
+        AccountClass, AccountController, AccountId, AuthorityWitness, AuthorityWitnessPolicyRef,
+        AuthorityWitnessRef, CommitmentMember, MultisigPolicy, SignerKeyError, WitnessKeyError,
     },
     asset::AssetDefinitionId,
     block::consensus::NexusFeeReceipt,
@@ -317,7 +317,12 @@ mod model {
     )]
     #[norito(decode_from_slice)]
     pub struct TransactionSignature(pub SignatureOf<TransactionPayload>);
-    /// A single signature produced by a multisig member.
+    /// A single signature produced by a multisig member
+    /// (`specs/account_id_commitment.md` section 5.4).
+    ///
+    /// The member is named by its index in the canonical member list of the
+    /// transaction's witness policy, which carries its key; the entry does not
+    /// repeat the key.
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::transaction::signed::model::MultisigSignature")]
     #[derive(
@@ -335,18 +340,17 @@ mod model {
     )]
     #[norito(deny_unknown_fields)]
     pub struct MultisigSignature {
-        /// Signer public key.
-        pub signer: iroha_crypto::PublicKey,
-        /// Signature over the transaction payload produced by `signer`.
+        /// Index of the signing member in the witness policy's canonical
+        /// member list.
+        pub member: u16,
+        /// Signature over the transaction payload produced by `member`.
         pub signature: SignatureOf<TransactionPayload>,
     }
     impl MultisigSignature {
-        /// Construct a new multisig signature entry.
-        pub fn new(
-            signer: iroha_crypto::PublicKey,
-            signature: SignatureOf<TransactionPayload>,
-        ) -> Self {
-            Self { signer, signature }
+        /// Construct a new multisig signature entry for the member at index
+        /// `member` of the witness policy.
+        pub fn new(member: u16, signature: SignatureOf<TransactionPayload>) -> Self {
+            Self { member, signature }
         }
     }
     /// Collection of multisig signatures attached to a transaction.
@@ -371,22 +375,22 @@ mod model {
         pub signatures: Vec<MultisigSignature>,
     }
     impl MultisigSignatures {
-        /// Construct a bundle in canonical signer order.
+        /// Construct a bundle in canonical member order.
         pub fn new(mut signatures: Vec<MultisigSignature>) -> Self {
-            signatures.sort_by(|left, right| left.signer.cmp(&right.signer));
+            signatures.sort_by_key(|entry| entry.member);
             Self { signatures }
         }
-        /// Validate the unique canonical signer ordering required on the wire.
+        /// Validate the unique canonical member ordering required on the wire.
         ///
         /// # Errors
         ///
-        /// Returns an error when a signer occurs more than once or entries are
-        /// not strictly ordered by public key.
+        /// Returns an error when a member occurs more than once or entries are
+        /// not strictly ordered by member index.
         pub fn validate_canonical(&self) -> Result<(), TransactionSignatureError> {
             if self
                 .signatures
                 .windows(2)
-                .any(|pair| pair[0].signer >= pair[1].signer)
+                .any(|pair| pair[0].member >= pair[1].member)
             {
                 return Err(TransactionSignatureError::NonCanonicalMultisigSignatures);
             }
@@ -502,6 +506,12 @@ mod model {
         pub(super) payload: TransactionPayload,
         /// Optional bundle of multisig signatures when the authority uses a multisig controller.
         pub(super) multisig_signatures: Option<MultisigSignatures>,
+        /// The authority's controller as algorithm-tagged key bytes
+        /// (`specs/account_id_commitment.md` section 5.2).
+        ///
+        /// Outside the signed payload and the transaction identifier, inside
+        /// the envelope hash and the wire.
+        pub(super) authority_witness: AuthorityWitness,
         /// Memoized canonical identity of [`Self::payload`]; never encoded or compared.
         #[norito(skip)]
         #[codec(skip)]
@@ -514,6 +524,10 @@ mod model {
         /// [`Transaction`] payload.
         pub(super) payload: TransactionPayload,
         /// Optional multisig signature bundle to include upon signing.
+        ///
+        /// Its entries name members by their index in the canonical member
+        /// list of the authority's policy, which the signed transaction
+        /// carries as its witness (section 5.4).
         pub(super) multisig_signatures: Option<MultisigSignatures>,
         /// Whether this builder came from the explicit genesis-only constructor.
         pub(super) construction: TransactionConstruction,
@@ -753,6 +767,12 @@ impl<'a> norito::core::DecodeFromSlice<'a> for model::SignedTransaction {
             read_aos_field(bytes, &mut offset, flags)?,
             flags,
         )?;
+        // The witness decoder checks the framing and the `Algorithm` wire tag
+        // and validates no key (section 5.2); admission checks its structure.
+        let authority_witness = decode_slice_field::<AuthorityWitness>(
+            read_aos_field(bytes, &mut offset, flags)?,
+            flags,
+        )?;
         if offset != bytes.len() {
             return Err(norito::core::Error::LengthMismatch);
         }
@@ -762,6 +782,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for model::SignedTransaction {
                 signature,
                 payload,
                 multisig_signatures,
+                authority_witness,
                 entrypoint_hash: EntrypointHashMemo::default(),
             },
             offset,
@@ -810,6 +831,26 @@ pub enum TransactionSignatureError {
     /// The supplied private key does not control the exact payload authority.
     #[error("transaction authority does not match the supplied signing key")]
     AuthorityKeyMismatch,
+    /// The authority is a protocol account, which never signs
+    /// (`specs/account_id_commitment.md` section 5.3, step W1).
+    #[error("transaction authority is a protocol account, which never signs")]
+    ProtocolAuthority,
+    /// The witness is of another class than the authority, or does not bind it
+    /// (section 5.3, steps W2 and W4).
+    #[error("transaction authority witness does not match the authority")]
+    AuthorityWitnessMismatch,
+    /// The witness breaks its structure rules, or a key the transaction uses
+    /// does not decode canonically (section 5.3, steps W3 and A).
+    ///
+    /// The text is a diagnostic, as [`Self::CryptoError`]'s is: no stored or
+    /// hashed output carries it, and admission maps the variant to one fixed
+    /// rejection code.
+    #[error("malformed transaction authority witness: {0}")]
+    MalformedAuthorityWitness(String),
+    /// The supplied multisig policy does not control the payload authority:
+    /// `AccountId::new_multisig(policy)` is not the authority (section 5.2).
+    #[error("transaction authority is not controlled by the supplied multisig policy")]
+    AuthorityPolicyMismatch,
     /// The canonical algorithm is known but the requested local operation is absent.
     #[error("{0}")]
     UnsupportedImplementation(iroha_crypto::UnsupportedImplementation),
@@ -825,10 +866,12 @@ pub enum TransactionSignatureError {
     /// A single-controller transaction carried an unrelated multisig proof.
     #[error("single-controller transaction must not carry multisig signatures")]
     UnexpectedMultisigSignatures,
-    /// Transaction contains a signature from a non-member.
+    /// A multisig signature names no member of the witness policy, or a
+    /// signing key is not a member of the policy.
     #[error("multisig signature from unknown member")]
     UnknownMultisigSigner,
-    /// Multisig signatures are duplicated or not ordered by signer.
+    /// Multisig signatures are duplicated or not ordered by member, or the
+    /// primary signature is not the first entry's.
     #[error("multisig signatures are not in canonical distinct signer order")]
     NonCanonicalMultisigSignatures,
     /// The signature-bound fee payment intent is malformed or ambiguous.
@@ -1707,6 +1750,7 @@ impl core::fmt::Debug for SignedTransaction {
             .field("signature", &self.signature)
             .field("payload", &self.payload)
             .field("multisig_signatures", &self.multisig_signatures)
+            .field("authority_witness", &self.authority_witness)
             .finish()
     }
 }
@@ -1769,21 +1813,64 @@ impl SignedTransaction {
     pub fn multisig_signatures(&self) -> Option<&MultisigSignatures> {
         self.multisig_signatures.as_ref()
     }
-    /// The authority's witness: its controller as algorithm-tagged key bytes
-    /// (`specs/account_id_commitment.md` section 5.2).
+    /// The authority's witness once steps W1 to W4 of
+    /// `specs/account_id_commitment.md` section 5.3 pass: the authority is
+    /// of a signing class, the witness is of that class, the multisig bundle
+    /// is present exactly for a multisig authority, the witness is well formed
+    /// and it binds [`Self::authority`]. No key is decoded.
     ///
-    /// TODO(account-id cutover): borrows the `authority_witness` field. Until
-    /// then the witness is the controller embedded in [`Self::authority`].
+    /// This is the only accessor that yields the witness's keys, algorithms
+    /// and policy members, so every reader of a key gets the authority's own.
+    /// Step A reads the keys the transaction uses from
+    /// [`BoundAuthorityWitness::authorizing_keys`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Only for an authority whose key was wiped by
-    /// `AccountId::zeroize_for_confidential_discard`; a decoded or built
-    /// transaction never has one.
+    /// The [`TransactionSignatureError`] of the first of those steps that
+    /// fails: [`TransactionSignatureError::ProtocolAuthority`] (W1),
+    /// [`TransactionSignatureError::AuthorityWitnessMismatch`] (W2 and W4),
+    /// [`TransactionSignatureError::UnexpectedMultisigSignatures`] or
+    /// [`TransactionSignatureError::MissingMultisigSignatures`] (W2b), and
+    /// [`TransactionSignatureError::MalformedAuthorityWitness`] (W3).
+    pub fn bound_authority_witness(
+        &self,
+    ) -> Result<BoundAuthorityWitness<'_>, TransactionSignatureError> {
+        let witness = self.authority_witness.view();
+        let class = self.payload.authority.class();
+        if class == AccountClass::Protocol {
+            return Err(TransactionSignatureError::ProtocolAuthority);
+        }
+        if witness.class() != class {
+            return Err(TransactionSignatureError::AuthorityWitnessMismatch);
+        }
+        match (class, self.multisig_signatures.is_some()) {
+            (AccountClass::SingleKey, true) => {
+                return Err(TransactionSignatureError::UnexpectedMultisigSignatures);
+            }
+            (AccountClass::Multisig, false) => {
+                return Err(TransactionSignatureError::MissingMultisigSignatures);
+            }
+            _ => {}
+        }
+        witness.check_structure().map_err(|error| {
+            TransactionSignatureError::MalformedAuthorityWitness(error.to_string())
+        })?;
+        if !witness.binds(&self.payload.authority) {
+            return Err(TransactionSignatureError::AuthorityWitnessMismatch);
+        }
+        Ok(BoundAuthorityWitness {
+            witness,
+            bundle: self.multisig_signatures.as_ref(),
+            primary: &self.signature.0,
+        })
+    }
+    /// The authority's witness as the transaction carries it, before any
+    /// check (section 5.2): for encoding, size accounting and diagnostics
+    /// only. It yields no key; read keys through
+    /// [`Self::bound_authority_witness`].
     #[must_use]
-    pub fn authority_witness(&self) -> AuthorityWitnessRef<'_> {
-        AuthorityWitnessRef::try_from_controller(self.payload.authority.controller())
-            .expect("a transaction authority's keys expose their algorithm and payload")
+    pub fn carried_authority_witness(&self) -> CarriedAuthorityWitness<'_> {
+        CarriedAuthorityWitness(&self.authority_witness)
     }
     /// Creation timestamp as [`core::time::Duration`]
     #[inline]
@@ -1793,7 +1880,10 @@ impl SignedTransaction {
     /// Replace the transaction authority without re-signing the payload.
     ///
     /// Useful for tests that need to simulate malformed or unsupported
-    /// authorities without going through the builder.
+    /// authorities without going through the builder. The carried witness is
+    /// kept, so [`Self::bound_authority_witness`] and
+    /// [`Self::verify_signature`] refuse a different authority at the witness
+    /// steps (section 5.3, W2 or W4), before any signature.
     #[inline]
     #[must_use]
     pub fn with_authority(mut self, authority: AccountId) -> Self {
@@ -1948,16 +2038,32 @@ impl SignedTransaction {
         let entry_hash = HashOf::try_new(&ExternalEntrypointRef(self.payload()))?;
         Ok(HashOf::from_untyped_unchecked(Hash::from(entry_hash)))
     }
+    /// The length of the transaction's canonical frame
+    /// ([`norito::encode_canonical`]: header, alignment padding and the bare
+    /// fixed V1 envelope), which step L of `specs/account_id_commitment.md`
+    /// section 5.3 measures.
+    ///
+    /// One counting serialization pass under the caller's active Norito
+    /// encode-work accounting: no frame, identity frame or key is
+    /// materialised and nothing is hashed, so it can run before L and A.
+    ///
+    /// # Errors
+    ///
+    /// The codec's refusal, for example an exhausted encode-work budget. That
+    /// is a local refusal of the measurement, not a limit violation.
+    pub fn canonical_frame_len(&self) -> Result<usize, norito::Error> {
+        norito::canonical_frame_len(self)
+    }
     /// Derive the payload hash, the envelope digest and length, and the intent identity from
     /// one bare fixed V1 serialization of the payload.
     ///
     /// Each value equals its independent derivation. A derived struct encodes every field, in
     /// order, as the field's length prefix followed by that field's own bare encoding, and the
     /// external entrypoint projection is enum tag 0 followed by the length-prefixed payload.
-    /// The signature, payload and bundle are therefore encoded once each, and the envelope and
-    /// intent bytes are written by the same codec from those pre-encoded fields under the same
-    /// fixed flags. An initialized intent memo is read; otherwise the memo stays uninitialized
-    /// until [`PreparedEntrypointIdentity::install`].
+    /// The signature, payload, bundle and witness are therefore encoded once each, and the
+    /// envelope and intent bytes are written by the same codec from those pre-encoded fields
+    /// under the same fixed flags. An initialized intent memo is read; otherwise the memo stays
+    /// uninitialized until [`PreparedEntrypointIdentity::install`].
     ///
     /// The codec work differs from the independent serializations, so a caller with active
     /// Norito work accounting must use those instead.
@@ -1971,11 +2077,14 @@ impl SignedTransaction {
         norito::codec::encode_adaptive_into(&self.signature, &mut signature)?;
         let mut bundle = Vec::new();
         norito::codec::encode_adaptive_into(&self.multisig_signatures, &mut bundle)?;
+        let mut witness = Vec::new();
+        norito::codec::encode_adaptive_into(&self.authority_witness, &mut witness)?;
         let mut envelope = Vec::with_capacity(
             payload
                 .len()
                 .saturating_add(signature.len())
                 .saturating_add(bundle.len())
+                .saturating_add(witness.len())
                 .saturating_add(64),
         );
         norito::codec::encode_adaptive_into(
@@ -1983,6 +2092,7 @@ impl SignedTransaction {
                 signature: &signature,
                 payload: &payload,
                 bundle: &bundle,
+                witness: &witness,
             },
             &mut envelope,
         )?;
@@ -2061,30 +2171,43 @@ impl SignedTransaction {
         }));
         metadata.insert(FAULT_INJECTION_METADATA_NAME.clone(), Json::new(combined));
     }
-    /// Verify transaction signature.
+    /// Verify the transaction's authorization: the data model's part of the
+    /// admission order of `specs/account_id_commitment.md` section 5.3.
+    ///
+    /// After the fee payment intent, as before, the steps run in the order of
+    /// the section: the authority class (W1), the witness variant (W2), the
+    /// bundle presence (W2b), the witness structure (W3), the binding (W4),
+    /// for multisig the bundle checks of section 5.4, the decoding of the keys
+    /// the transaction uses (A), then the signatures (S). Step L's count is
+    /// [`Self::signature_count`], and step A's algorithm admission belongs to
+    /// the committed crypto policy, which the caller checks.
     ///
     /// # Errors
     ///
-    /// Returns an error if signature verification fails.
+    /// The [`TransactionSignatureError`] of the first step that fails.
     #[inline]
     pub fn verify_signature(&self) -> Result<(), TransactionSignatureError> {
         self.payload
             .validate_fee_payment_intent()
             .map_err(|err| TransactionSignatureError::InvalidFeePaymentIntent(err.to_string()))?;
-        let TransactionSignature(signature) = &self.signature;
-        // TODO(account-id cutover): verify against the bound witness in the
-        // order of `specs/account_id_commitment.md` section 5.3 (class,
-        // witness variant, bundle presence, structure, binding, algorithm,
-        // signature); an ID no longer yields its key or policy.
-        match self.payload.authority.controller() {
-            AccountController::Single(signatory) => {
-                if self.multisig_signatures.is_some() {
-                    return Err(TransactionSignatureError::UnexpectedMultisigSignatures);
-                }
-                verify_typed_signature_for_signer(signature, signatory, &HashOf::new(&self.payload))
-                    .map_err(TransactionSignatureError::from)
+        let bound = self.bound_authority_witness()?;
+        match bound.authorizing_keys()? {
+            AuthorizingKeys::Single { .. } => {
+                let TransactionSignature(signature) = &self.signature;
+                let signatory = bound
+                    .view()
+                    .single_public_key()
+                    .map_err(witness_key_error_to_signature_error)?;
+                verify_typed_signature_for_signer(
+                    signature,
+                    &signatory,
+                    &HashOf::new(&self.payload),
+                )
+                .map_err(TransactionSignatureError::from)
             }
-            AccountController::Multisig(policy) => self.verify_multisig_signatures(policy),
+            AuthorizingKeys::Multisig { policy, members } => {
+                self.verify_multisig_signatures(policy, &members)
+            }
         }
     }
 }
@@ -2275,31 +2398,36 @@ pub fn compute_sealed_transaction_commitment(
     Hash::new(bytes)
 }
 impl SignedTransaction {
+    /// Steps A and S for a multisig authority: `members` are the bound
+    /// `policy`'s members that the bundle's entries reference, in bundle
+    /// order, after the bundle checks of section 5.4
+    /// ([`BoundAuthorityWitness::authorizing_keys`]).
     fn verify_multisig_signatures(
         &self,
-        policy: &MultisigPolicy,
+        policy: AuthorityWitnessPolicyRef<'_>,
+        members: &[CommitmentMember<'_>],
     ) -> Result<(), TransactionSignatureError> {
         let Some(bundle) = self.multisig_signatures.as_ref() else {
             return Err(TransactionSignatureError::MissingMultisigSignatures);
         };
-        if bundle.signatures.is_empty() {
-            return Err(TransactionSignatureError::NoSignatures);
-        }
-        bundle.validate_canonical()?;
-        let TransactionSignature(primary_signature) = &self.signature;
-        if &bundle.signatures[0].signature != primary_signature {
-            return Err(TransactionSignatureError::NonCanonicalMultisigSignatures);
-        }
-        // Signers share a preimage. Defer encoding until a policy member needs verification.
+        // Step A: only the members the bundle references are decoded, all of
+        // them before any signature is verified.
+        let signers = members
+            .iter()
+            .map(|member| {
+                member
+                    .public_key()
+                    .map(|key| (key, member.weight))
+                    .map_err(witness_key_error_to_signature_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Signers share a preimage. Defer encoding until a member needs verification.
         let payload_hash = LazyCell::new(|| HashOf::new(&self.payload));
         let mut collected: u32 = 0;
-        for entry in &bundle.signatures {
-            let Some(weight) = policy.member_weight(&entry.signer) else {
-                return Err(TransactionSignatureError::UnknownMultisigSigner);
-            };
-            verify_typed_signature_for_signer(&entry.signature, &entry.signer, &payload_hash)
+        for (entry, (signer, weight)) in bundle.signatures.iter().zip(&signers) {
+            verify_typed_signature_for_signer(&entry.signature, signer, &payload_hash)
                 .map_err(TransactionSignatureError::from)?;
-            collected = collected.saturating_add(u32::from(weight));
+            collected = collected.saturating_add(u32::from(*weight));
         }
         if collected < u32::from(policy.threshold()) {
             return Err(TransactionSignatureError::InsufficientMultisigWeight {
@@ -2308,6 +2436,229 @@ impl SignedTransaction {
             });
         }
         Ok(())
+    }
+}
+/// Step A's refusal of a witness key (section 5.3).
+///
+/// [`WitnessKeyError::NotSingleKey`] cannot follow step W2 and is reported as
+/// the witness mismatch it would be.
+fn witness_key_error_to_signature_error(error: WitnessKeyError) -> TransactionSignatureError {
+    match error {
+        WitnessKeyError::NotSingleKey => TransactionSignatureError::AuthorityWitnessMismatch,
+        WitnessKeyError::UnsupportedImplementation(original) => {
+            TransactionSignatureError::UnsupportedImplementation(original)
+        }
+        malformed @ WitnessKeyError::MalformedKey { .. } => {
+            TransactionSignatureError::MalformedAuthorityWitness(malformed.to_string())
+        }
+    }
+}
+/// A transaction's authority witness after steps W1 to W4 of
+/// `specs/account_id_commitment.md` section 5.3, as
+/// [`SignedTransaction::bound_authority_witness`] returns it: its keys are the
+/// authority's own.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundAuthorityWitness<'a> {
+    witness: AuthorityWitnessRef<'a>,
+    bundle: Option<&'a MultisigSignatures>,
+    primary: &'a SignatureOf<TransactionPayload>,
+}
+/// The keys a transaction uses, which step A of section 5.3 admits and
+/// decodes, borrowed: the single key, or the members the multisig bundle
+/// references, read from the bound policy through the bundle's member
+/// indices.
+///
+/// Nothing is allocated and no key is decoded or cloned, so step A checks
+/// every algorithm here before anything is allocated for the referenced
+/// members ("Preparation follows L and A"). The owned form is
+/// [`Self::to_authorizing_keys`].
+#[derive(Clone, Copy, Debug)]
+pub enum ReferencedKeys<'a> {
+    /// The authority's single key.
+    Single {
+        /// Signing algorithm of the key.
+        algorithm: Algorithm,
+        /// Key payload without its algorithm tag.
+        key: &'a [u8],
+    },
+    /// The members of a multisig authority that the bundle references.
+    Multisig(ReferencedMembers<'a>),
+}
+/// The members of a bound multisig policy that the bundle's entries
+/// reference, after the bundle checks of section 5.4: every entry's member
+/// index is inside the policy. Borrowed from the transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferencedMembers<'a> {
+    policy: AuthorityWitnessPolicyRef<'a>,
+    entries: &'a [MultisigSignature],
+}
+impl<'a> ReferencedMembers<'a> {
+    /// The bound policy.
+    #[must_use]
+    pub const fn policy(&self) -> AuthorityWitnessPolicyRef<'a> {
+        self.policy
+    }
+    /// The number of referenced members: the bundle's length, at least one.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// Whether no member is referenced; never true after the bundle checks.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// The member each bundle entry names, in bundle order, each with its
+    /// algorithm, key bytes and weight as the policy encodes them. Nothing is
+    /// allocated and no key is decoded.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = CommitmentMember<'a>> + use<'a> {
+        let policy = self.policy;
+        self.entries.iter().map(move |entry| {
+            policy
+                .member(usize::from(entry.member))
+                .expect("referenced_keys checked every member index against the policy")
+        })
+    }
+}
+impl<'a> ReferencedKeys<'a> {
+    /// The owned form: for a multisig authority it allocates the list of
+    /// referenced members. Step A takes it only after its algorithm check.
+    #[must_use]
+    pub fn to_authorizing_keys(&self) -> AuthorizingKeys<'a> {
+        match *self {
+            Self::Single { algorithm, key } => AuthorizingKeys::Single { algorithm, key },
+            Self::Multisig(members) => AuthorizingKeys::Multisig {
+                policy: members.policy(),
+                members: members.iter().collect(),
+            },
+        }
+    }
+}
+/// The keys a transaction uses, which step A of section 5.3 admits and
+/// decodes: the single key, or the members the multisig bundle references.
+/// No key is decoded here. The borrowed form, which allocates nothing, is
+/// [`ReferencedKeys`].
+#[derive(Clone, Debug)]
+pub enum AuthorizingKeys<'a> {
+    /// The authority's single key.
+    Single {
+        /// Signing algorithm of the key.
+        algorithm: Algorithm,
+        /// Key payload without its algorithm tag.
+        key: &'a [u8],
+    },
+    /// The members of a multisig authority that the bundle references.
+    Multisig {
+        /// The bound policy.
+        policy: AuthorityWitnessPolicyRef<'a>,
+        /// The member each bundle entry names, in bundle order.
+        members: Vec<CommitmentMember<'a>>,
+    },
+}
+impl<'a> BoundAuthorityWitness<'a> {
+    /// The bound witness, from which its keys and policy members are read.
+    #[must_use]
+    pub const fn view(&self) -> AuthorityWitnessRef<'a> {
+        self.witness
+    }
+    /// The keys the transaction uses (section 5.3, step A), borrowed: the
+    /// single key, or, after the bundle checks of section 5.4, the member each
+    /// bundle entry names, in bundle order.
+    ///
+    /// Nothing is allocated and no key is decoded, so step A checks each
+    /// algorithm first; the owned form ([`ReferencedKeys::to_authorizing_keys`],
+    /// or [`Self::authorizing_keys`]) and the decoded keys come after it. A
+    /// single key returns at once.
+    ///
+    /// # Errors
+    ///
+    /// For a multisig authority, in this order:
+    /// [`TransactionSignatureError::NoSignatures`] for an empty bundle,
+    /// [`TransactionSignatureError::NonCanonicalMultisigSignatures`] when the
+    /// members are not strictly increasing or the primary signature is not
+    /// the first entry's, and [`TransactionSignatureError::UnknownMultisigSigner`]
+    /// for a member index outside the policy.
+    pub fn referenced_keys(&self) -> Result<ReferencedKeys<'a>, TransactionSignatureError> {
+        let policy = match self.witness {
+            AuthorityWitnessRef::Single { algorithm, key } => {
+                return Ok(ReferencedKeys::Single { algorithm, key });
+            }
+            AuthorityWitnessRef::Multisig(policy) => policy,
+        };
+        // Step W2b gave a multisig authority its bundle.
+        let Some(bundle) = self.bundle else {
+            return Err(TransactionSignatureError::MissingMultisigSignatures);
+        };
+        if bundle.signatures.is_empty() {
+            return Err(TransactionSignatureError::NoSignatures);
+        }
+        bundle.validate_canonical()?;
+        if &bundle.signatures[0].signature != self.primary {
+            return Err(TransactionSignatureError::NonCanonicalMultisigSignatures);
+        }
+        let member_count = policy.member_count();
+        if bundle
+            .signatures
+            .iter()
+            .any(|entry| usize::from(entry.member) >= member_count)
+        {
+            return Err(TransactionSignatureError::UnknownMultisigSigner);
+        }
+        Ok(ReferencedKeys::Multisig(ReferencedMembers {
+            policy,
+            entries: &bundle.signatures,
+        }))
+    }
+    /// The keys the transaction uses, owned: [`Self::referenced_keys`], then
+    /// for a multisig authority the list of referenced members is allocated.
+    /// No key is decoded. Step A checks the algorithms on
+    /// [`Self::referenced_keys`] before it takes this form.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::referenced_keys`], in its order.
+    pub fn authorizing_keys(&self) -> Result<AuthorizingKeys<'a>, TransactionSignatureError> {
+        self.referenced_keys()
+            .map(|keys| keys.to_authorizing_keys())
+    }
+}
+/// An authority witness as a transaction carries it, before any check
+/// (`specs/account_id_commitment.md` section 5.2), as
+/// [`SignedTransaction::carried_authority_witness`] returns it.
+///
+/// For encoding, size accounting and diagnostics only: it yields no key,
+/// algorithm or member. Those are read from
+/// [`SignedTransaction::bound_authority_witness`], after steps W1 to W4.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CarriedAuthorityWitness<'a>(&'a AuthorityWitness);
+impl CarriedAuthorityWitness<'_> {
+    /// The bare Norito encoding of the witness value
+    /// (`norito::codec::encode_adaptive`), without a header or the envelope's
+    /// length prefix for the field. Its length is the witness term of the fee
+    /// basis (section 5.8).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        norito::codec::encode_adaptive(self.0)
+    }
+    /// The length of [`Self::encode`], the witness term of the fee basis
+    /// (section 5.8), by one counting pass: nothing is built or hashed. It
+    /// runs under the caller's Norito encode-work accounting.
+    ///
+    /// # Errors
+    ///
+    /// The serialization error, including a refusal by an exhausted
+    /// encode-work budget: a local refusal, never a property of the witness.
+    pub fn encoded_len(&self) -> Result<usize, norito::Error> {
+        let _canonical_flags =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        norito::core::encoded_payload_len(self.0)
+    }
+}
+impl core::fmt::Debug for CarriedAuthorityWitness<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("CarriedAuthorityWitness")
+            .field(self.0)
+            .finish()
     }
 }
 impl iroha_version::Version for SignedTransaction {
@@ -2403,14 +2754,19 @@ impl TransactionSignature {
     }
 }
 impl MultisigSignatures {
-    /// Produce a multisig signature bundle by signing the given payload with each private key.
+    /// Produce a multisig signature bundle by signing the given payload with
+    /// each private key, naming each signer by its index in `policy`'s
+    /// canonical member list (section 5.4).
     ///
     /// # Errors
     ///
-    /// Returns [`TransactionSignatureError::NoSignatures`] if no signers are provided.
+    /// Returns [`TransactionSignatureError::NoSignatures`] if no signers are
+    /// provided, and [`TransactionSignatureError::UnknownMultisigSigner`] when
+    /// a signer's key is not a member of `policy`.
     #[allow(single_use_lifetimes)]
     pub fn from_signers<'a>(
         payload: &TransactionPayload,
+        policy: &MultisigPolicy,
         signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
     ) -> Result<Self, TransactionSignatureError> {
         let payload_hash = LazyCell::new(|| HashOf::new(payload));
@@ -2418,43 +2774,19 @@ impl MultisigSignatures {
             .into_iter()
             .map(|private_key| {
                 let signer = PublicKey::from(private_key.clone());
+                let member = policy
+                    .member_index(&signer)
+                    .and_then(|index| u16::try_from(index).ok())
+                    .ok_or(TransactionSignatureError::UnknownMultisigSigner)?;
                 let signature = SignatureOf::try_from_hash(private_key, *payload_hash)
                     .map_err(TransactionSignatureError::from)?;
-                Ok(MultisigSignature::new(signer, signature))
+                Ok(MultisigSignature::new(member, signature))
             })
             .collect::<Result<_, TransactionSignatureError>>()?;
         if signatures.is_empty() {
             return Err(TransactionSignatureError::NoSignatures);
         }
         Ok(Self::new(signatures))
-    }
-    /// Index of each entry's signer in `policy`'s canonical member list, in
-    /// bundle order.
-    ///
-    /// This is the `member` index that replaces the signer key in each entry
-    /// (`specs/account_id_commitment.md` section 5.4); read a signer as
-    /// `policy.members()[index]`.
-    ///
-    /// TODO(account-id cutover): the entries carry these indices and this
-    /// helper is deleted.
-    ///
-    /// # Errors
-    ///
-    /// [`TransactionSignatureError::UnknownMultisigSigner`] when an entry's
-    /// signer is not a member of `policy`.
-    pub fn member_indices(
-        &self,
-        policy: &MultisigPolicy,
-    ) -> Result<Vec<u16>, TransactionSignatureError> {
-        self.signatures
-            .iter()
-            .map(|entry| {
-                policy
-                    .member_index(&entry.signer)
-                    .and_then(|index| u16::try_from(index).ok())
-                    .ok_or(TransactionSignatureError::UnknownMultisigSigner)
-            })
-            .collect()
     }
 }
 /// Bytes the Nexus per-byte fee bills for `transaction`
@@ -2467,37 +2799,17 @@ impl MultisigSignatures {
 /// TODO(account-id cutover): the executor does not call this yet. Its three
 /// measurement sites (the fee-admission precheck, settlement and the execution
 /// fee meter) still measure the payload themselves; they move to this function,
-/// so that all three bill one number, when it adds the canonical Norito length
-/// of the authority witness. Until then the witness is inside the payload
-/// (`payload.authority` embeds the controller).
+/// so that all three bill one number. At the flip it adds the witness term of
+/// section 5.8, the length of the witness's bare Norito encoding
+/// ([`CarriedAuthorityWitness::encoded_len`]). Before the flip
+/// `payload.authority` embeds the controller, and billing the carried witness
+/// as well would bill the key twice.
 ///
 /// # Errors
 ///
 /// The serialization error when the payload cannot be measured.
 pub fn fee_metered_bytes(transaction: &SignedTransaction) -> Result<usize, norito::core::Error> {
     norito::canonical_frame_len(transaction.payload())
-}
-/// Why [`TransactionBuilder::try_sign_multisig_with_policy`] refused to sign.
-///
-/// A separate, temporary type: adding a variant to
-/// [`TransactionSignatureError`] could move schema identities, so that change
-/// is made once, at the cutover.
-///
-/// TODO(account-id cutover): `AuthorityPolicyMismatch` moves into
-/// [`TransactionSignatureError`] (section 5.2) together with the rejection-code
-/// mappings that match that enum exhaustively
-/// (`crates/iroha_core/src/tx.rs` `signature_rejection_code`,
-/// `crates/iroha_torii/src/mcp/transaction_artifacts.rs` `signature_error_code`),
-/// and this type is deleted.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum MultisigSigningError {
-    /// The policy does not control the payload authority:
-    /// `AccountId::new_multisig(policy)` is not the authority.
-    #[error("transaction authority is not controlled by the supplied multisig policy")]
-    AuthorityPolicyMismatch,
-    /// Signing failed as [`TransactionBuilder::try_sign_multisig`] fails.
-    #[error(transparent)]
-    Signature(#[from] TransactionSignatureError),
 }
 
 impl norito::json::FastJsonWrite for TransactionEntrypoint {
@@ -2797,6 +3109,7 @@ struct EncodedSignedEnvelope<'a> {
     signature: &'a [u8],
     payload: &'a [u8],
     bundle: &'a [u8],
+    witness: &'a [u8],
 }
 
 impl norito::core::SerializePayload for EncodedSignedEnvelope<'_> {
@@ -2804,6 +3117,7 @@ impl norito::core::SerializePayload for EncodedSignedEnvelope<'_> {
         norito::core::write_len_prefixed(writer, &EncodedField(self.signature))?;
         norito::core::write_len_prefixed(writer, &EncodedField(self.payload))?;
         norito::core::write_len_prefixed(writer, &EncodedField(self.bundle))?;
+        norito::core::write_len_prefixed(writer, &EncodedField(self.witness))?;
         Ok(())
     }
 }
@@ -3038,12 +3352,35 @@ impl TransactionBuilder {
     /// The signature is not trusted blindly by this constructor. Callers that
     /// receive signatures over the wire should verify the returned transaction
     /// with [`SignedTransaction::verify_signature`] before submitting it.
+    ///
+    /// The transaction carries the authority's witness (section 5.2), read
+    /// from the controller its `AccountId` embeds.
+    ///
+    /// TODO(account-id cutover): an ID no longer yields its controller, so
+    /// this is deleted at the flip, after a series commit has moved every
+    /// caller to [`Self::try_build_with_signature`] (section 4).
+    ///
+    /// # Panics
+    ///
+    /// Only for an authority whose key was wiped by
+    /// `AccountId::zeroize_for_confidential_discard`, which no builder holds.
     #[must_use]
     pub fn build_with_signature(self, signature: Signature) -> SignedTransaction {
+        let witness = AuthorityWitness::try_from_controller(self.payload.authority.controller())
+            .expect("a transaction authority's keys expose their algorithm and payload");
+        self.build_with_witness(signature, witness)
+    }
+    /// The signed transaction of `signature` carrying `witness`, unchecked.
+    fn build_with_witness(
+        self,
+        signature: Signature,
+        witness: AuthorityWitness,
+    ) -> SignedTransaction {
         SignedTransaction {
             signature: TransactionSignature(SignatureOf::from_signature(signature)),
             payload: self.payload,
             multisig_signatures: self.multisig_signatures,
+            authority_witness: witness,
             entrypoint_hash: EntrypointHashMemo::default(),
         }
     }
@@ -3103,12 +3440,14 @@ impl TransactionBuilder {
                 return Err(TransactionSignatureError::AuthorityKeyMismatch);
             }
         }
+        let authority_witness = single_key_witness(&derived)?;
         let signature =
             TransactionSignature(sign(&payload).map_err(TransactionSignatureError::from)?);
         Ok(SignedTransaction {
             signature,
             payload,
             multisig_signatures: self.multisig_signatures,
+            authority_witness,
             entrypoint_hash: EntrypointHashMemo::default(),
         })
     }
@@ -3118,23 +3457,85 @@ impl TransactionBuilder {
         self.try_sign(private_key)
             .expect("signing should succeed for a valid private key and transaction payload")
     }
-    /// Try to sign a transaction whose authority uses a multisig controller.
+    /// Try to sign a transaction whose authority uses a multisig controller,
+    /// with the policy its `AccountId` embeds.
     ///
-    /// The provided signer keys are used to produce a canonical multisig
-    /// signature bundle. Duplicate signers are rejected.
+    /// Signs as [`Self::try_sign_multisig_with_policy`] with that policy, so
+    /// it names each signer by its member index and attaches the policy as
+    /// the witness. It therefore refuses at construction what admission
+    /// refused before the transaction carried a witness
+    /// (`specs/account_id_commitment.md` section 4): a single-key authority,
+    /// and a signer that is not a member of the policy.
+    ///
+    /// TODO(account-id cutover): an ID no longer yields its policy, so this is
+    /// deleted at the flip, after a series commit has moved every caller to
+    /// [`Self::try_sign_multisig_with_policy`] (section 4).
     ///
     /// # Errors
     ///
-    /// Returns an error if no signer keys are provided or a signature backend
-    /// fails while signing one of the multisig entries.
+    /// The payload-state errors first, as before; then
+    /// [`TransactionSignatureError::AuthorityPolicyMismatch`] for a single-key
+    /// authority, which no policy controls;
+    /// [`TransactionSignatureError::UnknownMultisigSigner`] for a signer that
+    /// is not a member; otherwise as [`Self::try_sign_multisig_with_policy`].
     #[allow(single_use_lifetimes)]
     pub fn try_sign_multisig<'a>(
         self,
         signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
     ) -> Result<SignedTransaction, TransactionSignatureError> {
         self.validate_payload_state()?;
+        let Some(policy) = self.payload.authority.multisig_policy().cloned() else {
+            return Err(TransactionSignatureError::AuthorityPolicyMismatch);
+        };
+        self.try_sign_multisig_with_policy(&policy, signers)
+    }
+    /// Sign a transaction whose authority uses a multisig controller, with
+    /// the policy its `AccountId` embeds.
+    ///
+    /// TODO(account-id cutover): deleted with [`Self::try_sign_multisig`];
+    /// callers move to [`Self::sign_multisig_with_policy`].
+    ///
+    /// # Panics
+    ///
+    /// Panics where [`Self::try_sign_multisig`] returns an error, including
+    /// for a single-key authority and for a signer that is not a member of
+    /// the policy.
+    #[must_use]
+    #[allow(single_use_lifetimes)]
+    pub fn sign_multisig<'a>(
+        self,
+        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
+    ) -> SignedTransaction {
+        self.try_sign_multisig(signers)
+            .expect("multisig signing requires at least one valid signer")
+    }
+    /// Try to sign a transaction whose authority is controlled by `policy`
+    /// (`specs/account_id_commitment.md` section 5.2).
+    ///
+    /// Checks `AccountId::new_multisig(policy) == payload.authority` first,
+    /// then signs the payload with each key, naming each signer by its index
+    /// in `policy`'s canonical member list, merges any bundle attached with
+    /// [`Self::with_multisig_signatures`], and attaches `policy` as the
+    /// transaction's witness. Duplicate signers are rejected.
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionSignatureError::AuthorityPolicyMismatch`] when the policy
+    /// does not control the authority; the payload-state errors;
+    /// [`TransactionSignatureError::NoSignatures`] when no signer keys are
+    /// provided; [`TransactionSignatureError::UnknownMultisigSigner`] for a key
+    /// that is not a member; [`TransactionSignatureError::NonCanonicalMultisigSignatures`]
+    /// for a duplicate signer; and a signature backend's error.
+    #[allow(single_use_lifetimes)]
+    pub fn try_sign_multisig_with_policy<'a>(
+        self,
+        policy: &MultisigPolicy,
+        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
+    ) -> Result<SignedTransaction, TransactionSignatureError> {
+        let authority_witness = bound_policy_witness(&self.payload.authority, policy)?;
+        self.validate_payload_state()?;
         let payload = self.payload;
-        let mut bundle = MultisigSignatures::from_signers(&payload, signers)?;
+        let mut bundle = MultisigSignatures::from_signers(&payload, policy, signers)?;
         if let Some(existing) = self.multisig_signatures {
             bundle.signatures.extend(existing.signatures);
             bundle = MultisigSignatures::new(bundle.signatures);
@@ -3150,60 +3551,11 @@ impl TransactionBuilder {
             signature: TransactionSignature(primary_signature),
             payload,
             multisig_signatures: Some(bundle),
+            authority_witness,
             entrypoint_hash: EntrypointHashMemo::default(),
         })
     }
-    /// Sign a transaction whose authority uses a multisig controller.
-    ///
-    /// The provided signer keys are used to produce a canonical multisig
-    /// signature bundle. Duplicate signers are rejected.
-    ///
-    /// # Panics
-    ///
-    /// Panics if no signer keys are provided or a signature backend fails while
-    /// signing one of the multisig entries.
-    #[must_use]
-    #[allow(single_use_lifetimes)]
-    pub fn sign_multisig<'a>(
-        self,
-        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
-    ) -> SignedTransaction {
-        self.try_sign_multisig(signers)
-            .expect("multisig signing requires at least one valid signer")
-    }
-    /// Try to sign a transaction whose authority is controlled by `policy`.
-    ///
-    /// Checks `AccountId::new_multisig(policy) == payload.authority` first,
-    /// then signs as [`Self::try_sign_multisig`]. The policy is the witness the
-    /// transaction carries from the cutover on
-    /// (`specs/account_id_commitment.md` section 5.2).
-    ///
-    /// TODO(account-id cutover): replaces [`Self::try_sign_multisig`], attaches
-    /// the policy as the transaction's witness and returns
-    /// [`TransactionSignatureError`] with `AuthorityPolicyMismatch`.
-    ///
-    /// # Errors
-    ///
-    /// [`MultisigSigningError::AuthorityPolicyMismatch`] when the policy does
-    /// not control the authority; otherwise as [`Self::try_sign_multisig`].
-    #[allow(single_use_lifetimes)]
-    pub fn try_sign_multisig_with_policy<'a>(
-        self,
-        policy: &MultisigPolicy,
-        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
-    ) -> Result<SignedTransaction, MultisigSigningError> {
-        if !self
-            .payload
-            .authority
-            .is_bound_to(&AccountController::Multisig(policy.clone()))
-        {
-            return Err(MultisigSigningError::AuthorityPolicyMismatch);
-        }
-        Ok(self.try_sign_multisig(signers)?)
-    }
     /// Sign a transaction whose authority is controlled by `policy`.
-    ///
-    /// TODO(account-id cutover): replaces [`Self::sign_multisig`].
     ///
     /// # Panics
     ///
@@ -3218,17 +3570,72 @@ impl TransactionBuilder {
         self.try_sign_multisig_with_policy(policy, signers)
             .expect("multisig signing requires the authority's policy and a valid signer")
     }
+    /// Build a multisig signed transaction from member signatures that
+    /// external signers made, attaching `policy` as the transaction's witness
+    /// (`specs/account_id_commitment.md` sections 5.2 and 5.4).
+    ///
+    /// Each entry names its signer by its index in `policy`'s canonical member
+    /// list. Checks `AccountId::new_multisig(policy) == payload.authority`
+    /// first, merges any bundle attached with [`Self::with_multisig_signatures`],
+    /// puts the entries in member order, and then runs the bundle checks of
+    /// section 5.4 that [`MultisigSignatures::from_signers`] and signature
+    /// verification run: at least one entry, no member twice, and every member
+    /// index inside the policy. The primary signature is the first entry's.
+    /// The signatures themselves are not verified, as in
+    /// [`Self::try_build_with_signature`]; callers that receive them over the
+    /// wire verify the returned transaction with
+    /// [`SignedTransaction::verify_signature`].
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionSignatureError::AuthorityPolicyMismatch`] when the policy
+    /// does not control the authority;
+    /// [`TransactionSignatureError::NoSignatures`] for an empty bundle;
+    /// [`TransactionSignatureError::NonCanonicalMultisigSignatures`] when a
+    /// member occurs twice; and
+    /// [`TransactionSignatureError::UnknownMultisigSigner`] for a member index
+    /// outside the policy's member list.
+    pub fn try_build_with_multisig_signatures(
+        self,
+        policy: &MultisigPolicy,
+        signatures: MultisigSignatures,
+    ) -> Result<SignedTransaction, TransactionSignatureError> {
+        let authority_witness = bound_policy_witness(&self.payload.authority, policy)?;
+        let mut entries = signatures.signatures;
+        if let Some(existing) = self.multisig_signatures {
+            entries.extend(existing.signatures);
+        }
+        let bundle = MultisigSignatures::new(entries);
+        let primary_signature = bundle
+            .signatures
+            .first()
+            .ok_or(TransactionSignatureError::NoSignatures)?
+            .signature
+            .clone();
+        bundle.validate_canonical()?;
+        let member_count = policy.members().len();
+        if bundle
+            .signatures
+            .iter()
+            .any(|entry| usize::from(entry.member) >= member_count)
+        {
+            return Err(TransactionSignatureError::UnknownMultisigSigner);
+        }
+        Ok(SignedTransaction {
+            signature: TransactionSignature(primary_signature),
+            payload: self.payload,
+            multisig_signatures: Some(bundle),
+            authority_witness,
+            entrypoint_hash: EntrypointHashMemo::default(),
+        })
+    }
     /// Build a single-key signed transaction from a signature an external
-    /// signer made with the key `signer`.
+    /// signer made with the key `signer`, attaching `signer` as the
+    /// transaction's witness (`specs/account_id_commitment.md` section 5.2).
     ///
     /// Checks that the authority is single-key and that
     /// `AccountId::new(signer) == payload.authority`; the signature itself is
-    /// not verified, as in [`Self::build_with_signature`]. The key is the
-    /// witness the transaction carries from the cutover on
-    /// (`specs/account_id_commitment.md` section 5.2).
-    ///
-    /// TODO(account-id cutover): replaces [`Self::build_with_signature`] and
-    /// attaches `signer` as the transaction's witness.
+    /// not verified, as in [`Self::build_with_signature`].
     ///
     /// # Errors
     ///
@@ -3260,8 +3667,38 @@ impl TransactionBuilder {
         {
             return Err(TransactionSignatureError::AuthorityKeyMismatch);
         }
-        Ok(self.build_with_signature(signature))
+        let witness = single_key_witness(signer)?;
+        Ok(self.build_with_witness(signature, witness))
     }
+}
+/// The single-key witness of `key`: its algorithm and payload bytes.
+///
+/// # Errors
+///
+/// [`TransactionSignatureError::AuthorityKeyMismatch`] for a key that cannot
+/// expose its parts, which no key bound to an authority is.
+fn single_key_witness(key: &PublicKey) -> Result<AuthorityWitness, TransactionSignatureError> {
+    let (algorithm, payload) = key
+        .borrowed_parts()
+        .map_err(|_| TransactionSignatureError::AuthorityKeyMismatch)?;
+    Ok(AuthorityWitness::single(algorithm, payload.to_vec()))
+}
+/// The witness of `policy`, once `policy` is checked to control `authority`.
+///
+/// # Errors
+///
+/// [`TransactionSignatureError::AuthorityPolicyMismatch`] when `policy` does
+/// not control `authority`.
+fn bound_policy_witness(
+    authority: &AccountId,
+    policy: &MultisigPolicy,
+) -> Result<AuthorityWitness, TransactionSignatureError> {
+    let controller = AccountController::Multisig(policy.clone());
+    if !authority.is_bound_to(&controller) {
+        return Err(TransactionSignatureError::AuthorityPolicyMismatch);
+    }
+    AuthorityWitness::try_from_controller(&controller)
+        .map_err(|_| TransactionSignatureError::AuthorityPolicyMismatch)
 }
 #[cfg(test)]
 fn test_network_id(seed: u8) -> NetworkId {
@@ -3565,6 +4002,7 @@ mod implementation_cause_tests {
             signature: TransactionSignature(signature(key.as_ref(), &payload)),
             payload,
             multisig_signatures: None,
+            authority_witness: single_key_witness(&public).unwrap(),
         };
         assert_eq!(single.verify_signature(), expected);
         let payload = SealedTransactionCommitmentPayload::new(
@@ -3580,8 +4018,10 @@ mod implementation_cause_tests {
             payload,
         };
         assert_eq!(sealed.verify_signature(), expected);
-        let policy =
-            MultisigPolicy::new(1, vec![MultisigMember::new(public.clone(), 1).unwrap()]).unwrap();
+        let policy = MultisigPolicy::new(1, vec![MultisigMember::new(public, 1).unwrap()]).unwrap();
+        let witness =
+            AuthorityWitness::try_from_controller(&AccountController::Multisig(policy.clone()))
+                .unwrap();
         let payload = TransactionBuilder::new(
             test_network_id(0xB4),
             AccountId::new_multisig(policy),
@@ -3599,8 +4039,9 @@ mod implementation_cause_tests {
             signature: TransactionSignature(signature.clone()),
             payload,
             multisig_signatures: Some(MultisigSignatures::new(vec![MultisigSignature::new(
-                public, signature,
+                0, signature,
             )])),
+            authority_witness: witness,
         };
         assert_eq!(multisig.verify_signature(), expected);
     }

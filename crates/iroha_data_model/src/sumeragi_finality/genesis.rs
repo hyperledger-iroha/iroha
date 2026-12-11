@@ -126,7 +126,9 @@ fn authenticate_with_policy<P: PolicySource>(
     // (`specs/account_id_commitment.md` section 6.10): the signer is the first
     // transaction's bound single key, and a multisig witness has none.
     let signer = &first
-        .authority_witness()
+        .bound_authority_witness()
+        .map_err(|_| "genesis requires one exact signing authority")?
+        .view()
         .single_public_key()
         .map_err(|_| "genesis requires one exact signing authority")?;
     let mut signatures = genesis.signatures();

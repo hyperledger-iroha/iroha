@@ -11840,6 +11840,12 @@ fn validate_moderation_signed_transaction(
     transaction: &SignedTransaction,
     route: ModerationCommandRouteV1,
 ) -> Result<(), Response> {
+    // Live admission comes first (`specs/account_id_commitment.md` section 5.3; review F5
+    // and F6): ordinary admission's checks before step S, then the signature, then this
+    // route's own restrictions. A foreign network is admission's envelope refusal and a
+    // witness that does not bind is `AuthorityWitnessMismatch`, whatever the route checks.
+    crate::routing::submission_pre_signature_checks(&state.state, transaction)
+        .map_err(IntoResponse::into_response)?;
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
@@ -13213,9 +13219,7 @@ async fn submit_repair_signed_transaction(
     if !repair_api_enabled(&state) {
         return feature_disabled("sorafs repair API is not enabled on this node");
     }
-    if let Err(response) =
-        validate_repair_signed_transaction(state.state.network_id_ref(), &transaction, route)
-    {
+    if let Err(response) = validate_repair_signed_transaction(&state.state, &transaction, route) {
         return response;
     }
     match crate::submit_signed_transaction_for_ingress(state, headers, accept, transaction).await {
@@ -13224,11 +13228,15 @@ async fn submit_repair_signed_transaction(
     }
 }
 fn validate_repair_signed_transaction(
-    expected_network: &NetworkId,
+    state: &iroha_core::state::State,
     transaction: &SignedTransaction,
     route: RepairCommandRouteV1,
 ) -> Result<(), Response> {
-    if transaction.network_id() != Some(expected_network) {
+    // Live admission comes first (review F5 and F6): ordinary admission's checks before
+    // step S, then the signature, then this route's own restrictions.
+    crate::routing::submission_pre_signature_checks(state, transaction)
+        .map_err(IntoResponse::into_response)?;
+    if transaction.network_id() != Some(state.network_id_ref()) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             "SoraFS repair transaction network does not match this peer",
@@ -13339,6 +13347,17 @@ fn validate_orderbook_signed_transaction(
     transaction: &SignedTransaction,
     route: OrderbookCommandRouteV1,
 ) -> Result<(), Response> {
+    // Live admission comes first (review F5 and F6): ordinary admission's checks before
+    // step S, then the signature, and only then the route validator's own restrictions
+    // (its network, its canonical-byte ceiling, the instruction and embedded payloads), so
+    // none of them masks an admission refusal. The validator verifies the signature again.
+    crate::routing::submission_pre_signature_checks(&state.state, transaction)
+        .map_err(IntoResponse::into_response)?;
+    transaction.verify_signature().map_err(|_| {
+        orderbook_submission_validation_error_response(
+            SorafsOrderbookSubmissionValidationError::InvalidTransactionSignature,
+        )
+    })?;
     let validated = validate_sorafs_orderbook_submission_transaction_v1(
         transaction,
         route,
@@ -34655,6 +34674,108 @@ mod advert_tests {
             .sign(signer.keypair.private_key())
     }
     #[test]
+    fn orderbook_submission_admits_before_the_route_validator() {
+        // Review F5/F6: the orderbook route admits the transaction (ordinary admission's
+        // checks before step S, then the signature) before its validator's own restrictions,
+        // so none of them masks an admission refusal:
+        // - the forgery input (another key's witness with that key's valid signature over the
+        //   final payload) is refused at W4, not as the validator's signature failure;
+        // - a foreign network is admission's envelope refusal, not the validator's;
+        // - a transaction above the route's canonical-byte ceiling but within the governed
+        //   envelope length (step L) is refused at S when its signature is invalid, and by
+        //   the ceiling only when it is authentic.
+        let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
+        let log = |message: String| -> InstructionBox {
+            iroha_data_model::isi::Log::new(iroha_data_model::level::Level::INFO, message).into()
+        };
+        let transaction = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            log("orderbook witness".to_owned()),
+        );
+        let forged = crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &forged,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("the carried witness does not bind the authority");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
+
+        let mut foreign_builder = TransactionBuilder::new(
+            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xFD; Hash::LENGTH]),
+            )),
+            auth.provider.account.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        foreign_builder.set_ttl(Duration::from_millis(
+            sorafs_node::moderation_orchestrator::MODERATION_TRANSACTION_TTL_MS_V1,
+        ));
+        let foreign = foreign_builder
+            .with_instructions([log("orderbook foreign network".to_owned())])
+            .sign(auth.provider.keypair.private_key());
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &foreign,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("a foreign network is refused");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+
+        let oversized = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            log("x".repeat(
+                iroha_data_model::sorafs::orderbook_submission::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1
+                    + 1024,
+            )),
+        );
+        let encoded = norito::to_bytes(&oversized).expect("encode the oversized transaction");
+        assert!(
+            encoded.len()
+                > iroha_data_model::sorafs::orderbook_submission::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1
+        );
+        let governed = app
+            .state
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get();
+        assert!(
+            u64::try_from(encoded.len()).expect("length fits") < governed,
+            "the fixture stays within the governed envelope length (step L)"
+        );
+        let mut resigned = oversized.clone();
+        resigned.set_signature(iroha_data_model::transaction::TransactionSignature(
+            iroha_crypto::SignatureOf::new(auth.buyer.keypair.private_key(), resigned.payload()),
+        ));
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &resigned,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("an invalid signature is refused");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &oversized,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("an authentic transaction above the route ceiling is refused");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    #[test]
     fn moderation_command_contract_requires_exact_network_signature_route_and_one_instruction() {
         let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
         let assignment: InstructionBox = AcceptSorafsModerationJurorAssignment::new(
@@ -34718,17 +34839,28 @@ mod advert_tests {
             ModerationCommandRouteV1::AcceptAssignment,
         )
         .expect_err("cross-network moderation transaction must fail before ingress");
+        // Live admission precedes the route's own checks (review F5): the foreign network
+        // is admission's envelope refusal.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let substituted = transaction
-            .clone()
-            .with_authority(auth.buyer.account.clone());
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+        // The forgery input: another key's witness with that key's valid signature over the
+        // final payload, refused at W4 before any signature is verified (review F6).
+        let substituted =
+            crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
         let response = validate_moderation_signed_transaction(
             &app,
             &substituted,
             ModerationCommandRouteV1::AcceptAssignment,
         )
         .expect_err("authority substitution must invalidate the signed envelope");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
         let exact_instruction = || {
             AcceptSorafsModerationJurorAssignment::new(
                 "case-route-1".to_owned(),
@@ -34797,6 +34929,63 @@ mod advert_tests {
         )
         .expect_err("metadata variation must fail the exact signed-envelope policy");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    #[tokio::test]
+    async fn moderation_http_route_refuses_a_forged_witness_before_local_custody() {
+        // Review round 3B, F2: the forgery input (another key's witness with that key's valid
+        // signature over the final payload) sent through the real moderation HTTP handler,
+        // not only its validator, is refused at W4 with the admission reject code and leaves
+        // the queue empty. The honest assignment through the same handler passes admission
+        // and the route's own checks.
+        use iroha_version::codec::EncodeVersioned as _;
+        let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
+        let honest = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            AcceptSorafsModerationJurorAssignment::new(
+                "case-http-1".to_owned(),
+                "round-1".to_owned(),
+                [0x52; 32],
+            )
+            .into(),
+        );
+        let forged = crate::forged_witness_transaction_for_test(&honest, &auth.buyer.keypair);
+        let post = |transaction: &SignedTransaction| {
+            axum::Router::new()
+                .route(
+                    "/moderation/assignment",
+                    axum::routing::post(handle_post_sorafs_moderation_ballot_assignment_accept),
+                )
+                .with_state(app.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/moderation/assignment")
+                        .header(
+                            axum::http::header::CONTENT_TYPE,
+                            crate::utils::NORITO_MIME_TYPE,
+                        )
+                        .body(axum::body::Body::from(transaction.encode_versioned()))
+                        .expect("moderation request"),
+                )
+        };
+        let response = post(&forged).await.expect("the real handler answers");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
+        assert_eq!(app.queue.active_len(), 0);
+        let response = post(&honest).await.expect("the real handler answers");
+        assert!(
+            !matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+            ),
+            "the honest assignment passes admission and the route's checks: {:?} {:?}",
+            response.status(),
+            response.headers().get("x-iroha-reject-code")
+        );
     }
     #[test]
     fn moderation_command_contract_rejects_appellant_juror_and_noncanonical_payload_substitution() {
@@ -34932,12 +35121,9 @@ mod advert_tests {
         )
         .with_instructions([report.clone(), report])
         .sign(auth.provider.keypair.private_key());
-        let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
-            &multiple,
-            RepairCommandRouteV1::Report,
-        )
-        .expect_err("multiple repair instructions must be rejected before ingress");
+        let response =
+            validate_repair_signed_transaction(&app.state, &multiple, RepairCommandRouteV1::Report)
+                .expect_err("multiple repair instructions must be rejected before ingress");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let claim: InstructionBox = ApplySorafsRepairTaskAction::new(
             "REP-ROUTE-1".to_owned(),
@@ -34955,14 +35141,10 @@ mod advert_tests {
         )
         .with_instructions([claim])
         .sign(auth.provider.keypair.private_key());
-        validate_repair_signed_transaction(
-            app.state.network_id_ref(),
-            &transaction,
-            RepairCommandRouteV1::Claim,
-        )
-        .expect("matching claim route must pass pre-ingress contract validation");
+        validate_repair_signed_transaction(&app.state, &transaction, RepairCommandRouteV1::Claim)
+            .expect("matching claim route must pass pre-ingress contract validation");
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &transaction,
             RepairCommandRouteV1::Fail,
         )
@@ -34985,22 +35167,33 @@ mod advert_tests {
         )])
         .sign(auth.provider.keypair.private_key());
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &wrong_network,
             RepairCommandRouteV1::Claim,
         )
         .expect_err("cross-network repair transaction must fail before ingress");
+        // Live admission precedes the route's own checks (review F5): the foreign network
+        // is admission's envelope refusal.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let substituted = transaction
-            .clone()
-            .with_authority(auth.buyer.account.clone());
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+        // The forgery input: another key's witness with that key's valid signature over the
+        // final payload, refused at W4 before any signature is verified (review F6).
+        let substituted =
+            crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &substituted,
             RepairCommandRouteV1::Claim,
         )
         .expect_err("authority substitution must invalidate the repair envelope");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
     }
     #[test]
     fn orderbook_submission_validation_preserves_http_error_classes() {

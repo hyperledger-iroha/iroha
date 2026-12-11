@@ -1697,6 +1697,10 @@ fn pgc_attachment_error(
         BootstrapError::Custody(CustodyError::Signature(
             iroha_data_model::transaction::signed::TransactionSignatureError::UnsupportedImplementation(original),
         )) => ExecutionAttemptError::Deferred(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into()),
+        // The witness diagnostic is not committed: the refusal carries fixed text.
+        BootstrapError::Custody(CustodyError::Signature(
+            iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_),
+        )) => ExecutionAttemptError::Rejected(invalid_privacy_parameter("privacy PGC bootstrap proof verification failed: malformed transaction authority witness".to_owned())),
         BootstrapError::NativeRead(crate::privacy_engines::anonymous_pgc::AnonymousPgcReadError::Codec(original)) => canonical_decode_attempt_error(original, |error| invalid_privacy_parameter(format!("privacy PGC bootstrap proof verification failed: original canonical decoding: {error}"))),
         BootstrapError::Encoding(original) => canonical_decode_attempt_error(original, |error| invalid_privacy_parameter(format!("privacy PGC canonical encoding failed: {error}"))),
         original => ExecutionAttemptError::Rejected(invalid_privacy_parameter(format!("privacy PGC bootstrap proof verification failed: {original}"))),
@@ -6144,6 +6148,35 @@ mod tests {
             1_800_000_000_000,
             0,
         )
+    }
+
+    /// Two real step W3 refusals with different diagnostics project one committed PGC
+    /// refusal carrying fixed text, never the rule or decoder that failed (review round 3A,
+    /// A9).
+    #[test]
+    fn malformed_witness_refusals_project_one_pgc_reason() {
+        use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+        let state = governance_execution_state();
+        let mut block = state.block(governance_execution_header(&state));
+        let mut transaction = block.transaction();
+        let [first, second] = crate::unit_test_support::malformed_witness_errors();
+        assert_ne!(first.to_string(), second.to_string());
+        let [first, second] = [first, second].map(|error| {
+            format!(
+                "{:?}",
+                pgc_attachment_error(
+                    &mut transaction,
+                    BootstrapError::Custody(CustodyError::Signature(error)),
+                )
+            )
+        });
+        assert_eq!(first, second);
+        assert!(
+            first.contains(
+                "privacy PGC bootstrap proof verification failed: malformed transaction authority witness"
+            ),
+            "{first}"
+        );
     }
 
     #[test]

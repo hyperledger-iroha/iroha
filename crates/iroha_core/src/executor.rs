@@ -6468,7 +6468,9 @@ impl Executor {
                 .as_any()
                 .is::<AppendSorafsStreamTokenReputationJournalEntry>()
             || transaction.network_id() != Some(state_transaction.network_id())
-            || transaction.multisig_signatures().is_some()
+            // The authority class, never the unsigned bundle (`specs/account_id_commitment.md`
+            // section 5.2): step W2b admits a bundle only on a multisig authority, which this
+            // single-key check excludes.
             || !Self::is_single_ed25519_authority(transaction.authority())
             || state_transaction.current_network_entrypoint_hash
                 != Some(transaction.hash_as_entrypoint())
@@ -11294,6 +11296,96 @@ mod runtime_fault_origin_tests {
         assert_eq!(
             validate_executor_rejection_origin(native_permission.clone()),
             native_permission
+        );
+    }
+}
+#[cfg(test)]
+mod reputation_exemption_tests {
+    //! The stream-token reputation exemption reads the authority class, never the unsigned
+    //! bundle (`specs/account_id_commitment.md` section 5.2; review round 1, item 12).
+    use super::*;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        isi::Log,
+        transaction::{
+            FeePaymentIntent, SignedTransaction, TransactionBuilder,
+            signed::{MultisigSignature, MultisigSignatures, TransactionSignatureError},
+        },
+    };
+    use iroha_logger::Level;
+
+    /// The exemption's authority filter before the account-ID cutover: a bundle or an authority
+    /// that is not single-key Ed25519 excluded the transaction.
+    fn excluded_by_bundle_or_class(tx: &SignedTransaction) -> bool {
+        tx.multisig_signatures().is_some() || !Executor::is_single_ed25519_authority(tx.authority())
+    }
+    /// The filter now: the authority class alone.
+    fn excluded_by_class(tx: &SignedTransaction) -> bool {
+        !Executor::is_single_ed25519_authority(tx.authority())
+    }
+
+    #[test]
+    fn the_class_filter_equals_the_bundle_filter_on_every_admitted_input() {
+        let network = crate::unit_test_support::synthetic_network_id("reputation exemption");
+        let single = |algorithm: Algorithm| {
+            let keys = KeyPair::try_random_with_algorithm(algorithm).expect("fixture key");
+            TransactionBuilder::new(
+                network,
+                AccountId::new(keys.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "reputation exemption".into())])
+            .sign(keys.private_key())
+        };
+        let members = [Algorithm::Ed25519, Algorithm::Ed25519]
+            .map(|algorithm| KeyPair::try_random_with_algorithm(algorithm).expect("member key"));
+        let policy = MultisigPolicy::new(
+            2,
+            members
+                .iter()
+                .map(|member| MultisigMember::new(member.public_key().clone(), 1).unwrap())
+                .collect(),
+        )
+        .expect("a two-member policy");
+        let multisig = TransactionBuilder::new(
+            network,
+            AccountId::new_multisig(policy.clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "reputation exemption".into())])
+        .sign_multisig_with_policy(&policy, members.each_ref().map(KeyPair::private_key));
+        // Every input admission accepts (steps W1 to W4, the bundle checks and S pass): the
+        // two filters agree on each.
+        for (case, tx) in [
+            ("single Ed25519", single(Algorithm::Ed25519)),
+            ("single secp256k1", single(Algorithm::Secp256k1)),
+            ("multisig with its bundle", multisig),
+        ] {
+            tx.verify_signature().expect(case);
+            assert_eq!(
+                excluded_by_class(&tx),
+                excluded_by_bundle_or_class(&tx),
+                "{case}"
+            );
+        }
+        // The one input on which they differ, a bundle on a single-key Ed25519 authority, is
+        // refused at step W2b, so the exemption never sees it.
+        let original = single(Algorithm::Ed25519);
+        let extra = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).expect("extra key");
+        let mut stray = original.clone();
+        stray.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            0,
+            iroha_crypto::SignatureOf::try_new(extra.private_key(), original.payload())
+                .expect("a signature"),
+        )]));
+        assert_ne!(
+            excluded_by_class(&stray),
+            excluded_by_bundle_or_class(&stray)
+        );
+        assert_eq!(
+            stray.verify_signature(),
+            Err(TransactionSignatureError::UnexpectedMultisigSignatures)
         );
     }
 }

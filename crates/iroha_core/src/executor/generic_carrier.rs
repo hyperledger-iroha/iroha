@@ -6,14 +6,18 @@ use crate::runtime::generic_carriers::{admission, execution};
 
 /// Verify the borrowed ordinary signed intent, without importing a query-only frame profile.
 ///
-/// The signer key is the transaction's bound single-key witness
-/// (`specs/account_id_commitment.md` sections 5.2 and 5.3): the authority is single key, the
-/// witness is a single key that binds it, and no multisig bundle is attached. The witness is
-/// decoded into a key only after the payload hash, so this costs one key decode that reading the
-/// key embedded in the authority did not; a key this build does not implement defers exactly as
-/// its signature verification did.
+/// The source passes `specs/account_id_commitment.md` section 5.3 as its own verification
+/// (section 5.2): step L under `limits`, then the single-key witness after steps W1 to W4 (the
+/// authority is single key, the witness is a structurally valid single key that binds it, and no
+/// multisig bundle is attached), then step A: `policy`, the committed crypto admission policy,
+/// must allow the key's algorithm. A missing policy is a local invariant violation and defers.
+/// The witness is decoded into a key only after the payload hash, so this costs one key decode
+/// that reading the key embedded in the authority did not; a key this build does not implement
+/// defers exactly as its signature verification did.
 fn verify_source_signature(
     signed: &SignedTransaction,
+    limits: &iroha_data_model::parameter::TransactionParameters,
+    policy: Option<&iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
 ) -> Result<(), ExecutionAttemptError<ValidationFail>> {
     let rejected =
         || ValidationFail::NotPermitted("carrier requires its original ordinary signature".into());
@@ -26,15 +30,31 @@ fn verify_source_signature(
         .payload()
         .validate_fee_payment_intent()
         .map_err(|_| rejected())?;
-    let witness = signed.authority_witness();
-    if signed.authority().class() != iroha_data_model::account::AccountClass::SingleKey
-        || !matches!(
-            witness,
-            iroha_data_model::account::AuthorityWitnessRef::Single { .. }
-        )
-        || signed.multisig_signatures().is_some()
-        || !witness.binds(signed.authority())
-    {
+    // A count of the length that this node's encode-work budget refused defers; a completed
+    // limit violation is the carrier's refusal.
+    crate::tx::AcceptedTransaction::ensure_admission_limits(signed, limits, None).map_err(
+        |fail| match fail.into_execution_deferred() {
+            Ok(original) => ExecutionAttemptError::Deferred(original),
+            Err(_) => ExecutionAttemptError::Rejected(rejected()),
+        },
+    )?;
+    let witness = match signed.bound_authority_witness() {
+        Ok(bound)
+            if signed.authority().class() == iroha_data_model::account::AccountClass::SingleKey =>
+        {
+            bound.view()
+        }
+        _ => return Err(rejected().into()),
+    };
+    let iroha_data_model::account::AuthorityWitnessRef::Single { algorithm, .. } = witness else {
+        return Err(rejected().into());
+    };
+    let Some(policy) = policy else {
+        return Err(ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+        ));
+    };
+    if !policy.allows(algorithm) {
         return Err(rejected().into());
     }
     let hash = iroha_crypto::HashOf::try_new(signed.payload())
@@ -142,7 +162,12 @@ impl Executor {
                 "carrier source differs from the original signed entrypoint".into(),
             ));
         }
-        verify_source_signature(signed)
+        // Steps L and A read what the block's admission read: the parameters before the
+        // block. The policy is an owned copy, so that the mapping below may borrow `state`
+        // mutably.
+        let limits = state.world.parameters.get_before_block().transaction();
+        let policy = state.crypto_admission_policy().ok().cloned();
+        verify_source_signature(signed, &limits, policy.as_ref())
             .map_err(|attempt| state.attempt_error_to_validation_fail(attempt))?;
         let gas_limit = gas_limit_md.ok_or_else(|| {
             ValidationFail::NotPermitted("missing gas limit in fee payment intent".into())

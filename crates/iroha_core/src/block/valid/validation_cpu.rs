@@ -137,6 +137,17 @@ fn original_proposal(state: &Arc<State>, network: NetworkId, shared: bool) -> Ve
             &signed.encode_versioned(),
         )
         .unwrap();
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(
+                    &network,
+                    parameters.sumeragi().max_clock_drift(),
+                    parameters.transaction(),
+                    policy,
+                    &crate::tx::AdmissionTime::fixed_for_test(signed.creation_time()),
+                )
+                .is_some()
+        );
         assert!(decoded.record_verified_ed25519(state, policy).is_some());
         contexts.push(ExternalExecutionContext::new(
             signed.hash_as_entrypoint(),
@@ -263,13 +274,20 @@ fn measure_snapshot(
                             &prepared,
                             snapshot.pipeline_cfg.signature_batch_max_ed25519,
                             pool,
+                            &crate::tx::BatchGate {
+                                expected_network_id: state.network_id_ref(),
+                                max_clock_drift: snapshot.max_clock_drift,
+                                limits: snapshot.tx_params,
+                                admission_policy: Some(policy),
+                                now: block.header().creation_time(),
+                            },
+                            &mut vec![None; prepared.len()],
                         )
                     })
                     .join()
                     .unwrap()
             })
-        })
-        .unwrap();
+        });
         assert!(checked.iter().all(|checked| *checked));
         let (committed, carriers) = sample(round, shape, mode, "replay", || {
             let transactions = state.transactions.view();

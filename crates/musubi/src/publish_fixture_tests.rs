@@ -816,7 +816,13 @@ fn compact_release_envelope_authority_witness_is_the_bound_witness_of_the_publis
     let witness = envelope
         .authority_witness(&request)
         .expect("single-key publisher witness");
-    assert_eq!(witness, signed.authority_witness());
+    assert_eq!(
+        witness,
+        signed
+            .bound_authority_witness()
+            .expect("the release transaction's witness binds the publisher")
+            .view()
+    );
     assert!(witness.binds(&request.publisher));
     let (_, publisher_keypair) = account(20);
     assert_eq!(

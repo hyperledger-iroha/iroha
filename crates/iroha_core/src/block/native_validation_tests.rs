@@ -373,6 +373,113 @@ fn native_validation_rechecks_signature_despite_forged_positive_cache_entry() {
 }
 
 #[test]
+fn native_validation_refuses_a_forged_witness_before_its_ed25519_precheck() {
+    // The forgery input of `specs/account_id_commitment.md` section 4: the user's authority with
+    // another Ed25519 key as witness and that key's valid signature. The block's Ed25519 group
+    // precheck gets no key for it, and admission refuses it at step W4.
+    let fixture = NativeValidationFixture::new();
+    let attacker = KeyPair::from_seed(vec![0x7C; 32], Algorithm::Ed25519);
+    let forged = crate::unit_test_support::forged_witness_transaction(
+        &fixture.transaction(2_001, None),
+        &attacker,
+    );
+    let proposal = fixture.proposal(vec![forged], fixture.cadence());
+    let (_, error) = fixture
+        .validate(proposal)
+        .unpack(|_| {})
+        .err()
+        .expect("a forged witness must not validate");
+    assert!(
+        matches!(
+            &*error,
+            BlockValidationError::TransactionAccept(AcceptTransactionFail::SignatureVerification(
+                failure
+            )) if failure.code() == crate::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fixture.chain.state().view().height(), 2);
+}
+
+/// Every check before step S keeps precedence over the signature at the block boundary
+/// (`specs/account_id_commitment.md` section 5.3; review round 1, item 4). An expired
+/// transaction and one carrying retired fee metadata, each with a signature by another key,
+/// are refused for the expiry and for the fee intent, not for the signature, although the
+/// block's Ed25519 group precheck would fail their equations.
+#[test]
+fn native_validation_refuses_combined_faults_with_the_earlier_check() {
+    let fixture = NativeValidationFixture::new();
+    let stranger = KeyPair::from_seed(vec![0x7D; 32], Algorithm::Ed25519);
+    let badly_signed = |mut tx: SignedTransaction| {
+        tx.set_signature(iroha_data_model::transaction::signed::TransactionSignature(
+            iroha_crypto::SignatureOf::try_new(stranger.private_key(), tx.payload())
+                .expect("a signature by another key"),
+        ));
+        tx
+    };
+    let mut retired = Metadata::default();
+    retired.insert(
+        "fee_sponsor".parse().expect("valid metadata key"),
+        iroha_primitives::json::Json::new("retired".to_owned()),
+    );
+    // The signing builders refuse retired fee metadata, so the stranger's signature is
+    // attached to the built payload directly.
+    let retired_fee_badly_signed = {
+        let mut builder = TransactionBuilder::new(
+            fixture.chain.network_id(),
+            AccountId::new(fixture.user.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(Duration::from_millis(2_001));
+        let builder = builder
+            .with_instructions([Log::new(Level::INFO, "native combined faults".to_owned())])
+            .with_metadata(retired);
+        let signature =
+            iroha_crypto::Signature::try_new(stranger.private_key(), &builder.payload_hash_bytes())
+                .expect("a signature by another key");
+        builder
+            .try_build_with_signature(signature, fixture.user.public_key())
+            .expect("the fixture key controls its account")
+    };
+    let expired = |fail: &AcceptTransactionFail| {
+        matches!(fail, AcceptTransactionFail::TransactionExpired { .. })
+    };
+    let fee_intent = |fail: &AcceptTransactionFail| {
+        matches!(
+            fail,
+            AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == crate::tx::SignatureRejectionCode::MalformedSignature
+                    && failure.detail.contains("fee_sponsor")
+        )
+    };
+    let cases: [(
+        &str,
+        SignedTransaction,
+        &dyn Fn(&AcceptTransactionFail) -> bool,
+    ); 2] = [
+        (
+            "expired",
+            badly_signed(fixture.transaction(1_001, Some(1))),
+            &expired,
+        ),
+        (
+            "retired fee metadata",
+            retired_fee_badly_signed,
+            &fee_intent,
+        ),
+    ];
+    for (case, tx, expected) in cases {
+        let proposal = fixture.proposal(vec![tx], fixture.cadence());
+        let (_, error) = fixture.validate(proposal).unpack(|_| {}).err().expect(case);
+        assert!(
+            matches!(&*error, BlockValidationError::TransactionAccept(fail) if expected(fail)),
+            "{case}: {error:?}"
+        );
+    }
+    assert_eq!(fixture.chain.state().view().height(), 2);
+}
+
+#[test]
 fn native_validation_uses_canonical_block_time_for_ttl() {
     let fixture = NativeValidationFixture::new();
     let tx = fixture.transaction(2_001, Some(60_000));

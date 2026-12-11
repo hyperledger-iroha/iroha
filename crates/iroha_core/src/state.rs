@@ -12534,7 +12534,7 @@ fn stateless_validation_cache_warm_entry(
     max_clock_drift_ms: u128,
 ) -> Option<StatelessValidationCacheWarmEntry> {
     let prepared = tx.stateless_cache_metadata()?;
-    prepared.single_ed25519_key?;
+    prepared.single_ed25519_key.decoded_key()?;
     let expires_at_ms = tx
         .time_to_live()
         .and_then(|ttl| tx.creation_time().checked_add(ttl))

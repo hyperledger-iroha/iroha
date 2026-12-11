@@ -113,7 +113,11 @@ fn main() -> Result<()> {
             if frame != fs::read(d.join("authority.nrt"))? {
                 return Err("captured identity differs from the caller".into());
             }
-            let AuthorityWitnessRef::Single { key, .. } = tx.authority_witness() else {
+            let AuthorityWitnessRef::Single { key, .. } = tx
+                .bound_authority_witness()
+                .map_err(|_| "authority witness does not bind the authority")?
+                .view()
+            else {
                 return Err("expected single key".into());
             };
             print!("Authority {} {used}", block.header().height());

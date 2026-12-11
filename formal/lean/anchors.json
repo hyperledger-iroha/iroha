@@ -907,7 +907,7 @@
   "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs::fn consume_origin": "662b35b15b5fdc914bfb94ebffb4acd8143a70de278f70cfbcdd45a665241786",
   "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs::impl Execute for AdvanceMusubiPinOutboxV1": "241692d84c58ead1e1d1d80bc464d1e6d0500cfd18724c0b06eecdfd274fd10f",
   "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs::impl Execute for CheckMusubiPinOutboxV1": "df217a9015dc0a64be89eec8812a4274632d25770fb68ff444f0ddf876d915e6",
-  "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs::pub fn capture_pin_outbox_operation_origin(": "2b9ae4b390e607eea8e7d873e43f87e649abc08055cab96bbcc64c9b3a0e0622",
+  "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs::pub fn capture_pin_outbox_operation_origin(": "35d712ea3aa15955e37bbc69983eef49947135ed1e9a66bf83cf1105813e3cc2",
   "crates/iroha_core/src/smartcontracts/isi/musubi/replication_binding.rs::pub fn validate_replication_order_archive_binding<": "621bd3920e5ce2eb5ef147e188cb001407d0e6a86f51af93525c80060c01a9df",
   "crates/iroha_core/src/smartcontracts/isi/nft.rs::fn is_permission_nft_associated(": "319f0f40f9ad581df5beb375577f097deb8422c6e4303abac696492536e34912",
   "crates/iroha_core/src/smartcontracts/isi/nft.rs::impl Execute for Register<Nft>": "bf76710138953869ace659adc30b831d939f209579a395d3b9622ad89b31c491",

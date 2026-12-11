@@ -1163,6 +1163,106 @@
       ]
     }
   ],
+  "declared_cutovers": [
+    {
+      "id": "account_id_commitment",
+      "date": "2026-12-11",
+      "contract": "specs/account_id_commitment.md",
+      "section": "9.1",
+      "surfaces": [
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "AccountId bytes in every transaction, entrypoint, query and block; the SignedTransaction, SignedQuery and SignedSealedTransactionCommitment layouts carry the controller witness, and a MultisigSignature entry carries a member index into the witness policy and a signature in place of the member key."
+        },
+        {
+          "surface": "state_layout",
+          "cutover": "fresh_genesis",
+          "change": "Every storage, event and instruction definition containing AccountId, including world.accounts, so specs/runtime_baseline_catalog.json is regenerated; the new world.account_controllers; NewAccount; MultisigAccountState and MultisigSpec without stored policy fields."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "World keys, order and root."
+        },
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Signed genesis manifests and profile literals name accounts by their I105 commitment literals."
+        },
+        {
+          "surface": "execution_semantics",
+          "cutover": "fresh_genesis",
+          "change": "Account work geometry in the frozen relations; the per-byte fee basis, payload plus witness; the controller-record gas; the admission order and its multisig member rule; the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of MultisigRegister's foreign-anchor rekey, and the Register<Account> refusal order; the stream-token gateway Check refuses two accounts that share a key in roles() (BindingMismatch) instead of the stateless check (Invalid)."
+        },
+        {
+          "surface": "abi",
+          "cutover": "contract_redeployment",
+          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Contracts are redeployed inside Taira's fresh genesis and Minamoto's adoption."
+        },
+        {
+          "surface": "proof",
+          "cutover": "fresh_genesis_when_stored",
+          "change": "KAGEMUSHA account digests and enrollment originals digests change value with unchanged circuit shapes; FASTPQ public transfer statements and balance keys encode AccountId, so their values change."
+        }
+      ],
+      "change": "AccountId becomes a fixed 50-byte commitment to its controller: a class header (0x04 single key, 0x0C multisig, 0x14 protocol), a curve byte and a BLAKE2b-384 digest. The ID no longer embeds a key or a multisig policy. Transactions, signed queries and sealed commitments carry the controller as a witness bound to the ID, a multisig signature names its signer by an index into the witness policy's members, and a multisig policy has one stored source, world.account_controllers.",
+      "replacement": "Direct. The embedded-controller layout (account headers 0x02 and 0x0A) and every API that derives a controller from an ID (specs/account_id_commitment.md section 4) are deleted, with no decoder, alias, version dispatch or migration shim. The retired-layout decoder exists afterwards only inside Minamoto's one-time adoption import, under predecessor_ names, and is deleted after the adoption (section 9.3.6).",
+      "series": "A declared series of compiling commits, beginning with the one that adds this entry, carries and checks every witness while the ID still embeds its controller; one commit flips the representation; a final commit regenerates the artifacts below, deletes the retired layout and records the regenerated pinned history's history_sha256 (specs/account_id_commitment.md section 9.4). No series commit is deployable to Taira's current chain.",
+      "regenerate": [
+        "fixtures/account/address_vectors.json (format version 2)",
+        "fixtures/account/multisig_wire_v1.json",
+        "fixtures/account/offchain_signing_vectors.json",
+        "SDK fixtures and bindings",
+        "the provider literals of fixtures/oracle/: the price and twitter-follow fixtures by the ignored regenerate_follow_reference_fixtures in crates/iroha_data_model/tests/oracle_reference_fixtures.rs, the social-follow fixtures by hand",
+        "norito.md where it shows account bytes",
+        "schema identities and OpenAPI",
+        "specs/runtime_baseline_catalog.json",
+        "fixtures/core/first_release_history and pinned_history.history_sha256",
+        "deployment genesis files and profile literals",
+        "Kotodama goldens and fixtures",
+        "the ABI V1 hash golden crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs and every carrier of the abi surface (specs/account_id_commitment.md section 6.6), in the series commit that changes the ABI hash (section 9.4, series step 5) rather than in the regeneration commit",
+        "the SCCP vectors of specs/account_id_commitment.md section 6.8",
+        "FASTPQ transfer-statement and balance-key fixtures",
+        "the Core gas goldens: the gas.rs unit tests and crates/iroha_core/tests/isi_gas_fees.rs (the IVM gas schedule hashes bind the opcode table, the formula parameters, the staged phases and the per-syscall metering registry but no argument string, and no metering record changes, so they do not move)",
+        "the re-measured transaction constants",
+        "specs/zk_resource_contract.json for ACCOUNT_FAUCET_POLICY_MAX_BYTES, MAX_TRANSACTION_SIGNER_BYTES and MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES, checked by scripts/check_zk_resource_contract.py",
+        "the retired-layout account literals in crates/iroha_config/src/parameters/defaults.rs: pipeline::GAS_TECH_ACCOUNT_ID, which nexus::fees::FEE_SINK_ACCOUNT_ID reuses, and nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID",
+        "the Lean instruction catalog anchors of changed handlers (scripts/formal/isi_catalog.py)",
+        "specs/sumeragi.md Appendix E",
+        "the pinned frames that specs/account_id_commitment.md section 9.1 lists as failing from a series step until regeneration",
+        "what Taira's fresh genesis also invalidates (specs/account_id_commitment.md section 9.2 inventory)"
+      ],
+      "networks": [
+        {
+          "network": "Taira",
+          "path": "fresh_genesis",
+          "statement": "Taira takes a fresh genesis and enters the live-upgrade foundation by genesis, the one exception to its no-reset rule (specs/live_runtime_upgrades.md section 13; specs/account_id_commitment.md section 9.2). Its current history, adoption record and checkpoint become an obsolete history kept as evidence, never as input."
+        },
+        {
+          "network": "Minamoto",
+          "path": "foundation_adoption",
+          "statement": "Minamoto, which has not adopted the foundation, adopts it and this layout together at one governed checkpoint. Its one-time adoption import re-keys its State, its blocks up to the checkpoint stay predecessor history verified only with the archived release, and the import is deleted after the adoption (specs/account_id_commitment.md section 9.3)."
+        }
+      ],
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "Every frame of the pinned history names accounts in the embedded layout, so it does not replay after the flip. The regeneration commit captures a new pinned history and records its history_sha256; until then the pinned history and its digest are those of the previous build.",
+      "pending": [
+        {
+          "field": "declared_abi_cutover.abi_hash and change",
+          "set_by": "the series commit that changes the IVM ABI (specs/account_id_commitment.md section 9.4, phase 2, step 5), together with every carrier the abi surface lists"
+        },
+        {
+          "field": "pinned_history.history_sha256",
+          "set_by": "the regeneration commit (section 9.4, phase 4), after capture_pinned_first_release_history"
+        },
+        {
+          "field": "retired_identifiers",
+          "set_by": "the commits that delete the section 4 APIs and the embedded layout, each listing what it removed"
+        }
+      ]
+    }
+  ],
   "declared_proof_cutovers": [
     {
       "surface": "proof",

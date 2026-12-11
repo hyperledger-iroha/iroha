@@ -17,7 +17,7 @@
 //! per-signer and framing bytes that `maximal_action_context_constants_are_the_measured_worst_case`
 //! derives here from actual signed transactions. When last measured, the largest required context
 //! at the defaults (the full statement with sixteen ML-DSA-87 signers and the largest admissible
-//! fee intent and the flag-required metadata) made a 10,024,062-byte transaction, 461,698 bytes
+//! fee intent and the flag-required metadata) made a 9,982,792-byte transaction, 502,968 bytes
 //! below the cap. The tests print every
 //! measurement (`MAXIMUM_PROOF_ENVELOPE`, `MAXIMUM_STATEMENT_ENVELOPE`, `ACTION_CONTEXT`) and
 //! assert the caps and the derived constants.

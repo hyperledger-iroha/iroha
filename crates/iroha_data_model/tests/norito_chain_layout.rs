@@ -364,17 +364,24 @@ fn compact_chain_payload_sizes_stay_within_budget() {
     let tx = sample_transaction(8);
     let entrypoint = TransactionEntrypoint::from(sample_transaction(8));
     let block = sample_block(4, 4);
+    // The transaction and entrypoint budgets include the authority witness
+    // field (`specs/account_id_commitment.md` section 5.2): the sample's
+    // Ed25519 witness is 50 bytes plus a one-byte compact length prefix.
+    assert_eq!(tx.carried_authority_witness().encoded_len().ok(), Some(50));
+    let tx_len = tx.encode_versioned().len();
     assert!(
-        tx.encode_versioned().len() <= 1050,
-        "signed transaction compact versioned payload grew beyond budget"
+        tx_len <= 1050 + 51,
+        "signed transaction compact versioned payload grew beyond budget: {tx_len}"
     );
+    let entrypoint_len = entrypoint.encode_versioned().len();
     assert!(
-        entrypoint.encode_versioned().len() <= 1060,
-        "transaction entrypoint compact versioned payload grew beyond budget"
+        entrypoint_len <= 1060 + 51,
+        "transaction entrypoint compact versioned payload grew beyond budget: {entrypoint_len}"
     );
+    let block_len = block.encode_wire().expect("encode signed block wire").len();
     assert!(
-        block.encode_wire().expect("encode signed block wire").len() <= 8800,
-        "signed block compact wire payload grew beyond budget"
+        block_len <= 8800,
+        "signed block compact wire payload grew beyond budget: {block_len}"
     );
 }
 #[test]

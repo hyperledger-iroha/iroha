@@ -8,8 +8,10 @@
 //! over the bytes as given (step W4), and admission builds a `PublicKey` only
 //! for the keys a transaction uses (step A).
 //!
-//! [`AuthorityWitness`] owns the bytes; [`AuthorityWitnessRef`] borrows them,
-//! and is what `SignedTransaction::authority_witness` returns.
+//! [`AuthorityWitness`] owns the bytes; [`AuthorityWitnessRef`] borrows them.
+//! A transaction yields its witness's view only after steps W1 to W4
+//! (`SignedTransaction::bound_authority_witness`); its carried value is
+//! otherwise opaque (`SignedTransaction::carried_authority_witness`).
 //!
 //! [`AuthorityWitnessRef::single_public_key`] and [`CommitmentMember::public_key`]
 //! are step A's one conversion of witness bytes into a `PublicKey`: call them
@@ -21,12 +23,14 @@
 //! (section 11 item 10; `json`). [`AuthorityWitnessRef::check_structure`] is
 //! step W3.
 //!
-//! TODO(account-id cutover): until then a transaction carries no witness
-//! field: its authority `AccountId` embeds the controller, and the borrowed
-//! view is built from that controller (`MemberSource::Controller`). At the
-//! cutover `SignedTransaction` gains `authority_witness: AuthorityWitness`, the
-//! view borrows it, and [`AuthorityWitnessRef::binds`] compares commitment
-//! bytes.
+//! `SignedTransaction` carries its authority's witness as its
+//! `authority_witness` field. `SignedTransaction::bound_authority_witness`
+//! borrows it after steps W1 to W4; `SignedTransaction::carried_authority_witness`
+//! exposes it unchecked, for encoding and size accounting, without its keys.
+//!
+//! TODO(account-id cutover): until then the authority `AccountId` still embeds
+//! its controller, and [`AuthorityWitnessRef::binds`] compares the witness with
+//! that controller; at the cutover it compares commitment bytes.
 
 use iroha_crypto::{Algorithm, PublicKey, UnsupportedImplementation, error::ParseError};
 use iroha_schema::IntoSchema;
@@ -49,7 +53,19 @@ mod json;
 /// Nothing is validated on construction or by the Norito and JSON decoders:
 /// the bytes are the ones encoded, and step W3
 /// ([`AuthorityWitnessRef::check_structure`]) checks their structure.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Encode,
+    Decode,
+    IntoSchema,
+    norito::NoritoSchema,
+)]
 #[norito(decode_from_slice)]
 #[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitness")]
 pub enum AuthorityWitness {
@@ -67,7 +83,19 @@ pub enum AuthorityWitness {
 }
 
 /// The policy of a multisig witness, with its members in the order encoded.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Encode,
+    Decode,
+    IntoSchema,
+    norito::NoritoSchema,
+)]
 #[norito(decode_from_slice)]
 #[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitnessPolicy")]
 pub struct AuthorityWitnessPolicy {
@@ -77,7 +105,19 @@ pub struct AuthorityWitnessPolicy {
 }
 
 /// One member of a multisig witness.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Encode,
+    Decode,
+    IntoSchema,
+    norito::NoritoSchema,
+)]
 #[norito(decode_from_slice)]
 #[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitnessMember")]
 pub struct AuthorityWitnessMember {
@@ -164,13 +204,10 @@ pub struct AuthorityWitnessPolicyRef<'a> {
 enum MemberSource<'a> {
     Witness(&'a [AuthorityWitnessMember]),
     /// Members of a validated policy whose keys were all checked to expose
-    /// their parts when the view was built.
-    ///
-    /// TODO(account-id cutover): the controller embedded in the authority
-    /// `AccountId` goes, and the transaction view borrows its witness
-    /// ([`Self::Witness`]). `AccountController` survives as the controller
-    /// record (`specs/account_id_commitment.md` section 7.1), so this source
-    /// stays for views built from a record.
+    /// their parts when the view was built: the views that
+    /// [`AuthorityWitnessRef::binds`] compares with until the cutover, and
+    /// those built from a controller record
+    /// (`specs/account_id_commitment.md` section 7.1) after it.
     Controller(&'a [MultisigMember]),
 }
 
@@ -352,10 +389,11 @@ impl<'a> AuthorityWitnessRef<'a> {
     pub fn commitment_id_bytes(&self) -> Result<AccountIdBytes, CommitmentInputError> {
         match self {
             Self::Single { algorithm, key } => AccountIdBytes::single_key(*algorithm, key),
-            Self::Multisig(policy) => {
-                let members: Vec<CommitmentMember<'a>> = policy.members().collect();
-                AccountIdBytes::multisig(policy.version, policy.threshold, &members)
-            }
+            Self::Multisig(policy) => AccountIdBytes::multisig_of_members(
+                policy.version,
+                policy.threshold,
+                policy.members(),
+            ),
         }
     }
 
@@ -372,7 +410,8 @@ impl<'a> AuthorityWitnessRef<'a> {
     /// that passes always has a commitment for step W4.
     ///
     /// The verdict needs no cryptographic implementation and is the same in
-    /// every build.
+    /// every build. The members are read in place, twice, and nothing is
+    /// allocated for a witness that passes.
     ///
     /// # Errors
     ///
@@ -382,11 +421,10 @@ impl<'a> AuthorityWitnessRef<'a> {
         match self {
             Self::Single { algorithm, key } => check_key_structure(*algorithm, key),
             Self::Multisig(policy) => {
-                let members: Vec<CommitmentMember<'a>> = policy.members().collect();
-                check_multisig(policy.version, policy.threshold, &members)
+                check_multisig(policy.version, policy.threshold, policy.members())
                     .map_err(WitnessStructureError::Policy)?;
-                members
-                    .iter()
+                policy
+                    .members()
                     .try_for_each(|member| check_key_structure(member.algorithm, member.key))
             }
         }
@@ -485,8 +523,8 @@ impl<'a> AuthorityWitnessPolicyRef<'a> {
         }
     }
 
-    /// Members in the order encoded.
-    pub fn members(&self) -> impl ExactSizeIterator<Item = CommitmentMember<'a>> + use<'a> {
+    /// Members in the order encoded, borrowed in place.
+    pub fn members(&self) -> impl ExactSizeIterator<Item = CommitmentMember<'a>> + Clone + use<'a> {
         let members = self.members;
         (0..self.member_count()).map(move |index| match members {
             MemberSource::Witness(members) => witness_member(&members[index]),

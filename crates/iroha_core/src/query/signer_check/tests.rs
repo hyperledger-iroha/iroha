@@ -397,4 +397,20 @@ fn native_signer_reads_the_bound_single_key_ed25519_witness() {
         native_signer_key(&bundled),
         Err(Error::Transaction)
     ));
+    let attacker = iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+    let forged = crate::unit_test_support::forged_witness_transaction(&signed, &attacker);
+    assert!(matches!(
+        native_signer_key(&forged),
+        Err(Error::Transaction)
+    ));
+    // The signed profile reads the bound single-key view: the honest envelope passes it, and
+    // the forgery input and a bundle on the single-key authority do not.
+    assert!(native_signed_transaction_frame_attempt_v1(&signed).is_ok());
+    assert!(native_signed_transaction_frame_attempt_v1(&forged).is_err());
+    let mut relayed = signed.clone();
+    relayed.set_multisig_signatures(
+        iroha_data_model::transaction::signed::MultisigSignatures::new(Vec::new()),
+    );
+    assert!(native_signed_transaction_frame_attempt_v1(&relayed).is_err());
+    assert!(native_signed_transaction_frame_attempt_v1(&bundled).is_err());
 }

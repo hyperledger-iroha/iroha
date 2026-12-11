@@ -54,6 +54,7 @@ _DEFINITIVE_REJECTION_CODES_V1: Mapping[int, frozenset[str]] = {
             "PRTRY:TX_SIGNATURE_MISSING",
             "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
             "PRTRY:TX_SIGNATURE_INSUFFICIENT",
+            "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
             "ED07",
             "PRTRY:ROUTE_UNRESOLVED",
         }

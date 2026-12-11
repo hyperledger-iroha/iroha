@@ -248,6 +248,9 @@ pub(crate) fn execution_attempt_from_admission_failure(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
             );
         }
+        AcceptTransactionFail::LengthUnmeasured(deferral) => {
+            return ExecutionAttemptError::Deferred(deferral.into());
+        }
         AcceptTransactionFail::TransactionLimit(err) => TransactionRejectionReason::LimitCheck(err),
         // The committed rejection keeps the class attachment shape failures
         // always had; the typed violation is its deterministic reason text.
@@ -258,7 +261,10 @@ pub(crate) fn execution_attempt_from_admission_failure(
         }
         AcceptTransactionFail::SignatureVerification(sig_fail) => {
             TransactionRejectionReason::Validation(iroha_data_model::ValidationFail::NotPermitted(
-                format!("signature verification failed: {}", sig_fail.detail),
+                format!(
+                    "signature verification failed: {}",
+                    sig_fail.committed_detail()
+                ),
             ))
         }
         AcceptTransactionFail::UnexpectedGenesisAccountSignature => {
@@ -294,6 +300,10 @@ pub(crate) fn execution_attempt_from_admission_failure(
         }
     })
 }
+
+/// The committed reason text of every step W3 refusal
+/// ([`SignatureVerificationFail::committed_detail`]).
+const MALFORMED_AUTHORITY_WITNESS_DETAIL: &str = "malformed transaction authority witness";
 
 /// Project a hash known to identify an external signed transaction into its entrypoint identity.
 ///
@@ -785,10 +795,19 @@ const CONTRACT_SUBJECT_DIRECT_SIGN_REJECTION: &str =
     "deployed contract subjects cannot originate signed transactions directly";
 /// Prefix used in transaction-limit rejection reasons when the signature cap is exceeded.
 pub const SIGNATURE_LIMIT_REASON_PREFIX: &str = "Too many signatures in payload";
+/// What step S does with a transaction's signature. Every variant is consumed only after
+/// the pre-signature checks of the same admission passed (`PreSignatureChecked`).
 #[derive(Clone, Debug)]
-enum SignatureCheck {
+pub(crate) enum SignatureCheck {
+    /// Verify it.
     Verify,
+    /// An Ed25519 batch or the exact-envelope cache verified it; honoured only for a bound
+    /// single Ed25519 key.
     PrecheckedSingleEd25519,
+    /// Core's batch established this equation; honoured only if it is the transaction's own
+    /// ([`Ed25519EquationReceipt`]).
+    Ed25519Receipt(Ed25519EquationReceipt),
+    /// A batch decided it for exactly this transaction.
     Override(Result<(), TransactionSignatureError>),
 }
 #[cfg(feature = "telemetry")]
@@ -888,13 +907,231 @@ pub(crate) struct PreparedTransactionMetadata {
     pub(crate) signed_bytes: Option<Arc<Vec<u8>>>,
     /// Canonical external entrypoint bytes derived from the same signed payload.
     pub(crate) entrypoint_bytes: Option<Arc<Vec<u8>>>,
-    /// Parsed Ed25519 key when the transaction has a single Ed25519 authority.
-    pub(crate) single_ed25519_key: Option<iroha_crypto::Ed25519ParsedPublicKey>,
+    /// The single Ed25519 key, decoded only after the pre-signature checks.
+    pub(crate) single_ed25519_key: PreparedEd25519Key,
     /// Parsed transaction metadata nesting depths, in canonical metadata iteration order.
     metadata_depths: Result<Vec<(String, usize)>, TransactionLimitError>,
 }
+/// The single Ed25519 key of a prepared envelope, decoded at most once and never before the
+/// pre-signature checks (`specs/account_id_commitment.md` section 5.3): the only way to decode
+/// it is [`Self::get`], which takes the [`PreSignatureChecked`] proof that only
+/// [`AcceptedTransaction::pre_signature_checks`] and the genesis checks make. Preparation,
+/// decoding and an over-limit or policy-denied input therefore never decompress the point.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedEd25519Key(OnceLock<Option<iroha_crypto::Ed25519ParsedPublicKey>>);
+impl PreparedEd25519Key {
+    /// A key that an earlier owner of the same exact envelope decoded after its own checks (a
+    /// node-local evidence record, `signature_evidence`).
+    pub(crate) fn decoded(key: iroha_crypto::Ed25519ParsedPublicKey) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(key));
+        Self(cell)
+    }
+    /// The key of the envelope `checked` was made for, decoded on first use. `None` unless the
+    /// bound witness is a single Ed25519 key and the signature has the Ed25519 length.
+    ///
+    /// A retained key is returned only if its bytes are the bound witness key of `checked`'s
+    /// transaction; a key retained for another envelope is never used for this one, whose own
+    /// key is then decoded and not retained (review round 2, F3).
+    pub(crate) fn get(
+        &self,
+        checked: &PreSignatureChecked<'_>,
+    ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        let retained = *self
+            .0
+            .get_or_init(|| AcceptedTransaction::decode_single_ed25519_key(checked));
+        match (retained, checked.keys()) {
+            (
+                Some(key),
+                iroha_data_model::transaction::AuthorizingKeys::Single {
+                    algorithm: iroha_crypto::Algorithm::Ed25519,
+                    key: bound,
+                },
+            ) if key.as_bytes().as_slice() == *bound => Some(key),
+            (Some(_), _) => AcceptedTransaction::decode_single_ed25519_key(checked),
+            (None, _) => None,
+        }
+    }
+    /// The key if an earlier step decoded it. Never decodes.
+    pub(crate) fn decoded_key(&self) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        self.0.get().copied().flatten()
+    }
+}
+/// Proof that every check before step S passed for one transaction, with the keys its bound
+/// witness authorizes (`specs/account_id_commitment.md` section 5.3).
+///
+/// Only [`AcceptedTransaction::pre_signature_checks`] and the genesis checks make one, so no
+/// prepared key is decoded, and no batch verdict formed or honoured, before the envelope, L, W
+/// and A checks of that transaction have passed.
+pub(crate) struct PreSignatureChecked<'a> {
+    tx: &'a SignedTransaction,
+    keys: iroha_data_model::transaction::AuthorizingKeys<'a>,
+}
+impl<'a> PreSignatureChecked<'a> {
+    /// The keys the bound witness authorizes: the single key, or the members the bundle
+    /// references.
+    pub(crate) fn keys(&self) -> &iroha_data_model::transaction::AuthorizingKeys<'a> {
+        &self.keys
+    }
+    /// Whether the transaction takes the single-Ed25519 fast paths: a bound single Ed25519
+    /// key and an Ed25519-length signature.
+    pub(crate) fn is_single_ed25519(&self) -> bool {
+        AcceptedTransaction::is_single_ed25519(self.tx, &self.keys)
+    }
+}
+/// The pre-signature checks of one admission context and instant, as every batch precheck
+/// applies them before a transaction joins its batch (`specs/account_id_commitment.md`
+/// section 5.3, "Batch prechecks"): the block Ed25519 groups and BLS batch, gossip ingress and
+/// Torii. With no committed policy nothing joins a batch, and ordinary admission reports the
+/// missing policy.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchGate<'p> {
+    /// The network the transaction must belong to.
+    pub(crate) expected_network_id: &'p NetworkId,
+    /// The admitted clock drift.
+    pub(crate) max_clock_drift: Duration,
+    /// The committed transaction limits (step L).
+    pub(crate) limits: TransactionParameters,
+    /// The committed algorithm policy (step A).
+    pub(crate) admission_policy:
+        Option<&'p iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
+    /// The reference time the admission the batch serves uses.
+    pub(crate) now: Duration,
+}
+impl BatchGate<'_> {
+    /// The proof for `tx` if it may join a batch. A refused transaction is left to its
+    /// ordinary admission, which refuses it with the same error at the same instant.
+    pub(crate) fn check<'a>(
+        &self,
+        tx: &'a SignedTransaction,
+        prepared: &PreparedTransactionMetadata,
+    ) -> Option<PreSignatureChecked<'a>> {
+        AcceptedTransaction::pre_signature_checks(
+            tx,
+            self.expected_network_id,
+            self.max_clock_drift,
+            self.limits,
+            self.admission_policy?,
+            self.now,
+            Some(prepared),
+        )
+        .ok()
+    }
+}
+/// Test probe of the work admission spends on the transactions of one watched authority
+/// (`specs/account_id_commitment.md` section 5.3: the envelope checks and L precede every
+/// witness walk; L and A precede every key decoding, proof-of-possession check and signature
+/// equation). Counts are kept per watched authority, so concurrently running tests do not
+/// disturb each other, and work on any thread counts.
+#[cfg(test)]
+pub(crate) mod admission_work {
+    use iroha_data_model::{account::AccountId, transaction::SignedTransaction};
+    use std::{
+        collections::BTreeMap,
+        sync::{LazyLock, Mutex, PoisonError},
+    };
+
+    /// The work counted for one authority.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Work {
+        /// Steps W1 to W4 run by core.
+        pub(crate) witness_walks: usize,
+        /// Ed25519 point decompressions of a prepared key.
+        pub(crate) key_parses: usize,
+        /// BLS proof-of-possession checks.
+        pub(crate) pop_checks: usize,
+        /// Signatures put to an equation: individually, in a batch or for evidence.
+        pub(crate) signature_checks: usize,
+        /// Owned member lists allocated from a multisig bundle's referenced members.
+        pub(crate) member_allocations: usize,
+        /// BLS witness keys decoded into a `PublicKey`.
+        pub(crate) bls_key_decodes: usize,
+        /// Signatures copied by step A, which copies one only into a refusal.
+        pub(crate) signature_copies: usize,
+    }
+
+    static WATCHED: LazyLock<Mutex<BTreeMap<AccountId, Work>>> = LazyLock::new(Mutex::default);
+
+    /// Count one unit of work for `tx` if its authority is watched.
+    pub(crate) fn note(tx: &SignedTransaction, count: fn(&mut Work)) {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(work) = watched.get_mut(tx.authority()) {
+            count(work);
+        }
+    }
+
+    /// Watches one authority until dropped.
+    pub(crate) struct Watch(AccountId);
+    impl Watch {
+        pub(crate) fn new(authority: &AccountId) -> Self {
+            WATCHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(authority.clone(), Work::default());
+            Self(authority.clone())
+        }
+        /// The work counted so far.
+        pub(crate) fn work(&self) -> Work {
+            WATCHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&self.0)
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            WATCHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    static REFUSED_BATCH_KEYS: LazyLock<Mutex<Vec<[u8; 32]>>> = LazyLock::new(Mutex::default);
+
+    /// Until dropped, every Ed25519 batch call with a member under this key fails as a local
+    /// refusal does (a scratch allocation), although its equations hold. Keyed by public key,
+    /// so it reaches worker threads and leaves concurrently running tests alone.
+    pub(crate) struct RefuseBatches([u8; 32]);
+    impl RefuseBatches {
+        pub(crate) fn for_key(key: &iroha_crypto::Ed25519ParsedPublicKey) -> Self {
+            let bytes = *key.as_bytes();
+            REFUSED_BATCH_KEYS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(bytes);
+            Self(bytes)
+        }
+    }
+    impl Drop for RefuseBatches {
+        fn drop(&mut self) {
+            let mut keys = REFUSED_BATCH_KEYS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(position) = keys.iter().position(|key| *key == self.0) {
+                keys.swap_remove(position);
+            }
+        }
+    }
+    /// Whether a batch over these keys is refused by [`RefuseBatches`].
+    pub(crate) fn batch_refused(keys: &[iroha_crypto::Ed25519ParsedPublicKey]) -> bool {
+        let refused = REFUSED_BATCH_KEYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !refused.is_empty() && keys.iter().any(|key| refused.contains(key.as_bytes()))
+    }
+}
 #[cfg(test)]
 impl PreparedTransactionMetadata {
+    /// This metadata with the key a test reads from `tx` alone already decoded.
+    pub(crate) fn with_decoded_key_for_test(mut self, tx: &SignedTransaction) -> Self {
+        if let Some(key) = AcceptedTransaction::parsed_single_ed25519_key(tx) {
+            self.single_ed25519_key = PreparedEd25519Key::decoded(key);
+        }
+        self
+    }
     /// Require every derived identity, length, key and depth to equal `original`'s. The
     /// optional byte caches are not derived from the envelope and are compared by callers.
     pub(crate) fn assert_same_derivation(&self, original: &Self) {
@@ -903,7 +1140,13 @@ impl PreparedTransactionMetadata {
         assert_eq!(self.entrypoint_hash, original.entrypoint_hash);
         assert_eq!(self.payload_hash, original.payload_hash);
         assert_eq!(self.encoded_len, original.encoded_len);
-        assert_eq!(self.single_ed25519_key, original.single_ed25519_key);
+        // The key is decoded lazily, after the pre-signature checks; two decoded keys agree.
+        if let (Some(key), Some(original_key)) = (
+            self.single_ed25519_key.decoded_key(),
+            original.single_ed25519_key.decoded_key(),
+        ) {
+            assert_eq!(key, original_key);
+        }
         assert_eq!(self.metadata_depths, original.metadata_depths);
     }
 }
@@ -1038,8 +1281,13 @@ pub struct SignatureVerificationFail {
     pub signature: TransactionSignature,
     /// Stable rejection code associated with the failure.
     pub code: SignatureRejectionCode,
-    /// Error which happened during verification
+    /// Error which happened during verification, with its diagnostic; Torii returns it to the
+    /// submitter.
     pub detail: String,
+    /// The fixed text a committed execution rejection carries instead of `detail`, where the
+    /// detail is a node-local diagnostic (a step W3 refusal, `specs/account_id_commitment.md`
+    /// section 4).
+    committed_detail: Option<&'static str>,
 }
 impl core::fmt::Display for SignatureVerificationFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1055,7 +1303,9 @@ impl std::error::Error for SignatureVerificationFail {}
 /// Stable codes describing why signature verification was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureRejectionCode {
-    /// Multisig controllers are not supported for transaction signatures yet.
+    /// The authority's class cannot sign this transaction: a protocol account
+    /// (`specs/account_id_commitment.md` section 5.3, step W1), or a multisig controller where
+    /// multisig signing is unsupported.
     UnsupportedAuthority,
     /// Signature algorithm is excluded by the original committed policy.
     AlgorithmNotPermitted,
@@ -1069,6 +1319,9 @@ pub enum SignatureRejectionCode {
     UnknownSigner,
     /// Multisig bundle does not reach the configured threshold.
     InsufficientWeight,
+    /// The authority witness has the wrong variant for the authority's class or does not bind
+    /// the authority (`specs/account_id_commitment.md` section 5.3, steps W2 and W4).
+    AuthorityWitnessMismatch,
 }
 impl SignatureRejectionCode {
     /// Stable machine-readable code string.
@@ -1081,6 +1334,7 @@ impl SignatureRejectionCode {
             Self::MissingSignatures => "PRTRY:TX_SIGNATURE_MISSING",
             Self::UnknownSigner => "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
             Self::InsufficientWeight => "PRTRY:TX_SIGNATURE_INSUFFICIENT",
+            Self::AuthorityWitnessMismatch => "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
         }
     }
     /// Human-readable summary for logs and envelopes.
@@ -1095,6 +1349,9 @@ impl SignatureRejectionCode {
             Self::MissingSignatures => "multisig signatures are missing",
             Self::UnknownSigner => "multisig contains a signature from an unknown member",
             Self::InsufficientWeight => "multisig signatures do not satisfy the threshold",
+            Self::AuthorityWitnessMismatch => {
+                "authority witness does not match the transaction authority"
+            }
         }
     }
 }
@@ -1109,11 +1366,18 @@ impl SignatureVerificationFail {
             signature,
             code,
             detail: detail.into(),
+            committed_detail: None,
         }
     }
     /// Accessor for the rejection code.
     pub const fn code(&self) -> SignatureRejectionCode {
         self.code
+    }
+    /// The reason text of the committed execution rejection this refusal becomes: the detail,
+    /// or a fixed text in place of a node-local diagnostic (step W3).
+    #[must_use]
+    pub fn committed_detail(&self) -> &str {
+        self.committed_detail.unwrap_or(&self.detail)
     }
 }
 /// Error type for transaction from [`SignedTransaction`] to [`AcceptedTransaction`]
@@ -1143,6 +1407,8 @@ pub enum AcceptTransactionFail {
     UnexpectedGenesisAccountSignature,
     /// Signed transaction domain does not match the admitted domain: {0}
     TransactionDomainMismatch(Mismatch<TransactionDomain>),
+    /// This node could not finish counting the transaction's canonical length for step L ({0}); a local resource refusal, never a verdict on the transaction
+    LengthUnmeasured(#[skip_from] ivm::error::ExecutionDeferral),
     /// Transaction creation time `{creation_time_ms}` ms is in the future (admission time `{now_ms}` ms, maximum drift `{max_clock_drift_ms}` ms)
     TransactionInTheFuture {
         /// Signature-bound transaction creation time in Unix milliseconds.
@@ -1178,6 +1444,7 @@ impl AcceptTransactionFail {
             Self::CryptoImplementationUnavailable(original) => {
                 Ok(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into())
             }
+            Self::LengthUnmeasured(deferral) => Ok(deferral.into()),
             completed => Err(completed),
         }
     }
@@ -1204,6 +1471,36 @@ fn unix_time_from_network_status(status: crate::time::NetworkTimeStatus) -> Dura
 fn capture_network_admission() -> (Duration, crate::time::NetworkTimeAdmissionSnapshot) {
     let snapshot = crate::time::admission_snapshot();
     (unix_time_from_network_status(snapshot.status), snapshot)
+}
+/// One admission instant: the network time and the NTS admission policy, captured together.
+///
+/// A batch precheck and the admission it serves judge a transaction at the same instant, so
+/// the batch admits exactly the transactions whose admission reaches step S
+/// (`specs/account_id_commitment.md` section 5.3, "Batch prechecks").
+#[derive(Clone, Copy, Debug)]
+pub struct AdmissionTime {
+    now: Duration,
+    nts: crate::time::NetworkTimeAdmissionSnapshot,
+}
+impl AdmissionTime {
+    /// Capture the current admission instant.
+    #[must_use]
+    pub fn capture() -> Self {
+        let (now, nts) = capture_network_admission();
+        Self { now, nts }
+    }
+    /// The network time of this instant.
+    pub(crate) fn now(&self) -> Duration {
+        self.now
+    }
+    /// An instant at the given network time with the current NTS admission policy.
+    #[cfg(test)]
+    pub(crate) fn fixed_for_test(now: Duration) -> Self {
+        Self {
+            now,
+            nts: crate::time::admission_snapshot(),
+        }
+    }
 }
 impl DecodedVersionedSignedTransaction {
     /// Decode a versioned signed transaction and prepare admission metadata once.
@@ -1291,19 +1588,50 @@ impl DecodedVersionedSignedTransaction {
     pub fn encoded_len(&self) -> usize {
         self.prepared.encoded_len
     }
-    /// Return the message/signature/public-key tuple used for deterministic Ed25519 batch precheck.
+    /// This transaction's entry in a deterministic Ed25519 batch formed at `at`: `Some` only
+    /// if it passes every check before step S at `at` (`specs/account_id_commitment.md`
+    /// section 5.3, "Batch prechecks") and its bound witness is a single Ed25519 key that
+    /// decodes.
+    ///
+    /// The checks run first, so an over-limit or policy-denied input costs no key decoding and
+    /// joins no batch. Every input of the batch, with or without an entry, is then admitted by
+    /// [`Self::into_accepted_at`] at the same `at`. An input without an entry, and one in a
+    /// failed chunk whose failing equation was another input's, takes
+    /// [`Ed25519BatchVerdict::NotInBatch`]: it is refused, or its own signature verified, at
+    /// the batch's instant exactly as in individual admission.
     #[must_use]
-    pub fn single_ed25519_precheck_parts(
+    pub fn single_ed25519_batch_parts(
         &self,
-    ) -> Option<(&[u8], &[u8], iroha_crypto::Ed25519ParsedPublicKey)> {
-        let public_key = self.prepared.single_ed25519_key?;
-        Some((
-            self.prepared.payload_hash.as_ref().as_slice(),
-            self.tx.signature().payload().payload(),
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        at: &AdmissionTime,
+    ) -> Option<Ed25519BatchInput<'_>> {
+        let checked = AcceptedTransaction::pre_signature_checks(
+            &self.tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            at.now,
+            Some(&self.prepared),
+        )
+        .ok()?;
+        let public_key = self.prepared.single_ed25519_key.get(&checked)?;
+        Some(Ed25519BatchInput {
+            message: self.prepared.payload_hash.as_ref().as_slice(),
+            signature: self.tx.signature().payload().payload(),
             public_key,
-        ))
+            ticket: Ed25519BatchTicket {
+                envelope: self.prepared.stateless_cache_key,
+                now: at.now,
+            },
+        })
     }
-    /// Validate and accept the decoded signed transaction using prepared metadata.
+    /// Validate and accept the decoded signed transaction on its own, at an instant captured
+    /// now, verifying its signature. An input of a Torii batch is admitted by
+    /// [`Self::into_accepted_at`] at the batch's instant instead.
     ///
     /// # Errors
     ///
@@ -1315,50 +1643,316 @@ impl DecodedVersionedSignedTransaction {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
-        let (now, nts_snapshot) = capture_network_admission();
-        AcceptedTransaction::validate_with_now_and_prepared_metadata(
-            &self.tx,
+        self.into_accepted_at(
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
-            now,
-            &self.prepared,
-        )?;
-        enforce_nts_health_for_time_sensitive(&self.tx, nts_snapshot)?;
-        Ok(
-            AcceptedTransaction::from_external_with_prepared_metadata(self.tx, self.prepared)
-                .with_validation_time(now),
+            AdmissionTime::capture(),
+            Ed25519BatchVerdict::NotInBatch,
         )
     }
-    /// Validate and accept the decoded signed transaction after deterministic Ed25519 precheck.
+    /// Validate and accept the decoded signed transaction at the admission instant `at`, with
+    /// the verdict an Ed25519 batch formed at `at` reached for it.
+    ///
+    /// Torii admits every input of a batch here at the batch's `at`, including one the batch
+    /// did not verify ([`Ed25519BatchVerdict::NotInBatch`], whose signature step S verifies),
+    /// so batch selection and admission judge clock drift, expiry and NTS health at one
+    /// instant. A verdict is honoured only at step S, after every earlier check has passed
+    /// again at `at`: an earlier refusal (an expired transaction, a malformed fee intent,
+    /// step L, W or A) takes precedence over the verdict exactly as in individual admission
+    /// (`specs/account_id_commitment.md` section 5.3). A verdict's [`Ed25519BatchTicket`] must
+    /// have been made by [`Self::single_ed25519_batch_parts`] for this decoded transaction at
+    /// `at`; any other ticket is refused at step S with [`ED25519_BATCH_TICKET_MISMATCH`] and
+    /// never skips verification.
     ///
     /// # Errors
     ///
     /// See [`AcceptTransactionFail`].
-    pub fn into_accepted_after_single_ed25519_precheck(
+    pub fn into_accepted_at(
         self,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        at: AdmissionTime,
+        verdict: Ed25519BatchVerdict,
     ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
-        let (now, nts_snapshot) = capture_network_admission();
-        AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+        let refused = |detail: String| {
+            SignatureCheck::Override(Err(TransactionSignatureError::CryptoError(detail)))
+        };
+        let signature_check = match verdict {
+            Ed25519BatchVerdict::NotInBatch => SignatureCheck::Verify,
+            // Step S compares the receipt's equation with this transaction's own.
+            Ed25519BatchVerdict::Verified(receipt) if receipt.now == at.now => {
+                SignatureCheck::Ed25519Receipt(receipt)
+            }
+            Ed25519BatchVerdict::Failed(ticket, detail) if ticket.binds(&self.prepared, &at) => {
+                refused(detail)
+            }
+            Ed25519BatchVerdict::Verified(_) | Ed25519BatchVerdict::Failed(..) => {
+                refused(ED25519_BATCH_TICKET_MISMATCH.to_owned())
+            }
+        };
+        AcceptedTransaction::validate_with_now_and_signature_check(
             &self.tx,
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
-            now,
-            &self.prepared,
+            at.now,
+            signature_check,
+            Some(&self.prepared),
         )?;
-        enforce_nts_health_for_time_sensitive(&self.tx, nts_snapshot)?;
+        enforce_nts_health_for_time_sensitive(&self.tx, at.nts)?;
         Ok(
             AcceptedTransaction::from_external_with_prepared_metadata(self.tx, self.prepared)
-                .with_validation_time(now),
+                .with_validation_time(at.now),
         )
     }
+}
+/// Refusal detail of a Torii batch verdict made for another transaction, key, signature or
+/// admission instant ([`Ed25519EquationReceipt`], [`Ed25519BatchTicket`]).
+pub const ED25519_BATCH_TICKET_MISMATCH: &str =
+    "the Ed25519 batch verdict was made for another transaction, key or admission instant";
+/// One input of a deterministic Ed25519 batch, made only by
+/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] after every check before
+/// step S passed at the batch's instant: the message, signature and decoded key the batch
+/// verifies ([`verify_ed25519_batch`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Ed25519BatchInput<'a> {
+    message: &'a [u8],
+    signature: &'a [u8],
+    public_key: iroha_crypto::Ed25519ParsedPublicKey,
+    ticket: Ed25519BatchTicket,
+}
+/// What a failed batch verdict may claim about one transaction: its complete signed envelope
+/// (payload, witness, signature and any bundle, by the envelope digest) and the instant its
+/// checks before step S passed at. [`DecodedVersionedSignedTransaction::into_accepted_at`]
+/// gives the batch's failure detail only to that envelope at that instant, and refuses any
+/// other with [`ED25519_BATCH_TICKET_MISMATCH`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ed25519BatchTicket {
+    envelope: StatelessValidationCacheKey,
+    now: Duration,
+}
+impl Ed25519BatchTicket {
+    /// Whether this ticket was made for the transaction `prepared` belongs to at `at`.
+    fn binds(&self, prepared: &PreparedTransactionMetadata, at: &AdmissionTime) -> bool {
+        (&self.envelope, self.now) == (&prepared.stateless_cache_key, at.now)
+    }
+    /// A ticket for `decoded` at `at`, made without the checks before step S: the strongest
+    /// failed claim a faulty caller could present, for tests.
+    #[cfg(test)]
+    pub(crate) fn claiming_for_test(
+        decoded: &DecodedVersionedSignedTransaction,
+        at: &AdmissionTime,
+    ) -> Self {
+        Self {
+            envelope: decoded.prepared.stateless_cache_key,
+            now: at.now,
+        }
+    }
+}
+/// Core's record that a batch equation it ran held for one message, key and signature, at the
+/// instant the input's checks before step S passed (`specs/account_id_commitment.md` section
+/// 5.3, step S).
+///
+/// Only [`verify_ed25519_batch`] makes one, from a chunk whose equation held, and no caller can
+/// build or alter it. Step S honours it only for a transaction whose bound witness is that
+/// single Ed25519 key, whose payload hash is that message and whose signature is that
+/// signature, admitted at that instant ([`DecodedVersionedSignedTransaction::into_accepted_at`]);
+/// for any other it refuses with [`ED25519_BATCH_TICKET_MISMATCH`] and runs no equation. A copy
+/// proves nothing beyond the equation it names.
+#[derive(Clone, Copy, Debug)]
+pub struct Ed25519EquationReceipt {
+    message: [u8; iroha_crypto::Hash::LENGTH],
+    public_key: [u8; 32],
+    signature: [u8; ED25519_SIGNATURE_LENGTH],
+    now: Duration,
+}
+impl Ed25519EquationReceipt {
+    /// Whether the equation this receipt names is the step S equation of the transaction
+    /// `checked` was made for: its bound single Ed25519 key, its signature and the payload hash
+    /// its prepared metadata (`prepared`, of the same envelope) holds.
+    fn proves(
+        &self,
+        checked: &PreSignatureChecked<'_>,
+        prepared: Option<&PreparedTransactionMetadata>,
+    ) -> bool {
+        let iroha_data_model::transaction::AuthorizingKeys::Single {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            key,
+        } = checked.keys
+        else {
+            return false;
+        };
+        prepared.is_some_and(|prepared| {
+            prepared.payload_hash.as_ref().as_slice() == self.message.as_slice()
+        }) && key == self.public_key.as_slice()
+            && checked.tx.signature().payload().payload() == self.signature.as_slice()
+    }
+    /// A receipt that claims a batch verified `decoded` under `key` at `at`, made without a
+    /// batch: the strongest claim a faulty caller could present, for tests that pin what
+    /// admission still refuses.
+    #[cfg(test)]
+    pub(crate) fn claiming_for_test(
+        decoded: &DecodedVersionedSignedTransaction,
+        key: &iroha_crypto::PublicKey,
+        at: &AdmissionTime,
+    ) -> Self {
+        Self {
+            message: decoded
+                .prepared
+                .payload_hash
+                .as_ref()
+                .as_slice()
+                .try_into()
+                .expect("a payload hash"),
+            public_key: key.to_bytes().1.try_into().expect("an Ed25519 fixture key"),
+            signature: decoded
+                .tx
+                .signature()
+                .payload()
+                .payload()
+                .try_into()
+                .expect("an Ed25519 signature"),
+            now: at.now,
+        }
+    }
+}
+/// A Torii Ed25519 batch's verdict for one transaction ([`verify_ed25519_batch`]), consumed by
+/// [`DecodedVersionedSignedTransaction::into_accepted_at`].
+#[derive(Debug)]
+pub enum Ed25519BatchVerdict {
+    /// No batch verified it: it had no batch input (refused at the batch's instant, no single
+    /// Ed25519 key, an undecodable key), or it was in a failed chunk whose failing equation was
+    /// another input's. Step S verifies its signature.
+    NotInBatch,
+    /// Core's batch equation for the input held.
+    Verified(Ed25519EquationReceipt),
+    /// The batch's equation for the ticket's input failed, with the failure's detail.
+    Failed(Ed25519BatchTicket, String),
+}
+impl Ed25519BatchVerdict {
+    /// Whether Core's batch verified the input.
+    #[must_use]
+    pub const fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified(_))
+    }
+    /// The detail of the input's own failed equation.
+    #[must_use]
+    pub fn failure_detail(&self) -> Option<&str> {
+        match self {
+            Self::Failed(_, detail) => Some(detail),
+            Self::NotInBatch | Self::Verified(_) => None,
+        }
+    }
+}
+/// The bytes one deterministic batch position verifies: equal tuples share a position.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Ed25519Equation {
+    message: [u8; iroha_crypto::Hash::LENGTH],
+    signature: [u8; ED25519_SIGNATURE_LENGTH],
+    public_key: [u8; 32],
+}
+/// Verify one Torii batch: `inputs[i]` is input `i`'s
+/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] at the batch's
+/// [`AdmissionTime`], or `None` if it has no batch input. Returns one verdict per input, in
+/// order, for [`DecodedVersionedSignedTransaction::into_accepted_at`] at that instant.
+///
+/// Each distinct equation occupies one position in its deterministic chunk of `batch_cap`
+/// positions; a repeated equation before that chunk fills shares its verdict. A chunk whose
+/// equation holds gives each of its inputs an [`Ed25519EquationReceipt`]; in a failed chunk
+/// every input at the first failing position takes the failure's detail and the others
+/// [`Ed25519BatchVerdict::NotInBatch`]. A chunk that fails without an established failing
+/// equation (a local refusal) gives every input [`Ed25519BatchVerdict::NotInBatch`]. With `state`, chunks run on the node's pipeline pool.
+/// `issue` takes an input index and may return an independently established equation
+/// ([`DecodedVersionedSignedTransaction::record_verified_ed25519`]).
+#[must_use]
+pub fn verify_ed25519_batch(
+    state: Option<&crate::state::State>,
+    inputs: Vec<Option<Ed25519BatchInput<'_>>>,
+    batch_cap: core::num::NonZeroUsize,
+    issue: Option<&(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync)>,
+) -> Vec<Ed25519BatchVerdict> {
+    let mut verdicts: Vec<Ed25519BatchVerdict> = (0..inputs.len())
+        .map(|_| Ed25519BatchVerdict::NotInBatch)
+        .collect();
+    let mut placed = Vec::with_capacity(inputs.len());
+    let mut unique_inputs = Vec::new();
+    let mut chunk_positions = std::collections::BTreeMap::<Ed25519Equation, usize>::new();
+    let mut messages = Vec::new();
+    let mut signatures = Vec::new();
+    let mut public_keys = Vec::new();
+    for (index, input) in inputs.into_iter().enumerate() {
+        let Some(input) = input else {
+            continue;
+        };
+        let (Ok(message), Ok(signature)) = (input.message.try_into(), input.signature.try_into())
+        else {
+            continue;
+        };
+        let equation = Ed25519Equation {
+            message,
+            signature,
+            public_key: *input.public_key.as_bytes(),
+        };
+        let position = if let Some(&position) = chunk_positions.get(&equation) {
+            position
+        } else {
+            let position = messages.len();
+            unique_inputs.push(index);
+            chunk_positions.insert(equation, position);
+            messages.push(input.message);
+            signatures.push(input.signature);
+            public_keys.push(input.public_key);
+            if chunk_positions.len() == batch_cap.get() {
+                chunk_positions.clear();
+            }
+            position
+        };
+        placed.push((index, position, equation, input.ticket));
+    }
+    let issue_at_position = issue.map(|issue| {
+        let unique_inputs = &unique_inputs;
+        move |position: usize| issue(unique_inputs[position])
+    });
+    let issue_at_position = issue_at_position.as_ref().map(
+        |issue| -> &(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync) {
+            issue
+        },
+    );
+    let results = crate::gossiper::verify_ingress_ed25519_batches(
+        state,
+        &messages,
+        &signatures,
+        &public_keys,
+        batch_cap,
+        issue_at_position,
+    );
+    for (index, position, equation, ticket) in placed {
+        verdicts[index] = match &results[position / batch_cap.get()] {
+            crate::gossiper::ChunkVerdict::Verified => {
+                Ed25519BatchVerdict::Verified(Ed25519EquationReceipt {
+                    message: equation.message,
+                    public_key: equation.public_key,
+                    signature: equation.signature,
+                    now: ticket.now,
+                })
+            }
+            crate::gossiper::ChunkVerdict::Failed(first_bad, detail)
+                if position % batch_cap.get() == *first_bad =>
+            {
+                Ed25519BatchVerdict::Failed(ticket, detail.clone())
+            }
+            // The chunk failed at another input, or established no failing equation at all
+            // (review round 3A, A1): this equation is unknown and is verified on its own.
+            crate::gossiper::ChunkVerdict::Failed(..)
+            | crate::gossiper::ChunkVerdict::Unverified => Ed25519BatchVerdict::NotInBatch,
+        };
+    }
+    verdicts
 }
 fn reject_retired_heartbeat_metadata(tx: &SignedTransaction) -> Result<(), TransactionLimitError> {
     if tx.metadata().get(&*HEARTBEAT_METADATA_NAME).is_some() {
@@ -1606,13 +2200,11 @@ impl<'tx> AcceptedTransaction<'tx> {
         let entrypoint_hash = tx.hash_as_entrypoint();
         let encoded_len = signed_bytes.len();
         let payload_hash = HashOf::new(tx.payload());
-        let single_ed25519_key = Self::parsed_single_ed25519_key(&tx);
         let entrypoint = TransactionEntrypoint::External(tx);
         let accepted = Self::from_entrypoint(Cow::Owned(entrypoint));
         let _ = accepted.signed_bytes.set(Some(signed_bytes));
         let _ = accepted.encoded_len.set(encoded_len);
         let _ = accepted.payload_hash.set(Some(payload_hash));
-        let _ = accepted.single_ed25519_key.set(single_ed25519_key);
         let _ = accepted.entrypoint_hash.set(entrypoint_hash);
         accepted
     }
@@ -1660,6 +2252,42 @@ impl<'tx> AcceptedTransaction<'tx> {
         let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
         norito::core::encoded_payload_len(value).expect("canonical payload length is countable")
     }
+    /// Classify a failed count of the canonical length for step L while the encoder's
+    /// accounting scope is still live (review round 3A, A6). A refused allocation, or any
+    /// refusal inside a live encode-work scope other than a source refusal, is this node's
+    /// unfinished work and defers. An audited source adapter's refusal, and any other codec
+    /// error outside such a scope, says the envelope has no canonical frame: every node
+    /// reaches it, so it is a completed refusal at step L.
+    ///
+    /// The source-refusal arm is unreachable for a decoded transaction (review round 3B,
+    /// L3). The only source adapter a transaction count reaches is the public key's
+    /// structural check (`PublicKey::bounded_encode_structure` in iroha_crypto), and every
+    /// key decoder (binary `with_decoded_compact` and JSON `from_canonical_str_for_decode`)
+    /// admits only a key that passes full validation, which is stricter. The arm is kept for
+    /// callers that build a transaction in memory from a key that no public constructor made,
+    /// such as one wiped by `zeroize_for_confidential_discard`. The other
+    /// `NonCanonicalEncoding` sources in Norito's frame encoder are its own consistency
+    /// checks between passes over one value. Its test therefore uses constructed errors.
+    fn length_unmeasured(error: &norito::Error) -> AcceptTransactionFail {
+        match error {
+            norito::Error::AllocationFailed { .. } => AcceptTransactionFail::LengthUnmeasured(
+                ivm::error::ExecutionDeferral::AllocationUnavailable,
+            ),
+            norito::Error::NonCanonicalEncoding => Self::unframeable(error),
+            _ if norito::core::encode_work_accounting_active() => {
+                AcceptTransactionFail::LengthUnmeasured(
+                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+                )
+            }
+            _ => Self::unframeable(error),
+        }
+    }
+    /// Step L's completed refusal of an envelope that has no canonical frame to measure.
+    fn unframeable(error: &norito::Error) -> AcceptTransactionFail {
+        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+            reason: format!("the transaction has no canonical frame to measure: {error}"),
+        })
+    }
     fn framed_encoded_len<T: norito::SerializePayload>(value: &T) -> usize {
         norito::core::Header::SIZE
             .saturating_add(Self::framed_padding_for::<T>())
@@ -1698,46 +2326,55 @@ impl<'tx> AcceptedTransaction<'tx> {
             }
         }
     }
-    fn signed_encoded_len_for_limit(tx: &SignedTransaction) -> u64 {
-        u64::try_from(Self::signed_encoded_len(tx)).unwrap_or(u64::MAX)
-    }
+    /// The framed envelope length step L compares: the prepared length, or a count of the
+    /// unprepared envelope that an active encode-work budget can refuse
+    /// ([`AcceptTransactionFail::LengthUnmeasured`]).
     fn signed_encoded_len_for_limit_with_prepared(
         tx: &SignedTransaction,
         prepared: Option<&PreparedTransactionMetadata>,
-    ) -> u64 {
-        prepared.map_or_else(
-            || Self::signed_encoded_len_for_limit(tx),
-            |metadata| {
-                let encoded_len = metadata
-                    .signed_bytes
-                    .as_ref()
-                    .map_or(metadata.encoded_len, |bytes| bytes.len());
-                u64::try_from(encoded_len).unwrap_or(u64::MAX)
-            },
-        )
+    ) -> Result<u64, AcceptTransactionFail> {
+        let encoded_len = match prepared {
+            Some(metadata) => metadata
+                .signed_bytes
+                .as_ref()
+                .map_or(metadata.encoded_len, |bytes| bytes.len()),
+            None => tx
+                .canonical_frame_len()
+                .map_err(|error| Self::length_unmeasured(&error))?,
+        };
+        Ok(u64::try_from(encoded_len).unwrap_or(u64::MAX))
     }
+    /// The single Ed25519 key a test reads from a transaction alone, through the checked
+    /// accessor (`specs/account_id_commitment.md` section 5.3, steps W1 to W4): a witness that
+    /// does not bind the authority, or a bundle on a single-key authority, has none. Production
+    /// decodes the key only through [`PreparedEd25519Key::get`], after the pre-signature checks.
+    #[cfg(test)]
     fn parsed_single_ed25519_key(
         tx: &SignedTransaction,
     ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
-        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
-        // network, gossip, a block, genesis or JSON can produce one, and no production code
-        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
-        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
-        // can. After the account-ID cutover the state cannot exist: the witness is a real
-        // transaction field.
-        let iroha_data_model::account::AuthorityWitnessRef::Single {
+        if tx.authority().class() != iroha_data_model::account::AccountClass::SingleKey
+            || tx.authority().single_key_algorithm() != Ok(iroha_crypto::Algorithm::Ed25519)
+            || tx.signature().payload().payload().len() != ED25519_SIGNATURE_LENGTH
+        {
+            return None;
+        }
+        let Ok(iroha_data_model::transaction::AuthorizingKeys::Single {
             algorithm: iroha_crypto::Algorithm::Ed25519,
             key: public_key,
-        } = tx.authority_witness()
+        }) = tx
+            .bound_authority_witness()
+            .and_then(|bound| bound.authorizing_keys())
         else {
             return None;
         };
-        if tx.signature().payload().payload().len() != ED25519_SIGNATURE_LENGTH {
-            return None;
-        }
         iroha_crypto::ed25519_parse_public_key(public_key).ok()
     }
     /// Build reusable stateless metadata for a signed transaction.
+    // TODO(account-id series step 1, review round 2 F1): this hashes the envelope, the
+    // entrypoint and the payload and walks the metadata before steps L and A, which
+    // `specs/account_id_commitment.md` section 5.3 orders after them ("Preparation follows L and
+    // A"). Torii and gossip read these identities for deduplication before admission, so moving
+    // them needs lazily derived identities here and a Torii change in the same step.
     #[must_use]
     pub(crate) fn prepare_signed_metadata(tx: &SignedTransaction) -> PreparedTransactionMetadata {
         // Without Norito accounting, the envelope length and digest, the signing message and
@@ -1807,7 +2444,7 @@ impl<'tx> AcceptedTransaction<'tx> {
             encoded_len,
             signed_bytes,
             entrypoint_bytes,
-            single_ed25519_key: Self::parsed_single_ed25519_key(tx),
+            single_ed25519_key: PreparedEd25519Key::default(),
             metadata_depths: prepare_metadata_depths(tx.metadata()),
         }
     }
@@ -1874,7 +2511,9 @@ impl<'tx> AcceptedTransaction<'tx> {
         let accepted = Self::from_entrypoint(Cow::Owned(TransactionEntrypoint::External(tx)));
         let _ = accepted.encoded_len.set(prepared.encoded_len);
         let _ = accepted.payload_hash.set(Some(prepared.payload_hash));
-        let _ = accepted.single_ed25519_key.set(prepared.single_ed25519_key);
+        if let Some(key) = prepared.single_ed25519_key.decoded_key() {
+            let _ = accepted.single_ed25519_key.set(Some(key));
+        }
         if let Some(signed_bytes) = prepared.signed_bytes {
             let _ = accepted.signed_bytes.set(Some(signed_bytes));
         }
@@ -1919,45 +2558,237 @@ impl<'tx> AcceptedTransaction<'tx> {
         })?;
         Ok(())
     }
-    fn has_single_ed25519_signature(tx: &SignedTransaction) -> bool {
-        // A wiped authority key would panic here as in `parsed_single_ed25519_key`, whose
-        // note says why no transaction reaches admission with one.
+    /// Steps W1 to W4 of `specs/account_id_commitment.md` section 5.3 and, for a multisig
+    /// authority, the bundle checks of section 5.4, through the data model's checked accessors.
+    ///
+    /// Every admission path runs this before step A, before any prechecked, overridden or
+    /// fast-path signature verdict and before any key is read. The returned keys are the only
+    /// keys core reads from a transaction's witness, and they are the authority's own.
+    pub(crate) fn bound_authorizing_keys(
+        tx: &SignedTransaction,
+    ) -> Result<iroha_data_model::transaction::AuthorizingKeys<'_>, AcceptTransactionFail> {
+        Self::bound_referenced_keys(tx).map(|keys| Self::allocate_authorizing_keys(tx, &keys))
+    }
+    /// Steps W1 to W4 and the section 5.4 bundle checks, borrowing the referenced keys: no
+    /// member list is allocated and no key decoded, so step A can refuse a denied referenced
+    /// algorithm first (`specs/account_id_commitment.md` section 5.3, "Preparation follows L
+    /// and A").
+    pub(crate) fn bound_referenced_keys(
+        tx: &SignedTransaction,
+    ) -> Result<iroha_data_model::transaction::ReferencedKeys<'_>, AcceptTransactionFail> {
+        #[cfg(test)]
+        admission_work::note(tx, |work| work.witness_walks += 1);
+        tx.bound_authority_witness()
+            .and_then(|bound| bound.referenced_keys())
+            .map_err(|error| Self::signature_admission_failure(tx, &error))
+    }
+    /// The owned keys of `keys`, allocating a multisig bundle's member list.
+    fn allocate_authorizing_keys<'a>(
+        tx: &SignedTransaction,
+        keys: &iroha_data_model::transaction::ReferencedKeys<'a>,
+    ) -> iroha_data_model::transaction::AuthorizingKeys<'a> {
+        #[cfg(test)]
+        if matches!(
+            keys,
+            iroha_data_model::transaction::ReferencedKeys::Multisig(_)
+        ) {
+            admission_work::note(tx, |work| work.member_allocations += 1);
+        }
+        #[cfg(not(test))]
+        let _ = tx;
+        keys.to_authorizing_keys()
+    }
+    /// Step L of `specs/account_id_commitment.md` section 5.3: the signature count and the
+    /// envelope length, before any hashing, key decoding or verification.
+    pub(crate) fn ensure_admission_limits(
+        tx: &SignedTransaction,
+        limits: &TransactionParameters,
+        prepared: Option<&PreparedTransactionMetadata>,
+    ) -> Result<(), AcceptTransactionFail> {
+        Self::ensure_signature_limit(tx.signature_count(), limits)?;
+        let tx_encoded_len = Self::signed_encoded_len_for_limit_with_prepared(tx, prepared)?;
+        let max_tx_bytes = limits.max_tx_bytes().get();
+        if tx_encoded_len > max_tx_bytes {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "Transaction size {tx_encoded_len} bytes exceeds limit {max_tx_bytes} bytes"
+                    ),
+                },
+            ));
+        }
+        Ok(())
+    }
+    /// Every check that precedes step S, in the order of `specs/account_id_commitment.md`
+    /// section 5.3: the envelope (retired metadata, network domain, clock drift, fee intent,
+    /// time-to-live and expiry), then step L, then steps W1 to W4 with the bundle checks, then
+    /// step A on exactly the keys the transaction uses. Step L precedes the witness walk, and
+    /// L and A precede every key decoding and signature equation, so an oversized or
+    /// policy-denied transaction costs none of them.
+    ///
+    /// Ordinary admission runs it before step S, and every batch precheck runs it ([`BatchGate`],
+    /// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`]) at the instant of the
+    /// admission it serves before a transaction joins its batch ("Batch prechecks"). A batch
+    /// verdict is honoured only at step S, after this has passed again, so a batch never changes
+    /// which refusal a transaction receives.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal of those steps.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pre_signature_checks<'a>(
+        tx: &'a SignedTransaction,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        now: Duration,
+        prepared: Option<&PreparedTransactionMetadata>,
+    ) -> Result<PreSignatureChecked<'a>, AcceptTransactionFail> {
+        reject_retired_heartbeat_metadata(tx).map_err(AcceptTransactionFail::TransactionLimit)?;
+        Self::validate_common(tx, expected_network_id, max_clock_drift, now)?;
+        let ttl = tx.time_to_live().ok_or_else(|| {
+            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                reason: "Transaction `time_to_live_ms` is required and must be signature-bound"
+                    .into(),
+            })
+        })?;
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let max_ttl_ms = limits.max_time_to_live_ms().get();
+        if ttl_ms > max_ttl_ms {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "Transaction time-to-live {ttl_ms} ms exceeds the governed limit \
+                         {max_ttl_ms} ms"
+                    ),
+                },
+            ));
+        }
+        let expires_at = tx.creation_time().checked_add(ttl).ok_or_else(|| {
+            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                reason: "Transaction creation time plus time-to-live exceeds the timestamp range"
+                    .into(),
+            })
+        })?;
+        if now > expires_at {
+            return Err(AcceptTransactionFail::TransactionExpired {
+                expires_at_ms: expires_at.as_millis(),
+                now_ms: now.as_millis(),
+            });
+        }
+        Self::ensure_admission_limits(tx, &limits, prepared)?;
+        let referenced = Self::bound_referenced_keys(tx)?;
+        Self::ensure_signing_allowed(tx, &referenced, admission_policy)?;
+        let keys = Self::allocate_authorizing_keys(tx, &referenced);
+        Ok(PreSignatureChecked { tx, keys })
+    }
+    /// Every check before step S ([`Self::pre_signature_checks`]) at the instant `at`, for a
+    /// caller outside Core that then verifies the signature itself, such as a Torii route that
+    /// builds and submits a transaction. A refusal is the one ordinary admission would return
+    /// first; an unimplemented referenced key is the `CryptoImplementationUnavailable` that
+    /// admission defers.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal of those steps.
+    pub fn check_before_signature(
+        tx: &SignedTransaction,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        at: &AdmissionTime,
+    ) -> Result<(), AcceptTransactionFail> {
+        Self::pre_signature_checks(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            at.now,
+            None,
+        )
+        .map(drop)
+    }
+    /// Decode the single Ed25519 key of the transaction `checked` was made for
+    /// ([`PreparedEd25519Key::get`]).
+    fn decode_single_ed25519_key(
+        checked: &PreSignatureChecked<'_>,
+    ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        let iroha_data_model::transaction::AuthorizingKeys::Single {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            key,
+        } = checked.keys
+        else {
+            return None;
+        };
+        if checked.tx.signature().payload().payload().len() != ED25519_SIGNATURE_LENGTH {
+            return None;
+        }
+        #[cfg(test)]
+        admission_work::note(checked.tx, |work| work.key_parses += 1);
+        iroha_crypto::ed25519_parse_public_key(key).ok()
+    }
+    fn is_single_ed25519(
+        tx: &SignedTransaction,
+        keys: &iroha_data_model::transaction::AuthorizingKeys<'_>,
+    ) -> bool {
         matches!(
-            tx.authority_witness(),
-            iroha_data_model::account::AuthorityWitnessRef::Single {
+            keys,
+            iroha_data_model::transaction::AuthorizingKeys::Single {
                 algorithm: iroha_crypto::Algorithm::Ed25519,
                 ..
-            } if tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
-        )
+            }
+        ) && tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
     }
+    /// Whether `tx` takes the single-Ed25519 fast paths: a bound single Ed25519 witness (steps
+    /// W1 to W4) and an Ed25519-length signature. Production paths ask the proof the
+    /// pre-signature checks returned ([`PreSignatureChecked::is_single_ed25519`]); the tests pin
+    /// the same answer from the transaction alone.
+    #[cfg(test)]
+    fn has_single_ed25519_signature(tx: &SignedTransaction) -> bool {
+        tx.bound_authority_witness()
+            .and_then(|bound| bound.authorizing_keys())
+            .is_ok_and(|keys| Self::is_single_ed25519(tx, &keys))
+    }
+    /// Step S. `keys` is what [`Self::bound_authorizing_keys`] returned for `tx`, so steps W1
+    /// to W4 and the bundle checks have run (and, outside genesis, step A): no prechecked,
+    /// overridden or fast-path verdict below can accept a witness that does not bind the
+    /// authority, or a bundle on a single-key authority (step W2b).
     fn verify_signature_for_check(
-        tx: &SignedTransaction,
+        checked: &PreSignatureChecked<'_>,
         signature_check: SignatureCheck,
         prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
-        // A bundle lies outside the signed payload and its hash, and a single-key authority
-        // carries none. Refuse it before any prechecked, overridden or fast-path verdict, as
-        // `SignedTransaction::verify_signature` does.
-        if tx.multisig_signatures().is_some()
-            && tx.authority().class() == iroha_data_model::account::AccountClass::SingleKey
-        {
-            return Err(Self::signature_admission_failure(
-                tx,
-                &TransactionSignatureError::UnexpectedMultisigSignatures,
-            ));
-        }
+        let tx = checked.tx;
+        let single_ed25519 = checked.is_single_ed25519();
         match signature_check {
             SignatureCheck::Override(result) => {
                 return result.map_err(|error| Self::signature_admission_failure(tx, &error));
             }
-            SignatureCheck::PrecheckedSingleEd25519 if Self::has_single_ed25519_signature(tx) => {
+            SignatureCheck::PrecheckedSingleEd25519 if single_ed25519 => {
                 return Ok(());
+            }
+            SignatureCheck::Ed25519Receipt(receipt) => {
+                return if single_ed25519 && receipt.proves(checked, prepared) {
+                    Ok(())
+                } else {
+                    Err(Self::signature_admission_failure(
+                        tx,
+                        &TransactionSignatureError::CryptoError(
+                            ED25519_BATCH_TICKET_MISMATCH.to_owned(),
+                        ),
+                    ))
+                };
             }
             SignatureCheck::Verify | SignatureCheck::PrecheckedSingleEd25519 => {}
         }
+        #[cfg(test)]
+        admission_work::note(tx, |work| work.signature_checks += 1);
         if let Some(prepared) = prepared
-            && let Some(public_key) = prepared.single_ed25519_key
-            && Self::has_single_ed25519_signature(tx)
+            && single_ed25519
+            && let Some(public_key) = prepared.single_ed25519_key.get(checked)
         {
             let message = prepared.payload_hash.as_ref().as_slice();
             let signature = tx.signature().payload().payload();
@@ -1984,105 +2815,60 @@ impl<'tx> AcceptedTransaction<'tx> {
         tx.verify_signature()
             .map_err(|err| Self::signature_admission_failure(tx, &err))
     }
+    /// Step A of `specs/account_id_commitment.md` section 5.3: the committed crypto admission
+    /// policy, then this build's implementation, for exactly the keys the transaction uses.
+    ///
+    /// `keys` is what [`Self::bound_referenced_keys`] returned, so this runs after steps W1 to
+    /// W4 and the section 5.4 bundle checks, on the single key or on the members the multisig
+    /// bundle references. A member the bundle does not reference is neither admitted nor
+    /// refused here.
     fn ensure_signing_allowed(
         tx: &SignedTransaction,
+        keys: &iroha_data_model::transaction::ReferencedKeys<'_>,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<(), AcceptTransactionFail> {
-        let signature = tx.signature().clone();
-        // A wiped authority key would make `authority_witness()` panic here. No bytes from the
-        // network, gossip, a block, genesis or JSON can produce one, and no production code
-        // zeroizes one: only an explicitly zeroized `AccountId` handed in-process to
-        // `TransactionBuilder::build_with_signature` or `SignedTransaction::with_authority`
-        // can. After the account-ID cutover the state cannot exist: the witness is a real
-        // transaction field.
-        match tx.authority_witness() {
-            iroha_data_model::account::AuthorityWitnessRef::Single {
+        // The variable-length signature is copied only into a refusal (review round 3A, A3).
+        let not_permitted = |detail: String| {
+            #[cfg(test)]
+            admission_work::note(tx, |work| work.signature_copies += 1);
+            AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
+                tx.signature().clone(),
+                SignatureRejectionCode::AlgorithmNotPermitted,
+                detail,
+            ))
+        };
+        match keys {
+            iroha_data_model::transaction::ReferencedKeys::Single {
                 algorithm: algo, ..
             } => {
+                let algo = *algo;
                 if !admission_policy.allows(algo) {
-                    return Err(AcceptTransactionFail::SignatureVerification(
-                        SignatureVerificationFail::new(
-                            signature,
-                            SignatureRejectionCode::AlgorithmNotPermitted,
-                            format!(
-                                "signing algorithm {algo} is not permitted by the committed crypto admission policy"
-                            ),
-                        ),
-                    ));
+                    return Err(not_permitted(format!(
+                        "signing algorithm {algo} is not permitted by the committed crypto admission policy"
+                    )));
                 }
                 algo.require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                     .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)
             }
-            iroha_data_model::account::AuthorityWitnessRef::Multisig(policy) => {
-                for member in policy.members() {
+            iroha_data_model::transaction::ReferencedKeys::Multisig(members) => {
+                for member in members.iter() {
                     let algo = member.algorithm;
                     if !admission_policy.allows(algo) {
-                        return Err(AcceptTransactionFail::SignatureVerification(
-                            SignatureVerificationFail::new(
-                                signature.clone(),
-                                SignatureRejectionCode::AlgorithmNotPermitted,
-                                format!(
-                                    "multisig member algorithm {algo} is not permitted by the committed crypto admission policy"
-                                ),
-                            ),
-                        ));
+                        return Err(not_permitted(format!(
+                            "multisig member algorithm {algo} is not permitted by the committed crypto admission policy"
+                        )));
                     }
                 }
-                if let Some(bundle) = tx.multisig_signatures() {
-                    for entry in &bundle.signatures {
-                        let algo = Self::signature_public_key_algorithm(
-                            &signature,
-                            &entry.signer,
-                            "multisig signer",
-                        )?;
-                        if !admission_policy.allows(algo) {
-                            return Err(AcceptTransactionFail::SignatureVerification(
-                                SignatureVerificationFail::new(
-                                    signature.clone(),
-                                    SignatureRejectionCode::AlgorithmNotPermitted,
-                                    format!(
-                                        "multisig signer {} uses disallowed algorithm {algo}",
-                                        entry.signer
-                                    ),
-                                ),
-                            ));
-                        }
-                    }
-                }
-                // Membership is decided for the complete supplied controller before local capability.
-                for member in policy.members() {
+                // Admission is decided for every referenced member before local capability.
+                for member in members.iter() {
                     member
                         .algorithm
                         .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                         .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
                 }
-                if let Some(bundle) = tx.multisig_signatures() {
-                    for entry in &bundle.signatures {
-                        Self::signature_public_key_algorithm(
-                            &signature,
-                            &entry.signer,
-                            "multisig signer",
-                        )?
-                        .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
-                        .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
-                    }
-                }
                 Ok(())
             }
         }
-    }
-    fn signature_public_key_algorithm(
-        signature: &TransactionSignature,
-        public_key: &iroha_crypto::PublicKey,
-        context: &str,
-    ) -> Result<iroha_crypto::Algorithm, AcceptTransactionFail> {
-        public_key.try_algorithm().map_err(|err| {
-            AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
-                signature.clone(),
-                SignatureRejectionCode::MalformedSignature,
-                format!("{context} public key is malformed: {err}"),
-            ))
-        })
     }
     fn signature_rejection_code(
         err: &TransactionSignatureError,
@@ -2091,8 +2877,18 @@ impl<'tx> AcceptedTransaction<'tx> {
             TransactionSignatureError::UnsupportedImplementation(original) => {
                 return Err(*original);
             }
-            TransactionSignatureError::UnsupportedMultisigAuthority => {
+            TransactionSignatureError::UnsupportedMultisigAuthority
+            | TransactionSignatureError::ProtocolAuthority => {
                 SignatureRejectionCode::UnsupportedAuthority
+            }
+            TransactionSignatureError::AuthorityWitnessMismatch => {
+                SignatureRejectionCode::AuthorityWitnessMismatch
+            }
+            // Only the signing builders raise it, for a policy that does not control the
+            // authority; admission never does. Every total map gives it the witness mismatch's
+            // code (`specs/account_id_commitment.md` section 4).
+            TransactionSignatureError::AuthorityPolicyMismatch => {
+                SignatureRejectionCode::AuthorityWitnessMismatch
             }
             TransactionSignatureError::AlgorithmNotPermitted(_) => {
                 SignatureRejectionCode::AlgorithmNotPermitted
@@ -2104,7 +2900,10 @@ impl<'tx> AcceptedTransaction<'tx> {
             | TransactionSignatureError::GenesisDomainNotAllowed
             | TransactionSignatureError::GenesisDomainRequired
             | TransactionSignatureError::UnexpectedMultisigSignatures
-            | TransactionSignatureError::NonCanonicalMultisigSignatures => {
+            | TransactionSignatureError::NonCanonicalMultisigSignatures
+            | TransactionSignatureError::MalformedAuthorityWitness(_) => {
+                // The witness diagnostic text reaches only `SignatureVerificationFail::detail`,
+                // which has no codec; the stored verdict is this fixed code.
                 SignatureRejectionCode::MalformedSignature
             }
             TransactionSignatureError::NoSignatures
@@ -2125,9 +2924,19 @@ impl<'tx> AcceptedTransaction<'tx> {
         err: &TransactionSignatureError,
     ) -> AcceptTransactionFail {
         match Self::signature_rejection_code(err) {
-            Ok(code) => AcceptTransactionFail::SignatureVerification(
-                SignatureVerificationFail::new(tx.signature().clone(), code, err.to_string()),
-            ),
+            Ok(code) => {
+                let mut failure =
+                    SignatureVerificationFail::new(tx.signature().clone(), code, err.to_string());
+                // A refusal can become a committed execution rejection
+                // (`execution_attempt_from_admission_failure`). A step W3 diagnostic names the
+                // structural rule or key decoder that failed, which another build may word
+                // differently, so the committed text is fixed; the submitter still gets the
+                // diagnostic (`specs/account_id_commitment.md` sections 4 and 5.3).
+                if matches!(err, TransactionSignatureError::MalformedAuthorityWitness(_)) {
+                    failure.committed_detail = Some(MALFORMED_AUTHORITY_WITNESS_DETAIL);
+                }
+                AcceptTransactionFail::SignatureVerification(failure)
+            }
             Err(original) => AcceptTransactionFail::CryptoImplementationUnavailable(original),
         }
     }
@@ -2195,8 +3004,14 @@ impl<'tx> AcceptedTransaction<'tx> {
             return Err(AcceptTransactionFail::UnexpectedGenesisAccountSignature);
         }
         // The exact configured genesis root authorizes this purpose independently
-        // of ordinary signing/controller policy; actual signature verification remains mandatory.
-        Self::verify_signature_for_check(tx, SignatureCheck::Verify, None)?;
+        // of ordinary signing/controller policy (no step A); steps W1 to W4 and actual
+        // signature verification remain mandatory.
+        let keys = Self::bound_authorizing_keys(tx)?;
+        Self::verify_signature_for_check(
+            &PreSignatureChecked { tx, keys },
+            SignatureCheck::Verify,
+            None,
+        )?;
         Ok(())
     }
     /// Like [`Self::accept`], but without wrapping.
@@ -2336,53 +3151,19 @@ impl<'tx> AcceptedTransaction<'tx> {
         signature_check: SignatureCheck,
         prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
-        reject_retired_heartbeat_metadata(tx).map_err(AcceptTransactionFail::TransactionLimit)?;
-        Self::validate_common(tx, expected_network_id, max_clock_drift, now)?;
-        let ttl = tx.time_to_live().ok_or_else(|| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: "Transaction `time_to_live_ms` is required and must be signature-bound"
-                    .into(),
-            })
-        })?;
-        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        let max_ttl_ms = limits.max_time_to_live_ms().get();
-        if ttl_ms > max_ttl_ms {
-            return Err(AcceptTransactionFail::TransactionLimit(
-                TransactionLimitError {
-                    reason: format!(
-                        "Transaction time-to-live {ttl_ms} ms exceeds the governed limit \
-                         {max_ttl_ms} ms"
-                    ),
-                },
-            ));
-        }
-        let expires_at = tx.creation_time().checked_add(ttl).ok_or_else(|| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: "Transaction creation time plus time-to-live exceeds the timestamp range"
-                    .into(),
-            })
-        })?;
-        if now > expires_at {
-            return Err(AcceptTransactionFail::TransactionExpired {
-                expires_at_ms: expires_at.as_millis(),
-                now_ms: now.as_millis(),
-            });
-        }
-        Self::ensure_signing_allowed(tx, admission_policy)?;
-        Self::verify_signature_for_check(tx, signature_check, prepared)?;
-        let signature_count = tx.signature_count();
-        Self::ensure_signature_limit(signature_count, &limits)?;
-        let tx_encoded_len = Self::signed_encoded_len_for_limit_with_prepared(tx, prepared);
-        let max_tx_bytes = limits.max_tx_bytes().get();
-        if tx_encoded_len > max_tx_bytes {
-            return Err(AcceptTransactionFail::TransactionLimit(
-                TransactionLimitError {
-                    reason: format!(
-                        "Transaction size {tx_encoded_len} bytes exceeds limit {max_tx_bytes} bytes"
-                    ),
-                },
-            ));
-        }
+        // The order of `specs/account_id_commitment.md` section 5.3 on every path: every check
+        // before step S, then step S, which honours a prechecked or overridden verdict only
+        // now. A batch precheck ran the same checks at the same instant before batching.
+        let checked = Self::pre_signature_checks(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            now,
+            prepared,
+        )?;
+        Self::verify_signature_for_check(&checked, signature_check, prepared)?;
         validate_signed_attachments(tx)?;
         let decompressed_len = tx.attachments().map_or(
             0usize,
@@ -2774,7 +3555,9 @@ impl<'tx> AcceptedTransaction<'tx> {
             encoded_len: self.encoded_len(),
             signed_bytes: self.signed_bytes(),
             entrypoint_bytes: Some(self.entrypoint_bytes()),
-            single_ed25519_key,
+            single_ed25519_key: single_ed25519_key
+                .map(PreparedEd25519Key::decoded)
+                .unwrap_or_default(),
             metadata_depths: prepare_metadata_depths(self.metadata()?),
         })
     }
@@ -2799,7 +3582,9 @@ impl<'tx> AcceptedTransaction<'tx> {
             encoded_len: self.encoded_len(),
             signed_bytes: None,
             entrypoint_bytes: None,
-            single_ed25519_key,
+            single_ed25519_key: single_ed25519_key
+                .map(PreparedEd25519Key::decoded)
+                .unwrap_or_default(),
             metadata_depths: prepare_metadata_depths(self.metadata()?),
         })
     }
@@ -3109,33 +3894,24 @@ impl AcceptedTransaction<'static> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         prepared: Option<&PreparedTransactionMetadata>,
-        single_ed25519_prechecked: bool,
+        at: AdmissionTime,
+        signature_check: SignatureCheck,
     ) -> Result<Self, AcceptTransactionFail> {
-        let (now, nts_snapshot) = capture_network_admission();
+        let (now, nts_snapshot) = (at.now, at.nts);
         match &tx {
             TransactionEntrypoint::External(signed) => {
                 if let Some(prepared) = prepared {
-                    if single_ed25519_prechecked {
-                        Self::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                            signed,
-                            expected_network_id,
-                            max_clock_drift,
-                            limits,
-                            admission_policy,
-                            now,
-                            prepared,
-                        )?;
-                    } else {
-                        Self::validate_with_now_and_prepared_metadata(
-                            signed,
-                            expected_network_id,
-                            max_clock_drift,
-                            limits,
-                            admission_policy,
-                            now,
-                            prepared,
-                        )?;
-                    }
+                    // A batch verdict reaches step S only (`SignatureCheck`).
+                    Self::validate_with_now_and_signature_check(
+                        signed,
+                        expected_network_id,
+                        max_clock_drift,
+                        limits,
+                        admission_policy,
+                        now,
+                        signature_check,
+                        Some(prepared),
+                    )?;
                 } else {
                     Self::validate_entrypoint_with_now(
                         &tx,
@@ -3167,7 +3943,9 @@ impl AcceptedTransaction<'static> {
         if let Some(prepared) = prepared {
             let _ = accepted.encoded_len.set(prepared.encoded_len);
             let _ = accepted.payload_hash.set(Some(prepared.payload_hash));
-            let _ = accepted.single_ed25519_key.set(prepared.single_ed25519_key);
+            if let Some(key) = prepared.single_ed25519_key.decoded_key() {
+                let _ = accepted.single_ed25519_key.set(Some(key));
+            }
             if let Some(signed_bytes) = prepared.signed_bytes.as_ref() {
                 let _ = accepted.signed_bytes.set(Some(Arc::clone(signed_bytes)));
             }
@@ -5837,6 +6615,17 @@ pub mod tests {
         ])
         .expect("this stateless transaction fixture explicitly selects its two algorithms")
     }
+    /// Core's verdict for one batch input verified on its own ([`verify_ed25519_batch`]).
+    fn verified_alone(input: Option<Ed25519BatchInput<'_>>) -> Ed25519BatchVerdict {
+        verify_ed25519_batch(
+            None,
+            vec![input],
+            core::num::NonZeroUsize::new(64).expect("a batch size"),
+            None,
+        )
+        .pop()
+        .expect("one verdict per input")
+    }
 
     fn checked_signature_of<T: norito::codec::Encode>(
         private_key: &PrivateKey,
@@ -6457,32 +7246,58 @@ pub mod tests {
         let tx = builder.sign(keypair.private_key());
         let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("member is valid");
         let policy = MultisigPolicy::new(1, vec![member]).expect("policy is valid");
-        let multisig_authority = AccountId::new_multisig(policy);
-        let tx = tx.with_authority(multisig_authority);
+        let multisig_authority = AccountId::new_multisig(policy.clone());
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
-        let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
-        match AcceptedTransaction::accept_with_time_source(
-            tx,
-            &test_network_id(),
-            Duration::ZERO,
-            limits,
-            &crypto_cfg,
-            &time_source,
-        ) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.code(),
-                    SignatureRejectionCode::MissingSignatures,
-                    "expected multisig missing-signatures code"
-                );
-                assert_eq!(
-                    fail.detail,
-                    "missing multisig signatures for multisig authority"
-                );
+        let refusal = |tx: SignedTransaction| {
+            let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
+            match AcceptedTransaction::accept_with_time_source(
+                tx,
+                &test_network_id(),
+                Duration::ZERO,
+                limits,
+                &crypto_cfg,
+                &time_source,
+            ) {
+                Err(AcceptTransactionFail::SignatureVerification(fail)) => fail,
+                other => panic!("expected SignatureVerification failure, got {other:?}"),
             }
-            other => panic!("expected SignatureVerification failure, got {other:?}"),
-        }
+        };
+        // Step W2: the carried single-key witness does not match a multisig authority.
+        let fail = refusal(tx.with_authority(multisig_authority.clone()));
+        assert_eq!(
+            fail.code(),
+            SignatureRejectionCode::AuthorityWitnessMismatch
+        );
+        assert_eq!(
+            fail.detail,
+            TransactionSignatureError::AuthorityWitnessMismatch.to_string()
+        );
+        // Step W2b: the authority's own policy as witness, without its bundle.
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            multisig_authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "multisig".into())])
+        .sign_multisig_with_policy(&policy, [keypair.private_key()]);
+        let mut fields = norito::json::to_value(&signed).expect("signed transaction JSON");
+        fields
+            .as_object_mut()
+            .expect("signed transaction object")
+            .insert("multisig_signatures".to_owned(), norito::json::Value::Null);
+        let unbundled: SignedTransaction =
+            norito::json::from_value(fields).expect("a multisig envelope without a bundle decodes");
+        let fail = refusal(unbundled);
+        assert_eq!(
+            fail.code(),
+            SignatureRejectionCode::MissingSignatures,
+            "expected multisig missing-signatures code"
+        );
+        assert_eq!(
+            fail.detail,
+            "missing multisig signatures for multisig authority"
+        );
     }
     #[test]
     fn multisig_authority_accepts_mixed_curves_with_quorum() {
@@ -6543,14 +7358,30 @@ pub mod tests {
             MultisigMember::new(member_key.public_key().clone(), 2).expect("member is valid");
         let policy = MultisigPolicy::new(2, vec![member]).expect("policy is valid");
         let rogue = checked_random_tx_keypair();
-        // A canonical bundle and matching primary signature reach membership validation.
-        let tx = TransactionBuilder::new(
+        // A canonical bundle (members strictly increasing, the primary signature first) whose
+        // second entry names a member index the one-member policy does not have reaches
+        // membership validation.
+        let mut tx = TransactionBuilder::new(
             test_network_id(),
-            AccountId::new_multisig(policy),
+            AccountId::new_multisig(policy.clone()),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([Log::new(Level::INFO, "multisig".into())])
-        .sign_multisig([rogue.private_key()]);
+        .sign_multisig_with_policy(&policy, [member_key.private_key()]);
+        let mut entries = tx
+            .multisig_signatures()
+            .expect("multisig bundle")
+            .signatures
+            .clone();
+        entries.push(
+            iroha_data_model::transaction::signed::MultisigSignature::new(
+                1,
+                checked_signature_of(rogue.private_key(), tx.payload()),
+            ),
+        );
+        tx.set_multisig_signatures(
+            iroha_data_model::transaction::signed::MultisigSignatures::new(entries),
+        );
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
@@ -7930,6 +8761,126 @@ pub mod tests {
             other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
         }
     }
+    /// Steps L and A precede every member allocation and key decoding (review round 2, F1;
+    /// `specs/account_id_commitment.md` section 5.3, "Preparation follows L and A"). An
+    /// over-limit multisig input, and an in-limit one whose bundle references a denied
+    /// algorithm, allocate no member list and decode no key on the Torii decode path (batch
+    /// parts, then admission at the batch's instant) and at the batch gate that the gossip and
+    /// block prechecks share. A permitted one allocates its list once, after the checks.
+    #[test]
+    fn multisig_member_lists_are_allocated_only_after_steps_l_and_a() {
+        use admission_work::{Watch, Work};
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let ed25519 = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
+        let secp256k1 = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
+        let policy = MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let authority = AccountId::new_multisig(policy.clone());
+        let network = test_network_id();
+        let tx = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "member allocation probe".into())])
+        .sign_multisig_with_policy(&policy, vec![secp256k1.private_key()]);
+        let defaults = TransactionParameters::default();
+        let over_limit = TransactionParameters::with_max_signatures(
+            defaults.max_signatures(),
+            defaults.max_instructions(),
+            defaults.ivm_bytecode_size(),
+            core::num::NonZeroU64::new(
+                u64::try_from(AcceptedTransaction::prepare_signed_metadata(&tx).encoded_len - 1)
+                    .expect("length fits"),
+            )
+            .expect("nonzero"),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        );
+        let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).expect("policy");
+        let both = transaction_fixture_policy();
+        let at = AdmissionTime::fixed_for_test(tx.creation_time());
+        let decode = || {
+            DecodedVersionedSignedTransaction::decode_versioned(
+                &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
+                    &tx,
+                ),
+            )
+            .expect("the fixture decodes")
+        };
+        let torii = |limits: TransactionParameters, crypto: &CryptoAdmissionPolicyV1| {
+            let decoded = decode();
+            assert!(
+                decoded
+                    .single_ed25519_batch_parts(&network, Duration::ZERO, limits, crypto, &at)
+                    .is_none()
+            );
+            decoded
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    crypto,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
+                )
+                .map(drop)
+        };
+        let gate = |limits: TransactionParameters, crypto: &CryptoAdmissionPolicyV1| {
+            BatchGate {
+                expected_network_id: &network,
+                max_clock_drift: Duration::ZERO,
+                limits,
+                admission_policy: Some(crypto),
+                now: tx.creation_time(),
+            }
+            .check(&tx, &AcceptedTransaction::prepare_signed_metadata(&tx))
+            .is_some()
+        };
+        for (case, limits, crypto) in [
+            ("over limit", over_limit, &both),
+            ("denied referenced algorithm", defaults, &ed25519_only),
+        ] {
+            let watch = Watch::new(&authority);
+            torii(limits, crypto).expect_err(case);
+            assert!(!gate(limits, crypto), "{case}");
+            let work = watch.work();
+            assert_eq!(
+                (
+                    work.member_allocations,
+                    work.key_parses,
+                    work.bls_key_decodes,
+                    work.signature_checks
+                ),
+                (0, 0, 0, 0),
+                "{case}"
+            );
+            if case == "over limit" {
+                assert_eq!(
+                    work,
+                    Work::default(),
+                    "{case}: step L precedes the witness walk"
+                );
+            }
+        }
+        let watch = Watch::new(&authority);
+        assert!(gate(defaults, &both), "the permitted input passes the gate");
+        assert_eq!(watch.work().member_allocations, 1);
+        // Step A copies no signature on its success path (review round 3A, A3).
+        assert_eq!(watch.work().signature_copies, 0);
+        drop(watch);
+        torii(defaults, &both).expect("the permitted input is admitted");
+        // A denied algorithm copies the signature once, into its refusal.
+        let watch = Watch::new(&authority);
+        assert!(!gate(defaults, &ed25519_only));
+        assert_eq!(watch.work().signature_copies, 1);
+    }
     #[test]
     fn signing_policy_reads_the_authority_witness_and_keeps_its_refusal_messages() {
         use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
@@ -7953,15 +8904,25 @@ pub mod tests {
             ],
         )
         .expect("policy");
+        // Step A admits exactly the members the bundle references
+        // (`specs/account_id_commitment.md` section 5.3).
         let multisig = build(AccountId::new_multisig(policy.clone()))
+            .sign_multisig_with_policy(&policy, vec![secp256k1.private_key()]);
+        let ed25519_referenced = build(AccountId::new_multisig(policy.clone()))
             .sign_multisig_with_policy(&policy, vec![ed25519.private_key()]);
         let both = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1])
             .expect("policy");
         let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).expect("policy");
-        for tx in [&single, &multisig] {
-            AcceptedTransaction::ensure_signing_allowed(tx, &both)
-                .expect("every authority algorithm is permitted");
+        let signing_allowed = |tx: &SignedTransaction, admission: &CryptoAdmissionPolicyV1| {
+            let keys = AcceptedTransaction::bound_referenced_keys(tx).expect("bound witness");
+            AcceptedTransaction::ensure_signing_allowed(tx, &keys, admission)
+        };
+        for tx in [&single, &multisig, &ed25519_referenced] {
+            signing_allowed(tx, &both).expect("every authority algorithm is permitted");
         }
+        // The unreferenced secp256k1 member is not admitted or refused.
+        signing_allowed(&ed25519_referenced, &ed25519_only)
+            .expect("only the referenced Ed25519 member is admitted");
         for (tx, detail) in [
             (
                 &single,
@@ -7978,7 +8939,7 @@ pub mod tests {
                 ),
             ),
         ] {
-            match AcceptedTransaction::ensure_signing_allowed(tx, &ed25519_only) {
+            match signing_allowed(tx, &ed25519_only) {
                 Err(AcceptTransactionFail::SignatureVerification(fail)) => {
                     assert_eq!(fail.code, SignatureRejectionCode::AlgorithmNotPermitted);
                     assert_eq!(fail.detail, detail);
@@ -7993,7 +8954,7 @@ pub mod tests {
             &ed25519_single
         ));
         assert!(AcceptedTransaction::parsed_single_ed25519_key(&ed25519_single).is_some());
-        for tx in [&single, &multisig] {
+        for tx in [&single, &multisig, &ed25519_referenced] {
             assert!(!AcceptedTransaction::has_single_ed25519_signature(tx));
             assert!(AcceptedTransaction::parsed_single_ed25519_key(tx).is_none());
         }
@@ -8476,7 +9437,8 @@ pub mod tests {
             expected_entrypoint_bytes.as_slice()
         );
         assert_eq!(decoded.prepared.payload_hash, HashOf::new(signed.payload()));
-        assert!(decoded.prepared.single_ed25519_key.is_some());
+        // Decoding decodes no key: the gated batch parts decode it once the checks pass.
+        assert!(decoded.prepared.single_ed25519_key.decoded_key().is_none());
         assert_eq!(
             decoded.prepared.stateless_cache_key,
             StatelessValidationCacheKey::new(&signed)
@@ -8616,20 +9578,34 @@ pub mod tests {
             <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
         let decoded = DecodedVersionedSignedTransaction::decode_versioned_owned(versioned)
             .expect("owned versioned signed transaction decodes");
-        let (message, signature, _public_key) = decoded
-            .single_ed25519_precheck_parts()
-            .expect("single Ed25519 transaction exposes precheck parts");
-        assert_eq!(message, HashOf::new(signed.payload()).as_ref().as_slice());
-        assert_eq!(signature, signed.signature().payload().payload());
-        assert_eq!(decoded.encoded_len(), expected_len);
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
-        let accepted = decoded
-            .into_accepted_after_single_ed25519_precheck(
+        let at = AdmissionTime::capture();
+        let input = decoded
+            .single_ed25519_batch_parts(
                 &test_network_id(),
                 Duration::ZERO,
                 limits,
                 &crypto_cfg,
+                &at,
+            )
+            .expect("single Ed25519 transaction exposes precheck parts");
+        assert_eq!(
+            input.message,
+            HashOf::new(signed.payload()).as_ref().as_slice()
+        );
+        assert_eq!(input.signature, signed.signature().payload().payload());
+        let verdict = verified_alone(Some(input));
+        assert!(verdict.is_verified());
+        assert_eq!(decoded.encoded_len(), expected_len);
+        let accepted = decoded
+            .into_accepted_at(
+                &test_network_id(),
+                Duration::ZERO,
+                limits,
+                &crypto_cfg,
+                at,
+                verdict,
             )
             .expect("prechecked decoded transaction accepts");
         assert_eq!(
@@ -8729,7 +9705,7 @@ pub mod tests {
         relayed.set_multisig_signatures(
             iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
                 iroha_data_model::transaction::signed::MultisigSignature::new(
-                    relay.public_key().clone(),
+                    0,
                     checked_signature_of(relay.private_key(), honest.payload()),
                 ),
             ]),
@@ -8739,9 +9715,10 @@ pub mod tests {
             relayed.verify_signature(),
             Err(TransactionSignatureError::UnexpectedMultisigSignatures)
         );
-        // The bundle does not change the fast-path shape; the admission check refuses it.
-        assert!(AcceptedTransaction::has_single_ed25519_signature(&relayed));
-        assert!(AcceptedTransaction::parsed_single_ed25519_key(&relayed).is_some());
+        // Step W2b runs before any key is read, so the relayed copy prepares no fast-path key;
+        // every admission path refuses it with the same code.
+        assert!(!AcceptedTransaction::has_single_ed25519_signature(&relayed));
+        assert!(AcceptedTransaction::parsed_single_ed25519_key(&relayed).is_none());
         assert!(AcceptedTransaction::has_single_ed25519_signature(&honest));
         assert!(AcceptedTransaction::parsed_single_ed25519_key(&honest).is_some());
         let crypto = transaction_fixture_policy();
@@ -8825,18 +9802,1379 @@ pub mod tests {
             ),
         )
         .expect("decoding does not refuse a bundle on a single-key authority");
-        assert!(decoded.single_ed25519_precheck_parts().is_some());
+        let at = AdmissionTime::fixed_for_test(now);
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, limits, &crypto, &at)
+                .is_none()
+        );
+        // Admitted at the batch's instant with no verdict, and with the receipt the honest copy
+        // (the same payload and witness, no bundle) earned at that instant: step W2b refuses it
+        // first either way, so no verdict reaches step S.
+        let encoded = |tx: &SignedTransaction| {
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx)
+        };
+        let honest_decoded =
+            DecodedVersionedSignedTransaction::decode_versioned(&encoded(&honest)).unwrap();
+        let honest_verdict = verified_alone(Some(
+            honest_decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, limits, &crypto, &at)
+                .expect("the honest copy joins the batch"),
+        ));
+        assert!(honest_verdict.is_verified());
         assert_unexpected_bundle(
             decoded
-                .into_accepted_after_single_ed25519_precheck(
+                .into_accepted_at(
                     &network,
                     Duration::ZERO,
                     limits,
                     &crypto,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
                 )
                 .map(drop),
-            "Torii decoded precheck",
+            "Torii input outside the batch",
         );
+        assert_unexpected_bundle(
+            DecodedVersionedSignedTransaction::decode_versioned(&encoded(&relayed))
+                .unwrap()
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    at,
+                    honest_verdict,
+                )
+                .map(drop),
+            "Torii input with another envelope's receipt",
+        );
+    }
+    /// Every check before step S keeps precedence over the signature on every path
+    /// (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). An expired
+    /// transaction and a malformed fee intent, each with a bad signature, and a bundle on a
+    /// single-key authority and a multisig authority without its bundle, under a policy that
+    /// denies their keys, are each refused identically whether the signature is verified,
+    /// overridden either way by a batch, prechecked or decided by a Torii batch, and no batch
+    /// admits them.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn earlier_refusals_take_precedence_over_every_signature_verdict() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let admitting = transaction_fixture_policy();
+        let denying = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1])
+            .expect("a one-algorithm policy");
+        // `key` is the Ed25519 key a forged Torii ticket claims for `tx`.
+        let refusals = |tx: &SignedTransaction,
+                        policy: &CryptoAdmissionPolicyV1,
+                        now: Duration,
+                        key: &iroha_crypto::PublicKey| {
+            let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
+            let gate = BatchGate {
+                expected_network_id: &network,
+                max_clock_drift: Duration::ZERO,
+                limits,
+                admission_policy: Some(policy),
+                now,
+            };
+            assert!(
+                gate.check(tx, &prepared).is_none(),
+                "a refused input joins no batch"
+            );
+            let at = AdmissionTime::fixed_for_test(now);
+            let decode = || {
+                DecodedVersionedSignedTransaction::decode_versioned(
+                    &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
+                        tx,
+                    ),
+                )
+                .expect("the fixture decodes")
+            };
+            assert!(
+                decode()
+                    .single_ed25519_batch_parts(&network, Duration::ZERO, limits, policy, &at)
+                    .is_none()
+            );
+            let overridden = |verdict: Result<(), TransactionSignatureError>| {
+                AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+                    tx,
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    policy,
+                    now,
+                    Some(verdict),
+                    &prepared,
+                )
+            };
+            // A Torii input admitted at the batch's instant. No batch input exists for a refused
+            // transaction, so the verdicts below carry the strongest ticket a faulty caller
+            // could forge: one bound to exactly this envelope, key and instant.
+            let torii =
+                |verdict: &dyn Fn(&DecodedVersionedSignedTransaction) -> Ed25519BatchVerdict| {
+                    let decoded = decode();
+                    let verdict = verdict(&decoded);
+                    decoded
+                        .into_accepted_at(&network, Duration::ZERO, limits, policy, at, verdict)
+                        .map(drop)
+                };
+            let claim = |decoded: &DecodedVersionedSignedTransaction| {
+                Ed25519BatchTicket::claiming_for_test(decoded, &at)
+            };
+            let receipt = |decoded: &DecodedVersionedSignedTransaction| {
+                Ed25519EquationReceipt::claiming_for_test(decoded, key, &at)
+            };
+            [
+                (
+                    "verification",
+                    AcceptedTransaction::validate_with_now_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        policy,
+                        now,
+                        &prepared,
+                    ),
+                ),
+                (
+                    "unprepared verification",
+                    AcceptedTransaction::validate_with_now(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        policy,
+                        now,
+                    ),
+                ),
+                (
+                    "failed batch",
+                    overridden(Err(TransactionSignatureError::CryptoError(
+                        "forced batch failure".to_owned(),
+                    ))),
+                ),
+                ("passed batch", overridden(Ok(()))),
+                (
+                    "single Ed25519 precheck",
+                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        policy,
+                        now,
+                        &prepared,
+                    ),
+                ),
+                (
+                    "Torii input outside the batch",
+                    torii(&|_| Ed25519BatchVerdict::NotInBatch),
+                ),
+                (
+                    "failed Torii batch",
+                    torii(&|decoded| {
+                        Ed25519BatchVerdict::Failed(
+                            claim(decoded),
+                            "forced batch failure".to_owned(),
+                        )
+                    }),
+                ),
+                (
+                    "passed Torii batch",
+                    torii(&|decoded| Ed25519BatchVerdict::Verified(receipt(decoded))),
+                ),
+            ]
+        };
+        let assert_all =
+            |case: &str,
+             results: [(&str, Result<(), AcceptTransactionFail>); 8],
+             expected: &dyn Fn(&AcceptTransactionFail) -> bool| {
+                let mut errors = results.into_iter().map(|(path, result)| {
+                    let error = result.expect_err(&format!("{case}: {path}"));
+                    assert!(expected(&error), "{case}: {path} gave {error:?}");
+                    (path, error)
+                });
+                let (_, first) = errors.next().expect("every path");
+                for (path, error) in errors {
+                    assert_eq!(error, first, "{case}: {path}");
+                }
+            };
+        let (authority, keypair) = gen_ed25519_account();
+        let wrong_signer = checked_random_tx_keypair();
+        // The authority's own witness with another key's signature: steps W and A pass and
+        // step S fails.
+        let with_wrong_signature = |metadata: Metadata| {
+            let builder = TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "precedence".into())])
+            .with_metadata(metadata);
+            let signature =
+                Signature::try_new(wrong_signer.private_key(), &builder.payload_hash_bytes())
+                    .expect("fixture signature");
+            builder
+                .try_build_with_signature(signature, keypair.public_key())
+                .expect("the fixture key controls its account")
+        };
+        let fresh = with_wrong_signature(Metadata::default());
+        let now = fresh.creation_time();
+        assert!(matches!(
+            AcceptedTransaction::validate_with_now(
+                &fresh,
+                &network,
+                Duration::ZERO,
+                limits,
+                &admitting,
+                now,
+            ),
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        let expired_at =
+            now + fresh.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
+        assert_all(
+            "expired with a bad signature",
+            refusals(&fresh, &admitting, expired_at, keypair.public_key()),
+            &|error: &AcceptTransactionFail| {
+                matches!(error, AcceptTransactionFail::TransactionExpired { .. })
+            },
+        );
+        let mut fee_metadata = Metadata::default();
+        fee_metadata.insert(
+            "fee_sponsor".parse().expect("valid metadata key"),
+            Json::new("retired".to_owned()),
+        );
+        let bad_fee = with_wrong_signature(fee_metadata);
+        assert_all(
+            "invalid fee intent with a bad signature",
+            refusals(
+                &bad_fee,
+                &admitting,
+                bad_fee.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error: &AcceptTransactionFail| {
+                matches!(
+                    error,
+                    AcceptTransactionFail::SignatureVerification(failure)
+                        if failure.code() == SignatureRejectionCode::MalformedSignature
+                            && failure.detail.contains("fee_sponsor")
+                )
+            },
+        );
+        // Under the denying policy the honest envelope reaches step A and is refused there.
+        let honest = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "precedence".into())])
+        .sign(keypair.private_key());
+        let not_permitted = |tx: &SignedTransaction| {
+            matches!(
+                AcceptedTransaction::validate_with_now(
+                    tx,
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &denying,
+                    tx.creation_time(),
+                ),
+                Err(AcceptTransactionFail::SignatureVerification(failure))
+                    if failure.code() == SignatureRejectionCode::AlgorithmNotPermitted
+            )
+        };
+        assert!(not_permitted(&honest));
+        let mut relayed = honest.clone();
+        relayed.set_multisig_signatures(
+            iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
+                iroha_data_model::transaction::signed::MultisigSignature::new(
+                    0,
+                    checked_signature_of(wrong_signer.private_key(), honest.payload()),
+                ),
+            ]),
+        );
+        assert_all(
+            "bundle on a single-key authority under a denying policy",
+            refusals(
+                &relayed,
+                &denying,
+                relayed.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error: &AcceptTransactionFail| {
+                matches!(
+                    error,
+                    AcceptTransactionFail::SignatureVerification(failure)
+                        if failure.detail
+                            == TransactionSignatureError::UnexpectedMultisigSignatures.to_string()
+                )
+            },
+        );
+        let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+        let bundled = TransactionBuilder::new(
+            network,
+            AccountId::new_multisig(policy.clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "precedence".into())])
+        .sign_multisig_with_policy(&policy, [keypair.private_key()]);
+        assert!(not_permitted(&bundled));
+        let mut fields = norito::json::to_value(&bundled).expect("signed transaction JSON");
+        fields
+            .as_object_mut()
+            .expect("signed transaction object")
+            .insert("multisig_signatures".to_owned(), norito::json::Value::Null);
+        let unbundled: SignedTransaction =
+            norito::json::from_value(fields).expect("a multisig envelope without a bundle decodes");
+        assert_all(
+            "multisig authority without its bundle under a denying policy",
+            refusals(
+                &unbundled,
+                &denying,
+                unbundled.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error: &AcceptTransactionFail| {
+                matches!(
+                    error,
+                    AcceptTransactionFail::SignatureVerification(failure)
+                        if failure.code() == SignatureRejectionCode::MissingSignatures
+                )
+            },
+        );
+    }
+    /// The public pre-signature check refuses as admission does and does no signature work.
+    #[test]
+    fn check_before_signature_refuses_as_admission_does_without_signature_work() {
+        use admission_work::Watch;
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let honest = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "check before signature".into())])
+        .sign(keypair.private_key());
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let at = AdmissionTime::fixed_for_test(honest.creation_time());
+        let watch = Watch::new(&authority);
+        AcceptedTransaction::check_before_signature(
+            &honest,
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            &at,
+        )
+        .expect("the honest transaction passes every check before step S");
+        assert_eq!(watch.work().signature_checks, 0);
+        assert_eq!(watch.work().key_parses, 0);
+        // The forgery input is refused at step W4, as admission refuses it.
+        let forged = crate::unit_test_support::forged_witness_transaction(
+            &honest,
+            &checked_random_tx_keypair(),
+        );
+        let refusal = AcceptedTransaction::check_before_signature(
+            &forged,
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            &at,
+        )
+        .expect_err("a forged witness");
+        assert_eq!(
+            refusal,
+            AcceptedTransaction::validate_with_now(
+                &forged,
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                honest.creation_time(),
+            )
+            .expect_err("admission refuses the forgery input")
+        );
+        assert!(matches!(
+            &refusal,
+            AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::AuthorityWitnessMismatch
+        ));
+    }
+    /// Step L precedes every witness walk, and steps L and A precede every key decoding,
+    /// proof-of-possession check and signature equation (`specs/account_id_commitment.md`
+    /// section 5.3), from Torii decoding through the batch prechecks to admission.
+    #[test]
+    fn over_limit_and_policy_denied_inputs_cost_no_key_or_signature_work() {
+        use admission_work::{Watch, Work};
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let signed = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "work probe".into())])
+        .sign(keypair.private_key());
+        let wire =
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
+        let decode = || {
+            DecodedVersionedSignedTransaction::decode_versioned(&wire).expect("the fixture decodes")
+        };
+        let defaults = TransactionParameters::default();
+        let encoded_len = u64::try_from(decode().encoded_len()).expect("the length fits");
+        let over_limit = TransactionParameters::with_max_signatures(
+            defaults.max_signatures(),
+            defaults.max_instructions(),
+            defaults.ivm_bytecode_size(),
+            NonZeroU64::new(encoded_len - 1).expect("a nonempty envelope"),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        );
+        let admitting = transaction_fixture_policy();
+        let denying = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1])
+            .expect("a one-algorithm policy");
+        let now = signed.creation_time();
+        let at = AdmissionTime::fixed_for_test(now);
+        // Decoding, the Torii batch precheck, the block and gossip gate, Torii admission at the
+        // batch's instant and individual verification; the first refusal, which all share.
+        let refusal = |limits: TransactionParameters, policy: &CryptoAdmissionPolicyV1| {
+            let decoded = decode();
+            assert!(
+                decoded
+                    .single_ed25519_batch_parts(&network, Duration::ZERO, limits, policy, &at)
+                    .is_none()
+            );
+            let gate = BatchGate {
+                expected_network_id: &network,
+                max_clock_drift: Duration::ZERO,
+                limits,
+                admission_policy: Some(policy),
+                now,
+            };
+            assert!(
+                gate.check(
+                    &signed,
+                    &AcceptedTransaction::prepare_signed_metadata(&signed)
+                )
+                .is_none()
+            );
+            let after_batch = decoded
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    policy,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
+                )
+                .map(drop)
+                .expect_err("a refused input");
+            let verified = AcceptedTransaction::validate_with_now_and_prepared_metadata(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                policy,
+                now,
+                &AcceptedTransaction::prepare_signed_metadata(&signed),
+            )
+            .expect_err("a refused input");
+            assert_eq!(after_batch, verified);
+            verified
+        };
+        {
+            let watch = Watch::new(&authority);
+            let error = refusal(over_limit, &admitting);
+            assert!(
+                matches!(error, AcceptTransactionFail::TransactionLimit(_)),
+                "{error:?}"
+            );
+            assert_eq!(
+                watch.work(),
+                Work::default(),
+                "step L precedes every witness walk"
+            );
+        }
+        {
+            let watch = Watch::new(&authority);
+            let error = refusal(defaults, &denying);
+            assert!(
+                matches!(
+                    &error,
+                    AcceptTransactionFail::SignatureVerification(failure)
+                        if failure.code() == SignatureRejectionCode::AlgorithmNotPermitted
+                ),
+                "{error:?}"
+            );
+            let work = watch.work();
+            assert!(work.witness_walks > 0, "step W precedes step A");
+            assert_eq!(
+                (work.key_parses, work.pop_checks, work.signature_checks),
+                (0, 0, 0),
+                "step A precedes every key decoding and equation"
+            );
+        }
+        // The probe counts: an admitted input decodes its key once, for the batch, and its
+        // verified admission reuses it for its one equation.
+        let watch = Watch::new(&authority);
+        let decoded = decode();
+        assert_eq!(
+            watch.work(),
+            Work::default(),
+            "decoding does no witness or key work"
+        );
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, defaults, &admitting, &at)
+                .is_some()
+        );
+        assert_eq!(watch.work().key_parses, 1);
+        AcceptedTransaction::validate_with_now_and_prepared_metadata(
+            &signed,
+            &network,
+            Duration::ZERO,
+            defaults,
+            &admitting,
+            now,
+            &decoded.prepared,
+        )
+        .expect("the honest input is admitted");
+        let work = watch.work();
+        assert_eq!((work.key_parses, work.signature_checks), (1, 1));
+    }
+    /// A Torii batch verdict holds only for the equation Core's batch verified
+    /// ([`Ed25519EquationReceipt`]) at the batch's instant (review round 2, F3). Transaction A's
+    /// receipt is refused with an envelope of the same payload under another witness (step
+    /// W4), with the same payload and witness under another signature, with another
+    /// transaction B, and with A at another instant: step S refuses each without decoding a key
+    /// or running an equation. A refused admission returns no accepted transaction, so nothing
+    /// reaches the queue or the state. A, and a re-decoded copy of A (the same equation), take
+    /// the receipt without a second equation; a failed verdict's detail holds only for its own
+    /// envelope ([`Ed25519BatchTicket`]).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_torii_batch_receipt_admits_only_its_own_equation_and_instant() {
+        use admission_work::Watch;
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let crypto = transaction_fixture_policy();
+        // One fixed creation time, so every envelope below but B carries A's payload.
+        let time_source = TimeSource::new_fixed(super::current_unix_time());
+        let builder = |message: &str| {
+            TransactionBuilder::new_with_time_source(
+                test_network_id(),
+                authority.clone(),
+                &time_source,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, message.into())])
+        };
+        let a = builder("batch receipt").sign(keypair.private_key());
+        let b = builder("another transaction").sign(keypair.private_key());
+        let wrong_signer = checked_random_tx_keypair();
+        let other_signature = {
+            let builder = builder("batch receipt");
+            let signature =
+                Signature::try_new(wrong_signer.private_key(), &builder.payload_hash_bytes())
+                    .expect("fixture signature");
+            builder
+                .try_build_with_signature(signature, keypair.public_key())
+                .expect("the fixture key controls its account")
+        };
+        let other_witness =
+            crate::unit_test_support::forged_witness_transaction(&a, &checked_random_tx_keypair());
+        assert_eq!(other_signature.payload(), a.payload());
+        assert_eq!(other_witness.payload(), a.payload());
+        let at = AdmissionTime::fixed_for_test(a.creation_time());
+        let decode = |tx: &SignedTransaction| {
+            DecodedVersionedSignedTransaction::decode_versioned(
+                &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx),
+            )
+            .expect("the fixture decodes")
+        };
+        let admit = |decoded: DecodedVersionedSignedTransaction,
+                     at: AdmissionTime,
+                     verdict: Ed25519BatchVerdict| {
+            decoded
+                .into_accepted_at(&network, Duration::ZERO, limits, &crypto, at, verdict)
+                .map(drop)
+        };
+        // A batch of A and B at the batch's instant, verified by Core, and the decoded copies
+        // it was made from.
+        let batch = || {
+            let (decoded_a, decoded_b) = (decode(&a), decode(&b));
+            let inputs = [&decoded_a, &decoded_b]
+                .map(|decoded| {
+                    decoded.single_ed25519_batch_parts(
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        &at,
+                    )
+                })
+                .to_vec();
+            let mut verdicts = verify_ed25519_batch(
+                None,
+                inputs,
+                core::num::NonZeroUsize::new(64).expect("a batch size"),
+                None,
+            );
+            assert!(verdicts.iter().all(Ed25519BatchVerdict::is_verified));
+            let verdict_b = verdicts.pop().expect("B's verdict");
+            let verdict_a = verdicts.pop().expect("A's verdict");
+            (decoded_a, verdict_a, decoded_b, verdict_b)
+        };
+        let assert_mismatch =
+            |result: Result<(), AcceptTransactionFail>, case: &str| match result.expect_err(case) {
+                AcceptTransactionFail::SignatureVerification(failure) => {
+                    assert_eq!(
+                        failure.code(),
+                        SignatureRejectionCode::InvalidSignature,
+                        "{case}"
+                    );
+                    assert_eq!(failure.detail, ED25519_BATCH_TICKET_MISMATCH, "{case}");
+                }
+                other => panic!("{case} returned an unrelated rejection: {other:?}"),
+            };
+        // The same payload under another witness: step W4 refuses it before step S.
+        let (_, receipt, ..) = batch();
+        match admit(decode(&other_witness), at, receipt).expect_err("another witness") {
+            AcceptTransactionFail::SignatureVerification(failure) => assert_eq!(
+                failure.code(),
+                SignatureRejectionCode::AuthorityWitnessMismatch
+            ),
+            other => panic!("another witness returned an unrelated rejection: {other:?}"),
+        }
+        // The same payload and witness under another key's signature, which a bare positive
+        // verdict would admit, and another transaction B: A's receipt names another equation,
+        // so step S refuses each without decoding a key or running an equation.
+        // B carrying A's signature bytes differs from A's receipt in the message alone
+        // (review round 3A, A9): the receipt's message comparison refuses it on its own.
+        let mut b_with_a_signature = b.clone();
+        b_with_a_signature.set_signature(a.signature().clone());
+        assert_eq!(b_with_a_signature.signature(), a.signature());
+        assert_ne!(b_with_a_signature.payload(), a.payload());
+        for (case, tx) in [
+            ("another signature", &other_signature),
+            ("B", &b),
+            ("B under A's signature bytes", &b_with_a_signature),
+        ] {
+            let (_, receipt, ..) = batch();
+            let watch = Watch::new(&authority);
+            assert_mismatch(admit(decode(tx), at, receipt), case);
+            let work = watch.work();
+            assert_eq!((work.key_parses, work.signature_checks), (0, 0), "{case}");
+        }
+        // A failed verdict made for A, presented with another envelope.
+        let (decoded_a, ..) = batch();
+        let failed = Ed25519BatchVerdict::Failed(
+            Ed25519BatchTicket::claiming_for_test(&decoded_a, &at),
+            "forced batch failure".to_owned(),
+        );
+        assert_mismatch(
+            admit(decode(&other_signature), at, failed),
+            "a failed verdict for another signature",
+        );
+        // Without a verdict, step S verifies that signature and refuses it.
+        match admit(
+            decode(&other_signature),
+            at,
+            Ed25519BatchVerdict::NotInBatch,
+        )
+        .expect_err("a bad signature")
+        {
+            AcceptTransactionFail::SignatureVerification(failure) => {
+                assert_eq!(failure.code(), SignatureRejectionCode::InvalidSignature);
+                assert_ne!(failure.detail, ED25519_BATCH_TICKET_MISMATCH);
+            }
+            other => panic!("a bad signature returned an unrelated rejection: {other:?}"),
+        }
+        // A at an instant other than the batch's.
+        let (decoded_a, receipt, ..) = batch();
+        let later = AdmissionTime::fixed_for_test(a.creation_time() + Duration::from_millis(1));
+        assert_mismatch(admit(decoded_a, later, receipt), "another instant");
+        // A with its own failed verdict is refused with the batch's detail.
+        let (decoded_a, ..) = batch();
+        let failed = Ed25519BatchVerdict::Failed(
+            Ed25519BatchTicket::claiming_for_test(&decoded_a, &at),
+            "forced batch failure".to_owned(),
+        );
+        match admit(decoded_a, at, failed).expect_err("a failed verdict") {
+            AcceptTransactionFail::SignatureVerification(failure) => {
+                assert_eq!(failure.detail, "forced batch failure");
+            }
+            other => panic!("a failed verdict returned an unrelated rejection: {other:?}"),
+        }
+        // A, B and a re-decoded copy of A, each with a receipt for its own equation at the
+        // batch's instant: admitted without a second equation.
+        let (decoded_a, receipt_a, decoded_b, receipt_b) = batch();
+        let watch = Watch::new(&authority);
+        admit(decoded_a, at, receipt_a).expect("A takes its own receipt");
+        admit(decoded_b, at, receipt_b).expect("B takes its own receipt");
+        let (_, receipt_a, ..) = batch();
+        admit(decode(&a), at, receipt_a).expect("a copy of A takes A's receipt");
+        assert_eq!(watch.work().signature_checks, 0);
+        // A batch call that fails without establishing a failing equation (a local refusal,
+        // such as a scratch allocation) gives no input a verdict, at any cap; each is then
+        // verified on its own and admitted (review round 3A, A1).
+        let key = iroha_crypto::ed25519_parse_public_key(keypair.public_key().to_bytes().1)
+            .expect("the fixture key decodes");
+        let _refused = admission_work::RefuseBatches::for_key(&key);
+        for cap in [1, 2, 64] {
+            let (decoded_a, decoded_b) = (decode(&a), decode(&b));
+            let inputs = [&decoded_a, &decoded_b]
+                .map(|decoded| {
+                    decoded.single_ed25519_batch_parts(
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        &at,
+                    )
+                })
+                .to_vec();
+            let verdicts = verify_ed25519_batch(
+                None,
+                inputs,
+                core::num::NonZeroUsize::new(cap).expect("a batch size"),
+                None,
+            );
+            assert!(
+                verdicts
+                    .iter()
+                    .all(|verdict| matches!(verdict, Ed25519BatchVerdict::NotInBatch)),
+                "cap {cap}: {verdicts:?}"
+            );
+            let mut verdicts = verdicts.into_iter();
+            for decoded in [decoded_a, decoded_b] {
+                admit(decoded, at, verdicts.next().expect("a verdict"))
+                    .expect("verified on its own and admitted");
+            }
+        }
+    }
+    /// Equal equations on opposite sides of a cap boundary occupy one position in each chunk,
+    /// equal equations within a chunk share one, and the evidence issuer is asked once per
+    /// position with the first input that took it. Every input at a failing position takes the
+    /// failure, the others in its chunk no verdict (review round 3A, A9).
+    #[test]
+    fn duplicate_equations_across_a_cap_boundary_keep_their_own_chunk_verdicts() {
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let crypto = transaction_fixture_policy();
+        let time_source = TimeSource::new_fixed(super::current_unix_time());
+        let builder = |message: &str| {
+            TransactionBuilder::new_with_time_source(
+                test_network_id(),
+                authority.clone(),
+                &time_source,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, message.into())])
+        };
+        let good = builder("good equation").sign(keypair.private_key());
+        let other = builder("another good equation").sign(keypair.private_key());
+        let bad = {
+            let builder = builder("bad equation");
+            let signature = Signature::try_new(
+                checked_random_tx_keypair().private_key(),
+                &builder.payload_hash_bytes(),
+            )
+            .expect("fixture signature");
+            builder
+                .try_build_with_signature(signature, keypair.public_key())
+                .expect("the fixture key controls its account")
+        };
+        let at = AdmissionTime::fixed_for_test(good.creation_time());
+        let run = |txs: &[&SignedTransaction], cap: usize| {
+            let decoded: Vec<_> = txs
+                .iter()
+                .map(|tx| {
+                    DecodedVersionedSignedTransaction::decode_versioned(
+                        &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx),
+                    )
+                    .expect("the fixture decodes")
+                })
+                .collect();
+            let inputs = decoded
+                .iter()
+                .map(|decoded| {
+                    decoded.single_ed25519_batch_parts(
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        &at,
+                    )
+                })
+                .collect();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let issue = |input: usize| {
+                asked.lock().expect("issuer log").push(input);
+                None
+            };
+            let issue: &(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync) =
+                &issue;
+            let verdicts = verify_ed25519_batch(
+                None,
+                inputs,
+                core::num::NonZeroUsize::new(cap).expect("a batch size"),
+                Some(issue),
+            );
+            let mut asked = asked.into_inner().expect("issuer log");
+            asked.sort_unstable();
+            let verdicts: Vec<_> = verdicts
+                .iter()
+                .map(|verdict| match verdict {
+                    Ed25519BatchVerdict::Verified(_) => "verified",
+                    Ed25519BatchVerdict::Failed(..) => "failed",
+                    Ed25519BatchVerdict::NotInBatch => "none",
+                })
+                .collect();
+            (verdicts, asked)
+        };
+        // The repeated good equation takes a second position in the second chunk, where its
+        // own repeat shares it.
+        assert_eq!(
+            run(&[&good, &other, &good, &good], 2),
+            (
+                vec!["verified", "verified", "verified", "verified"],
+                vec![0, 1, 2]
+            )
+        );
+        // The repeated bad equation fails in each chunk it occupies.
+        assert_eq!(
+            run(&[&bad, &good, &bad, &good], 2),
+            (vec!["failed", "none", "failed", "none"], vec![0, 1, 2, 3])
+        );
+        // Within one chunk every input at the failing position fails.
+        assert_eq!(
+            run(&[&bad, &bad, &good], 4),
+            (vec!["failed", "failed", "none"], vec![0, 2])
+        );
+    }
+    /// A prepared key cell holds the key decoded for one envelope. Presented with another
+    /// transaction's checks it never returns that key: transaction A's populated cell under
+    /// B's proof yields B's own key (review round 2, F3).
+    #[test]
+    fn a_prepared_key_cell_never_lends_its_key_to_another_transaction() {
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let crypto = transaction_fixture_policy();
+        let (a_authority, a_key) = gen_ed25519_account();
+        let (b_authority, b_key) = gen_ed25519_account();
+        let sign = |authority: AccountId, key: &KeyPair| {
+            TransactionBuilder::new(
+                network,
+                authority,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "key cell".into())])
+            .sign(key.private_key())
+        };
+        let (a, b) = (sign(a_authority, &a_key), sign(b_authority, &b_key));
+        let prepared_a = AcceptedTransaction::prepare_signed_metadata(&a);
+        fn checked<'t>(
+            tx: &'t SignedTransaction,
+            network: &NetworkId,
+            limits: TransactionParameters,
+            crypto: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        ) -> PreSignatureChecked<'t> {
+            AcceptedTransaction::pre_signature_checks(
+                tx,
+                network,
+                Duration::ZERO,
+                limits,
+                crypto,
+                tx.creation_time(),
+                None,
+            )
+            .expect("an honest transaction passes the checks")
+        }
+        let key_bytes = |key: &KeyPair| key.public_key().to_bytes().1.to_vec();
+        let a_parsed = prepared_a
+            .single_ed25519_key
+            .get(&checked(&a, &network, limits, &crypto))
+            .expect("A's key decodes");
+        assert_eq!(a_parsed.as_bytes().to_vec(), key_bytes(&a_key));
+        let b_parsed = prepared_a
+            .single_ed25519_key
+            .get(&checked(&b, &network, limits, &crypto))
+            .expect("B's key decodes");
+        assert_eq!(b_parsed.as_bytes().to_vec(), key_bytes(&b_key));
+        // The cell still holds A's key, for A.
+        assert_eq!(prepared_a.single_ed25519_key.decoded_key(), Some(a_parsed));
+        // B's own signature verifies under the key its own checks bound.
+        let checked_b = checked(&b, &network, limits, &crypto);
+        AcceptedTransaction::verify_signature_for_check(
+            &checked_b,
+            SignatureCheck::Verify,
+            Some(&AcceptedTransaction::prepare_signed_metadata(&b)),
+        )
+        .expect("B's own signature verifies");
+    }
+    /// Every input of a Torii batch is admitted at the batch's instant, including one with no
+    /// batch input, so selection and admission judge clock drift and expiry at one instant
+    /// (review finding 4): an input ahead of the drift bound at that instant is refused with
+    /// the error the batch's checks gave it, although its own later instant would admit it.
+    #[test]
+    fn a_torii_input_outside_the_batch_is_judged_at_the_batch_instant() {
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let crypto = transaction_fixture_policy();
+        let time_source = TimeSource::new_fixed(super::current_unix_time());
+        let signed = TransactionBuilder::new_with_time_source(
+            test_network_id(),
+            authority,
+            &time_source,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "batch instant".into())])
+        .sign(keypair.private_key());
+        // The batch's instant is 1 ms before the creation time, and no drift is allowed.
+        let at = AdmissionTime::fixed_for_test(
+            signed
+                .creation_time()
+                .checked_sub(Duration::from_millis(1))
+                .expect("a creation time after the epoch"),
+        );
+        let first = AcceptedTransaction::pre_signature_checks(
+            &signed,
+            &network,
+            Duration::ZERO,
+            limits,
+            &crypto,
+            at.now(),
+            None,
+        )
+        .map(drop)
+        .expect_err("ahead of the batch's instant");
+        assert!(
+            matches!(first, AcceptTransactionFail::TransactionInTheFuture { .. }),
+            "{first:?}"
+        );
+        let decode = || {
+            DecodedVersionedSignedTransaction::decode_versioned(
+                &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
+                    &signed,
+                ),
+            )
+            .expect("the fixture decodes")
+        };
+        let decoded = decode();
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, limits, &crypto, &at)
+                .is_none()
+        );
+        assert_eq!(
+            decoded
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
+                )
+                .map(drop),
+            Err(first)
+        );
+        // Admitted on its own, it takes its own later instant and passes.
+        decode()
+            .into_accepted(&network, Duration::ZERO, limits, &crypto)
+            .expect("admitted at its own instant");
+    }
+    /// Every member of a Torii batch is judged at the batch's one instant (review round 2,
+    /// F2): a valid member exactly at, and 1 ms past, its expiry and its clock-drift bound gets
+    /// the same verdict whether its neighbour's signature is valid or not. With a bad
+    /// neighbour the chunk fails at the neighbour, so the member verifies its own signature at
+    /// step S; with a good one it takes Core's receipt.
+    #[test]
+    fn a_batch_member_at_a_time_boundary_is_judged_alike_whatever_its_neighbour() {
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let crypto = transaction_fixture_policy();
+        let drift = Duration::from_millis(5);
+        let ttl = Duration::from_millis(100);
+        let created = super::current_unix_time();
+        let time_source = TimeSource::new_fixed(created);
+        let builder = |message: &str| {
+            let mut builder = TransactionBuilder::new_with_time_source(
+                test_network_id(),
+                authority.clone(),
+                &time_source,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, message.into())]);
+            builder.set_ttl(ttl);
+            builder
+        };
+        let member = builder("boundary member").sign(keypair.private_key());
+        let good_neighbour = builder("neighbour").sign(keypair.private_key());
+        let bad_neighbour = {
+            let builder = builder("neighbour");
+            let signature = Signature::try_new(
+                checked_random_tx_keypair().private_key(),
+                &builder.payload_hash_bytes(),
+            )
+            .expect("fixture signature");
+            builder
+                .try_build_with_signature(signature, keypair.public_key())
+                .expect("the fixture key controls its account")
+        };
+        let decode = |tx: &SignedTransaction| {
+            DecodedVersionedSignedTransaction::decode_versioned(
+                &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx),
+            )
+            .expect("the fixture decodes")
+        };
+        let admit_member = |neighbour: &SignedTransaction, now: Duration| {
+            let at = AdmissionTime::fixed_for_test(now);
+            let mut batch = vec![decode(&member), decode(neighbour)];
+            let inputs = batch
+                .iter()
+                .map(|decoded| {
+                    decoded.single_ed25519_batch_parts(&network, drift, limits, &crypto, &at)
+                })
+                .collect();
+            let mut verdicts = verify_ed25519_batch(
+                None,
+                inputs,
+                core::num::NonZeroUsize::new(64).expect("a batch size"),
+                None,
+            );
+            batch
+                .swap_remove(0)
+                .into_accepted_at(
+                    &network,
+                    drift,
+                    limits,
+                    &crypto,
+                    at,
+                    verdicts.swap_remove(0),
+                )
+                .map(drop)
+        };
+        // The signed creation time, in whole milliseconds.
+        let created = member.creation_time();
+        let ms = Duration::from_millis(1);
+        for (case, now, admitted) in [
+            ("at its expiry", created + ttl, true),
+            ("past its expiry", created + ttl + ms, false),
+            ("at its drift bound", created.saturating_sub(drift), true),
+            (
+                "past its drift bound",
+                created.saturating_sub(drift).saturating_sub(ms),
+                false,
+            ),
+        ] {
+            let with_good = admit_member(&good_neighbour, now);
+            let with_bad = admit_member(&bad_neighbour, now);
+            assert_eq!(with_good.is_ok(), admitted, "{case}: {with_good:?}");
+            assert_eq!(with_good, with_bad, "{case}");
+        }
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn every_signature_path_refuses_a_forged_witness_before_any_signature() {
+        // The forgery input of `specs/account_id_commitment.md` section 4: the victim's
+        // authority, the attacker's single Ed25519 key as witness and the attacker's valid
+        // signature over the payload hash. A path that verified under the carried key would
+        // accept it; each must refuse it at step W4.
+        let (victim_id, victim) = gen_ed25519_account();
+        // Created now: the Torii path below admits at the current time.
+        let honest = TransactionBuilder::new(
+            test_network_id(),
+            victim_id,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "victim intent".into())])
+        .sign(victim.private_key());
+        let attacker = checked_random_tx_keypair();
+        let forged = crate::unit_test_support::forged_witness_transaction(&honest, &attacker);
+        forged
+            .signature()
+            .0
+            .verify(attacker.public_key(), forged.payload())
+            .expect("the attacker's signature verifies under the attacker's key");
+        assert_eq!(
+            forged.verify_signature(),
+            Err(TransactionSignatureError::AuthorityWitnessMismatch)
+        );
+        // No fast path reports or prepares a key for it (Torii, gossip and block batches).
+        assert!(!AcceptedTransaction::has_single_ed25519_signature(&forged));
+        assert!(AcceptedTransaction::parsed_single_ed25519_key(&forged).is_none());
+        assert!(
+            AcceptedTransaction::prepare_signed_metadata(&forged)
+                .single_ed25519_key
+                .decoded_key()
+                .is_none()
+        );
+        let crypto = transaction_fixture_policy();
+        let now = honest.creation_time();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let assert_witness_mismatch =
+            |result: Result<(), AcceptTransactionFail>, path: &str| match result.expect_err(path) {
+                AcceptTransactionFail::SignatureVerification(failure) => {
+                    assert_eq!(
+                        failure.code(),
+                        SignatureRejectionCode::AuthorityWitnessMismatch,
+                        "{path}"
+                    );
+                    assert_eq!(
+                        failure.detail,
+                        TransactionSignatureError::AuthorityWitnessMismatch.to_string(),
+                        "{path}"
+                    );
+                }
+                other => panic!("{path} returned an unrelated rejection: {other:?}"),
+            };
+        let validate = |tx: &SignedTransaction, path: &str| {
+            let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
+            match path {
+                // `SignatureCheck::Override` from a block precheck verdict.
+                "batch signature override" => {
+                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        Some(Ok(())),
+                        &prepared,
+                    )
+                }
+                // `SignatureCheck::PrecheckedSingleEd25519` (gossip, block and Torii batches).
+                "single Ed25519 precheck" => {
+                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        &prepared,
+                    )
+                }
+                // The prepared-key path of `verify_signature_for_check`.
+                "prepared verification" => {
+                    AcceptedTransaction::validate_with_now_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        &prepared,
+                    )
+                }
+                "unprepared verification" => AcceptedTransaction::validate_with_now(
+                    tx,
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    now,
+                ),
+                other => panic!("unknown signature path {other}"),
+            }
+        };
+        for path in [
+            "batch signature override",
+            "single Ed25519 precheck",
+            "prepared verification",
+            "unprepared verification",
+        ] {
+            validate(&honest, path)
+                .unwrap_or_else(|error| panic!("{path} refused the honest copy: {error:?}"));
+            assert_witness_mismatch(validate(&forged, path), path);
+        }
+        // Every batch precheck runs the checks before step S first and leaves the forged copy
+        // out of its batch, so no key of it is decoded.
+        let gate = BatchGate {
+            expected_network_id: &network,
+            max_clock_drift: Duration::ZERO,
+            limits,
+            admission_policy: Some(&crypto),
+            now,
+        };
+        let honest_prepared = AcceptedTransaction::prepare_signed_metadata(&honest);
+        let honest_checked = gate
+            .check(&honest, &honest_prepared)
+            .expect("the honest copy joins a batch");
+        assert!(
+            honest_prepared
+                .single_ed25519_key
+                .get(&honest_checked)
+                .is_some()
+        );
+        let forged_prepared = AcceptedTransaction::prepare_signed_metadata(&forged);
+        assert!(gate.check(&forged, &forged_prepared).is_none());
+        assert!(forged_prepared.single_ed25519_key.decoded_key().is_none());
+        assert_witness_mismatch(
+            AcceptedTransaction::pre_signature_checks(
+                &forged,
+                &network,
+                Duration::ZERO,
+                limits,
+                &crypto,
+                now,
+                None,
+            )
+            .map(drop),
+            "batch admission checks",
+        );
+        // A borrowed entrypoint with an attested signature precheck (`Override(Ok(()))`).
+        let entrypoint = TransactionEntrypoint::External(forged.clone());
+        for signature_prechecked in [false, true] {
+            assert_witness_mismatch(
+                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                    &entrypoint,
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    now,
+                    signature_prechecked,
+                )
+                .map(drop),
+                "borrowed entrypoint",
+            );
+        }
+        // Step A comes after the binding: a policy that refuses Ed25519 still reports W4.
+        let secp256k1_only =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Secp256k1,
+            ])
+            .expect("policy");
+        assert_witness_mismatch(
+            AcceptedTransaction::validate_with_now(
+                &forged,
+                &network,
+                Duration::ZERO,
+                limits,
+                &secp256k1_only,
+                now,
+            ),
+            "algorithm admission",
+        );
+        // Torii decodes the envelope and takes its batch-precheck path.
+        let decoded = DecodedVersionedSignedTransaction::decode_versioned_owned(
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&forged),
+        )
+        .expect("decoding does not check the binding");
+        // Torii's batch runs the checks before step S first and leaves the envelope out of the
+        // batch, with no key decoded.
+        let at = AdmissionTime::fixed_for_test(now);
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, limits, &crypto, &at)
+                .is_none()
+        );
+        assert!(decoded.prepared.single_ed25519_key.decoded_key().is_none());
+        // Admitted at the batch's instant with no verdict, and with the receipt the honest copy
+        // (the same payload, the victim's witness) earned at that instant: step W4 refuses it
+        // first either way.
+        let encoded = |tx: &SignedTransaction| {
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx)
+        };
+        let honest_decoded =
+            DecodedVersionedSignedTransaction::decode_versioned(&encoded(&honest)).unwrap();
+        let honest_verdict = verified_alone(Some(
+            honest_decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, limits, &crypto, &at)
+                .expect("the honest copy joins the batch"),
+        ));
+        assert!(honest_verdict.is_verified());
+        assert_witness_mismatch(
+            decoded
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
+                )
+                .map(drop),
+            "Torii input outside the batch",
+        );
+        assert_witness_mismatch(
+            DecodedVersionedSignedTransaction::decode_versioned(&encoded(&forged))
+                .unwrap()
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    at,
+                    honest_verdict,
+                )
+                .map(drop),
+            "Torii input with another envelope's receipt",
+        );
+    }
+    #[test]
+    fn genesis_transaction_with_a_forged_witness_is_refused_before_its_signature() {
+        let now = Duration::from_secs(10_000);
+        let (_handle, time_source) = TimeSource::new_mock(now);
+        // A genesis key of this test's own keeps the work probe's counts to it.
+        let genesis = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
+        let genesis_account =
+            iroha_data_model::account::AccountId::new(genesis.public_key().clone());
+        let honest = TransactionBuilder::new_genesis_with_time_source(
+            genesis_account.clone(),
+            &time_source,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::DEBUG, "genesis intent".to_string())])
+        .sign(genesis.private_key());
+        AcceptedTransaction::validate_genesis_with_now(
+            &honest,
+            Duration::from_secs(1),
+            &genesis_account,
+            now,
+        )
+        .expect("the configured genesis key authenticates its transaction");
+        let attacker = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
+        let forged = crate::unit_test_support::forged_witness_transaction(&honest, &attacker);
+        let watch = crate::tx::admission_work::Watch::new(&genesis_account);
+        match AcceptedTransaction::validate_genesis_with_now(
+            &forged,
+            Duration::from_secs(1),
+            &genesis_account,
+            now,
+        ) {
+            Err(AcceptTransactionFail::SignatureVerification(failure)) => {
+                assert_eq!(
+                    failure.code(),
+                    SignatureRejectionCode::AuthorityWitnessMismatch
+                );
+            }
+            other => panic!("expected the witness mismatch, got {other:?}"),
+        }
+        // Core's step W4 refuses it: no signature is put to an equation, here or in the data
+        // model's own verification.
+        let work = watch.work();
+        assert!(work.witness_walks > 0, "step W4 runs");
+        assert_eq!(work.signature_checks, 0, "{work:?}");
     }
     #[test]
     fn decoded_versioned_signed_transaction_rejects_malformed_payloads() {
@@ -9109,6 +11447,201 @@ pub mod tests {
         }
     }
     #[test]
+    fn malformed_witness_refusals_project_one_committed_reason() {
+        // Two real step W3 refusals (review round 2, F6): envelopes whose witness keys break
+        // different structural rules. The submitter's detail, which Torii returns
+        // (`accept_transaction_metadata`), keeps each diagnostic; both carry one reject code,
+        // and their committed execution rejections serialize to identical bytes, so no node
+        // commits the text of the rule or decoder that failed.
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let honest = TransactionBuilder::new(
+            network,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "malformed witness projection".into())])
+        .sign(keypair.private_key());
+        let short_ed25519 = "ed0101AA".to_owned();
+        let uncompressed_prefix = format!("e70121{}{}", "04", "11".repeat(32));
+        let [first, second] = [short_ed25519, uncompressed_prefix].map(|key_text| {
+            let malformed = crate::unit_test_support::with_single_witness_text(&honest, &key_text);
+            AcceptedTransaction::validate_with_now(
+                &malformed,
+                &network,
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &transaction_fixture_policy(),
+                honest.creation_time(),
+            )
+            .expect_err("a malformed witness")
+        });
+        let detail = |fail: &AcceptTransactionFail| match fail {
+            AcceptTransactionFail::SignatureVerification(failure) => {
+                assert_eq!(failure.code(), SignatureRejectionCode::MalformedSignature);
+                assert_eq!(
+                    failure.committed_detail(),
+                    MALFORMED_AUTHORITY_WITNESS_DETAIL
+                );
+                failure.detail.clone()
+            }
+            other => panic!("a W3 refusal is a signature refusal: {other:?}"),
+        };
+        let (first_detail, second_detail) = (detail(&first), detail(&second));
+        assert_ne!(
+            first_detail, second_detail,
+            "the submitter sees each diagnostic"
+        );
+        let committed =
+            |fail: AcceptTransactionFail| match execution_attempt_from_admission_failure(fail) {
+                ExecutionAttemptError::Rejected(reason) => {
+                    norito::to_bytes(&reason).expect("a rejection encodes")
+                }
+                ExecutionAttemptError::Deferred(_) => panic!("a W3 refusal is not deferred"),
+            };
+        assert_eq!(committed(first), committed(second));
+        // Other refusals commit their reason text.
+        let AcceptTransactionFail::SignatureVerification(mismatch) =
+            AcceptedTransaction::signature_admission_failure(
+                &honest,
+                &TransactionSignatureError::AuthorityWitnessMismatch,
+            )
+        else {
+            panic!("a W4 refusal is a signature refusal");
+        };
+        assert_eq!(
+            mismatch.committed_detail(),
+            TransactionSignatureError::AuthorityWitnessMismatch.to_string()
+        );
+    }
+    #[test]
+    fn sealed_reveal_refuses_a_forged_witness_before_any_signature() {
+        // A sealed reveal admits its inner signed transaction through the common core. The
+        // forgery input of `specs/account_id_commitment.md` section 4 inside a reveal is refused
+        // at step W4, also when a block precheck attests its signature.
+        let (victim_id, victim) = gen_ed25519_account();
+        let honest = TransactionBuilder::new(
+            test_network_id(),
+            victim_id,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "sealed victim intent".into())])
+        .sign(victim.private_key());
+        let attacker = checked_random_tx_keypair();
+        let forged = crate::unit_test_support::forged_witness_transaction(&honest, &attacker);
+        let network = test_network_id();
+        let crypto = transaction_fixture_policy();
+        let now = honest.creation_time();
+        let reveal = |signed: &SignedTransaction| {
+            let salt = [0x5a; 32];
+            TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+                compute_sealed_transaction_commitment(&network, signed, salt, 9),
+                signed.clone(),
+                salt,
+            ))
+        };
+        let (honest_reveal, forged_reveal) = (reveal(&honest), reveal(&forged));
+        let accept = |entrypoint: &TransactionEntrypoint, signature_prechecked: bool| {
+            AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                entrypoint,
+                &network,
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &crypto,
+                now,
+                signature_prechecked,
+            )
+            .map(drop)
+        };
+        for signature_prechecked in [false, true] {
+            accept(&honest_reveal, signature_prechecked).expect("the honest reveal is admitted");
+            match accept(&forged_reveal, signature_prechecked) {
+                Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
+                    failure.code(),
+                    SignatureRejectionCode::AuthorityWitnessMismatch,
+                    "prechecked: {signature_prechecked}"
+                ),
+                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+            }
+        }
+    }
+    /// A reveal whose enclosed transaction differs from the committed one in its witness alone
+    /// (same payload, same signature) under the OLD commitment: the commitment covers the
+    /// whole signed envelope, witness included, so the reveal does not authenticate against
+    /// the pending record, and admission refuses the substituted witness at step W4 (review
+    /// round 3A, A9).
+    #[test]
+    fn a_witness_substituted_reveal_under_the_old_commitment_is_refused() {
+        let (victim_id, victim) = gen_ed25519_account();
+        let network = test_network_id();
+        let honest = TransactionBuilder::new(
+            network,
+            victim_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "sealed witness substitution".into())])
+        .sign(victim.private_key());
+        let other = checked_random_tx_keypair();
+        let substituted = crate::unit_test_support::with_single_witness_text(
+            &honest,
+            &other.public_key().to_string(),
+        );
+        assert_eq!(substituted.payload(), honest.payload());
+        assert_eq!(substituted.signature(), honest.signature());
+        let (salt, deadline) = ([0x5a; 32], 9);
+        let commitment = compute_sealed_transaction_commitment(&network, &honest, salt, deadline);
+        assert_ne!(
+            compute_sealed_transaction_commitment(&network, &substituted, salt, deadline),
+            commitment,
+            "the commitment covers the witness"
+        );
+        let record = PendingSealedTransactionCommitment {
+            payload: iroha_data_model::transaction::signed::SealedTransactionCommitmentPayload {
+                network_id: network,
+                authority: victim_id,
+                commitment,
+                reveal_after_height: 1,
+                reveal_deadline_height: deadline,
+                nonce: None,
+            },
+            commit_height: 1,
+            commit_index: 0,
+        };
+        let honest_reveal = SealedTransactionReveal::new(commitment, honest, salt);
+        let substituted_reveal = SealedTransactionReveal::new(commitment, substituted, salt);
+        validate_sealed_reveal_authentication(&honest_reveal, &record, 2)
+            .expect("the committed envelope authenticates");
+        match validate_sealed_reveal_authentication(&substituted_reveal, &record, 2) {
+            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
+                assert_eq!(
+                    reason,
+                    "sealed transaction reveal does not match commitment"
+                );
+            }
+            other => panic!("a substituted witness authenticated: {other:?}"),
+        }
+        let now = honest_reveal.signed_transaction().creation_time();
+        let entrypoint = TransactionEntrypoint::SealedReveal(substituted_reveal);
+        for signature_prechecked in [false, true] {
+            match AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                &entrypoint,
+                &network,
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &transaction_fixture_policy(),
+                now,
+                signature_prechecked,
+            ) {
+                Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
+                    failure.code(),
+                    SignatureRejectionCode::AuthorityWitnessMismatch,
+                    "prechecked: {signature_prechecked}"
+                ),
+                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+            }
+        }
+    }
+    #[test]
     fn signed_encoded_len_matches_norito_for_optional_metadata_shapes() {
         let (authority, keypair) = gen_account_in("wonderland");
         let mut metadata = Metadata::default();
@@ -9198,10 +11731,9 @@ pub mod tests {
                 .as_slice(),
             entrypoint_bytes.as_slice()
         );
-        assert_eq!(
-            actual.single_ed25519_key.is_some(),
-            expected.single_ed25519_key.is_some()
-        );
+        // Neither preparation decodes the key (`PreparedEd25519Key`).
+        assert!(actual.single_ed25519_key.decoded_key().is_none());
+        assert!(expected.single_ed25519_key.decoded_key().is_none());
     }
     #[test]
     fn signed_length_from_entrypoint_frame_checks_owner_tag_and_bounds() {
@@ -9308,8 +11840,114 @@ pub mod tests {
                 &signed,
                 Some(&prepared)
             ),
-            u64::try_from(signed_bytes.len()).expect("length fits in u64")
+            Ok(u64::try_from(signed_bytes.len()).expect("length fits in u64"))
         );
+    }
+    /// Step L's failed count defers only for this node's own refusal: a refused allocation, or
+    /// a refusal inside a live encode-work scope. A source refusal, and a codec error outside
+    /// any scope, are the envelope's own and refuse it at step L on every node (review round
+    /// 3A, A6).
+    #[test]
+    fn a_failed_length_count_defers_only_for_local_refusals() {
+        let local = |deferral| AcceptTransactionFail::LengthUnmeasured(deferral);
+        let completed = |fail: AcceptTransactionFail| {
+            matches!(fail, AcceptTransactionFail::TransactionLimit(_))
+                && fail.into_execution_deferred().is_err()
+        };
+        let allocation = norito::Error::AllocationFailed { bytes: 64 };
+        assert_eq!(
+            AcceptedTransaction::length_unmeasured(&allocation),
+            local(ivm::error::ExecutionDeferral::AllocationUnavailable)
+        );
+        let source = norito::Error::NonCanonicalEncoding;
+        let other = norito::Error::LengthMismatch;
+        assert!(completed(AcceptedTransaction::length_unmeasured(&source)));
+        assert!(completed(AcceptedTransaction::length_unmeasured(&other)));
+        let scope = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        };
+        let mut inside = None;
+        let _ = norito::core::with_bounded_encode_work(scope, || {
+            inside = Some((
+                AcceptedTransaction::length_unmeasured(&other),
+                AcceptedTransaction::length_unmeasured(&source),
+                AcceptedTransaction::length_unmeasured(&allocation),
+            ));
+            Ok(())
+        });
+        let (other, source, allocation) = inside.expect("the scope ran");
+        assert_eq!(
+            other,
+            local(ivm::error::ExecutionDeferral::ActiveMemoryCapacity)
+        );
+        assert!(completed(source), "a source refusal is the envelope's own");
+        assert_eq!(
+            allocation,
+            local(ivm::error::ExecutionDeferral::AllocationUnavailable)
+        );
+    }
+    /// Step L on an unprepared envelope counts its canonical length; an active Norito
+    /// encode-work budget that refuses the count is this node's local refusal, which defers
+    /// (review round 2, F7), on every path that counts: ordinary admission, the route helper
+    /// `check_before_signature` and the generic carrier's source signature.
+    #[test]
+    fn an_exhausted_encode_budget_defers_step_l_instead_of_panicking() {
+        let (authority, keypair) = gen_ed25519_account();
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "encode budget".into())])
+        .sign(keypair.private_key());
+        let limits = TransactionParameters::default();
+        let exhausted = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let at = AdmissionTime::fixed_for_test(signed.creation_time());
+        let mut refusals = None;
+        let _ = norito::core::with_bounded_encode_work(exhausted, || {
+            refusals = Some((
+                AcceptedTransaction::ensure_admission_limits(&signed, &limits, None),
+                AcceptedTransaction::check_before_signature(
+                    &signed,
+                    &test_network_id(),
+                    Duration::ZERO,
+                    limits,
+                    &transaction_fixture_policy(),
+                    &at,
+                ),
+            ));
+            Ok(())
+        });
+        let (refusal, route) = refusals.expect("the counts ran");
+        let refusal = refusal.expect_err("the budget refuses the count");
+        assert_eq!(
+            refusal,
+            AcceptTransactionFail::LengthUnmeasured(
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+            )
+        );
+        assert_eq!(
+            route,
+            Err(AcceptTransactionFail::LengthUnmeasured(
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+            )),
+            "the route helper defers alike"
+        );
+        assert!(matches!(
+            execution_attempt_from_admission_failure(refusal),
+            ExecutionAttemptError::Deferred(_)
+        ));
+        // Outside a bounded scope the same count completes and L passes.
+        AcceptedTransaction::ensure_admission_limits(&signed, &limits, None)
+            .expect("an in-limit envelope");
     }
     #[test]
     fn fraud_policy_allows_when_disabled() {
@@ -9500,8 +12138,17 @@ pub mod tests {
             builder.sign(signer.private_key())
         };
         let genuine = TransactionEntrypoint::External(build(&authority, &keypair));
-        // Re-attributed without re-signing: the impostor's signature cannot verify.
-        let forged = TransactionEntrypoint::External(
+        // The authority's own witness with the impostor's signature: only the signature fails.
+        let forged = {
+            let mut signed = build(&authority, &keypair);
+            signed.set_signature(TransactionSignature(checked_signature_of(
+                impostor.private_key(),
+                signed.payload(),
+            )));
+            TransactionEntrypoint::External(signed)
+        };
+        // Re-attributed without re-signing: the impostor's witness does not bind the authority.
+        let reattributed = TransactionEntrypoint::External(
             build(&impostor_id, &impostor).with_authority(authority.clone()),
         );
         let admission_policy = transaction_fixture_policy();
@@ -9536,6 +12183,16 @@ pub mod tests {
             prechecked.is_ok(),
             "an attested precheck replaces only the signature verification: {prechecked:?}"
         );
+        for prechecked in [false, true] {
+            assert!(
+                matches!(
+                    accept(&reattributed, prechecked, now),
+                    Err(AcceptTransactionFail::SignatureVerification(failure))
+                        if failure.code() == SignatureRejectionCode::AuthorityWitnessMismatch
+                ),
+                "steps W1 to W4 run before an attested precheck is honoured"
+            );
+        }
         let expired =
             now + signed.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
         assert!(matches!(
@@ -12954,7 +15611,7 @@ pub mod tests {
     fn signature_verification_result_reports_invalid_signature() {
         use std::time::Duration;
         let (authority_id, kp) = gen_ed25519_account();
-        let (other_id, _other_kp) = gen_ed25519_account();
+        let (other_id, other_kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id,
@@ -12962,7 +15619,19 @@ pub mod tests {
         )
         .with_instructions([Log::new(Level::INFO, "sig".into())])
         .sign(kp.private_key());
-        let tampered = tx.with_authority(other_id);
+        // A re-attributed copy keeps the original witness, which does not bind the new
+        // authority: step W4 refuses it before any signature.
+        assert_eq!(
+            AcceptedTransaction::signature_verification_result(
+                &tx.clone().with_authority(other_id)
+            ),
+            Err(TransactionSignatureError::AuthorityWitnessMismatch)
+        );
+        let mut tampered = tx;
+        tampered.set_signature(TransactionSignature(checked_signature_of(
+            other_kp.private_key(),
+            tampered.payload(),
+        )));
         let err =
             AcceptedTransaction::signature_verification_result(&tampered).expect_err("must fail");
         assert!(matches!(err, TransactionSignatureError::CryptoError(_)));

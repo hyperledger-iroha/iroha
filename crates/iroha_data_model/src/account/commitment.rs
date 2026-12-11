@@ -317,7 +317,7 @@ pub fn multisig_preimage(
     members: &[CommitmentMember<'_>],
 ) -> Result<Vec<u8>, CommitmentInputError> {
     let mut preimage = Vec::new();
-    write_multisig(&mut preimage, version, threshold, members)?;
+    write_multisig(&mut preimage, version, threshold, members.iter().copied())?;
     Ok(preimage)
 }
 
@@ -365,6 +365,16 @@ impl AccountIdBytes {
         version: u8,
         threshold: u16,
         members: &[CommitmentMember<'_>],
+    ) -> Result<Self, CommitmentInputError> {
+        Self::multisig_of_members(version, threshold, members.iter().copied())
+    }
+
+    /// As [`Self::multisig`], reading `members` in place: a witness's
+    /// borrowed members are hashed without being collected.
+    pub(super) fn multisig_of_members<'m>(
+        version: u8,
+        threshold: u16,
+        members: impl ExactSizeIterator<Item = CommitmentMember<'m>> + Clone,
     ) -> Result<Self, CommitmentInputError> {
         let mut sink = DigestSink::new();
         write_multisig(&mut sink, version, threshold, members)?;
@@ -669,10 +679,13 @@ fn write_single_key(
 
 /// The policy shape rules of `MultisigPolicy::validate_canonical_members`,
 /// without key decoding. Returns the member count.
-pub(super) fn check_multisig(
+///
+/// The members are read once, in order, and nothing is collected, so a
+/// witness's borrowed members are checked in place (step W3).
+pub(super) fn check_multisig<'m>(
     version: u8,
     threshold: u16,
-    members: &[CommitmentMember<'_>],
+    members: impl ExactSizeIterator<Item = CommitmentMember<'m>>,
 ) -> Result<u16, CommitmentInputError> {
     if version != MULTISIG_POLICY_VERSION {
         return Err(CommitmentInputError::UnsupportedPolicyVersion(version));
@@ -682,7 +695,7 @@ pub(super) fn check_multisig(
         .filter(|count| *count != 0)
         .ok_or(CommitmentInputError::MemberCount)?;
     let mut total_weight = 0_u32;
-    let mut previous: Option<&CommitmentMember<'_>> = None;
+    let mut previous: Option<CommitmentMember<'m>> = None;
     for member in members {
         if u16::try_from(member.key.len()).is_err() {
             return Err(CommitmentInputError::KeyTooLong);
@@ -708,13 +721,15 @@ pub(super) fn check_multisig(
     Ok(count)
 }
 
-fn write_multisig(
+/// `members` is read twice, by the shape check and by the writer, and never
+/// collected.
+fn write_multisig<'m>(
     sink: &mut impl PreimageSink,
     version: u8,
     threshold: u16,
-    members: &[CommitmentMember<'_>],
+    members: impl ExactSizeIterator<Item = CommitmentMember<'m>> + Clone,
 ) -> Result<(), CommitmentInputError> {
-    let count = check_multisig(version, threshold, members)?;
+    let count = check_multisig(version, threshold, members.clone())?;
     let [threshold_high, threshold_low] = threshold.to_be_bytes();
     let [count_high, count_low] = count.to_be_bytes();
     sink.put(&[

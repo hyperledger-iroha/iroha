@@ -281,6 +281,15 @@ mod transaction_ingress_decode_tests {
     fn versioned_signed_transaction(tx: &SignedTransaction) -> Vec<u8> {
         <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx)
     }
+    /// Batch verdicts under the fixture network's default admission inputs, without a node
+    /// state (so without local evidence or a worker pool).
+    fn stateless_verdicts(
+        decoded: &[DecodedVersionedSignedTransaction],
+        batch_cap: usize,
+    ) -> Vec<iroha_core::tx::Ed25519BatchVerdict> {
+        let admission = TransactionAdmissionContext::for_test(signed_query_test_network_id());
+        precheck_transaction_batch_ed25519(decoded, batch_cap, Some(&admission), None)
+    }
     const SMALL_ORDER_ED25519_SIGNATURE_R: [u8; 32] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
@@ -360,11 +369,89 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx2),
         ])
         .expect("valid batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 2);
+        assert!(
+            verdicts
+                .iter()
+                .all(iroha_core::tx::Ed25519BatchVerdict::is_verified)
+        );
+    }
+    #[tokio::test]
+    async fn transaction_batch_ed25519_precheck_takes_no_key_from_a_witness_that_does_not_bind() {
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        // The forgery input of `specs/account_id_commitment.md` section 4: authority =
+        // another account, witness = the signer's key, and the signer's signature over the
+        // final payload, which verifies under the witness key. The checks before step S
+        // (section 5.3, "Batch prechecks") refuse it at the binding (W4) before Core decodes
+        // a key for a batch, so it joins none, with or without local evidence.
+        let chain = CertifiedTestChain::start(TestChainConfig::new(Default::default(), 1_000))
+            .expect("certified fixture publishes the original crypto policy");
+        let key = checked_transaction_batch_test_keypair(0xa2, iroha_crypto::Algorithm::Ed25519);
+        let other = checked_transaction_batch_test_keypair(0xa3, iroha_crypto::Algorithm::Ed25519);
+        let honest = signed_transaction_for_test_with_keypair(
+            chain.network_id(),
+            &key,
+            "ed25519-precheck-unbound-witness",
+        );
+        let victim = signed_transaction_for_test_with_keypair(
+            chain.network_id(),
+            &other,
+            "ed25519-precheck-unbound-witness",
+        );
+        let foreign = crate::forged_witness_transaction_for_test(&victim, &key);
+        let decoded = decode_transaction_batch_payloads(vec![
+            versioned_signed_transaction(&honest),
+            versioned_signed_transaction(&foreign),
+        ])
+        .expect("both transactions decode");
+        let admission = TransactionAdmissionContext::committed(
+            chain.state(),
+            iroha_core::tx::AdmissionTime::capture(),
+        )
+        .expect("the fixture commits a crypto policy");
+        let joins_a_batch = |input: &DecodedVersionedSignedTransaction| {
+            input
+                .single_ed25519_batch_parts(
+                    &admission.network_id,
+                    admission.max_clock_drift,
+                    admission.limits,
+                    &admission.policy,
+                    &admission.at,
+                )
+                .is_some()
+        };
+        assert!(joins_a_batch(&decoded[0]));
+        assert!(!joins_a_batch(&decoded[1]));
+        match iroha_core::tx::AcceptedTransaction::check_before_signature(
+            decoded[1].signed(),
+            &admission.network_id,
+            admission.max_clock_drift,
+            admission.limits,
+            &admission.policy,
+            &admission.at,
+        ) {
+            Err(AcceptTransactionFail::SignatureVerification(fail)) => assert_eq!(
+                fail.code(),
+                SignatureRejectionCode::AuthorityWitnessMismatch
+            ),
+            other => panic!("expected the witness mismatch, got {other:?}"),
+        }
+        for state in [Some(chain.state()), None] {
+            let verdicts =
+                precheck_transaction_batch_ed25519(&decoded, 64, Some(&admission), state);
+            assert_eq!(verdicts.len(), 2);
+            assert!(verdicts[0].is_verified());
+            assert!(matches!(
+                verdicts[1],
+                iroha_core::tx::Ed25519BatchVerdict::NotInBatch
+            ));
+        }
+        assert!(matches!(
+            foreign.verify_signature(),
+            Err(iroha_data_model::transaction::signed::TransactionSignatureError::AuthorityWitnessMismatch)
+        ));
     }
     #[test]
     fn transaction_batch_ed25519_precheck_reuses_exact_duplicate_key() {
@@ -374,11 +461,13 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx),
         ])
         .expect("valid duplicate batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 2);
+        assert!(
+            verdicts
+                .iter()
+                .all(iroha_core::tx::Ed25519BatchVerdict::is_verified)
+        );
     }
     #[test]
     fn transaction_batch_ed25519_precheck_rejects_exact_duplicate_invalid_signature() {
@@ -388,11 +477,13 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx),
         ])
         .expect("well-formed duplicate invalid-signature batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            !precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_some()
-        }));
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 2);
+        assert!(
+            verdicts
+                .iter()
+                .all(|verdict| verdict.failure_detail().is_some())
+        );
     }
     #[test]
     fn transaction_batch_ed25519_precheck_rejects_malformed_signature_r() {
@@ -407,26 +498,12 @@ mod transaction_ingress_decode_tests {
             let decoded =
                 decode_transaction_batch_payloads(vec![versioned_signed_transaction(&tx)])
                     .expect("well-formed malformed-signature transaction decodes");
-            let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-            assert_eq!(prechecks.len(), 1);
+            let verdicts = stateless_verdicts(&decoded, 64);
+            assert_eq!(verdicts.len(), 1);
             assert!(
-                !prechecks[0].single_ed25519_prechecked,
-                "{label} signature R must not be marked prechecked"
+                verdicts[0].failure_detail().is_some(),
+                "{label} signature R must fail its own equation"
             );
-            let rejection = prechecks[0]
-                .precheck_rejection
-                .take()
-                .expect("malformed signature R should be marked");
-            match rejection {
-                AcceptTransactionFail::SignatureVerification(fail) => {
-                    assert_eq!(
-                        fail.code(),
-                        SignatureRejectionCode::InvalidSignature,
-                        "{label} signature R produced unexpected rejection code"
-                    );
-                }
-                other => panic!("expected invalid signature rejection, got {other:?}"),
-            }
         }
     }
     #[test]
@@ -449,11 +526,13 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&tx2),
         ])
         .expect("valid repeated-authority batch decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 2);
+        assert!(
+            verdicts
+                .iter()
+                .all(iroha_core::tx::Ed25519BatchVerdict::is_verified)
+        );
     }
     #[test]
     fn transaction_batch_ed25519_precheck_identifies_first_invalid_signature() {
@@ -464,20 +543,15 @@ mod transaction_ingress_decode_tests {
             versioned_signed_transaction(&invalid),
         ])
         .expect("well-formed invalid-signature batch decodes");
-        let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 2);
-        assert!(!prechecks[0].single_ed25519_prechecked);
-        assert!(prechecks[0].precheck_rejection.is_none());
-        let rejection = prechecks[1]
-            .precheck_rejection
-            .take()
-            .expect("invalid signature should be marked");
-        match rejection {
-            AcceptTransactionFail::SignatureVerification(fail) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::InvalidSignature);
-            }
-            other => panic!("expected invalid signature rejection, got {other:?}"),
-        }
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 2);
+        // The chunk failed at the second input, so the first input's equation is unknown
+        // and its admission verifies it individually.
+        assert!(matches!(
+            verdicts[0],
+            iroha_core::tx::Ed25519BatchVerdict::NotInBatch
+        ));
+        assert!(verdicts[1].failure_detail().is_some());
     }
     #[test]
     fn transaction_batch_ed25519_precheck_matches_single_signature_verification() {
@@ -488,11 +562,9 @@ mod transaction_ingress_decode_tests {
                 decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
                     .expect("singleton transaction decodes");
             let single_ok = decoded[0].signed().verify_signature().is_ok();
-            let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-            let precheck_ok =
-                prechecks[0].single_ed25519_prechecked && prechecks[0].precheck_rejection.is_none();
-            assert_eq!(precheck_ok, single_ok);
-            assert_eq!(prechecks[0].precheck_rejection.is_some(), !single_ok);
+            let verdicts = stateless_verdicts(&decoded, 64);
+            assert_eq!(verdicts[0].is_verified(), single_ok);
+            assert_eq!(verdicts[0].failure_detail().is_some(), !single_ok);
         }
     }
 
@@ -518,19 +590,22 @@ mod transaction_ingress_decode_tests {
                 .collect(),
         )
         .unwrap();
-        let serial = precheck_transaction_batch_ed25519(&decoded, 2, None);
-        let pooled = precheck_transaction_batch_ed25519(&decoded, 2, Some(chain.state()));
+        let admission = TransactionAdmissionContext::committed(
+            chain.state(),
+            iroha_core::tx::AdmissionTime::capture(),
+        )
+        .expect("the fixture commits a crypto policy");
+        let serial = precheck_transaction_batch_ed25519(&decoded, 2, Some(&admission), None);
+        let pooled =
+            precheck_transaction_batch_ed25519(&decoded, 2, Some(&admission), Some(chain.state()));
         for (index, (serial, pooled)) in serial.into_iter().zip(pooled).enumerate() {
-            assert_eq!(pooled.single_ed25519_prechecked, matches!(index, 0..=2 | 8));
+            assert_eq!(pooled.is_verified(), matches!(index, 0..=2 | 8));
             assert_eq!(
-                pooled.precheck_rejection.is_some(),
+                pooled.failure_detail().is_some(),
                 matches!(index, 3 | 4 | 6)
             );
-            assert_eq!(
-                serial.single_ed25519_prechecked,
-                pooled.single_ed25519_prechecked
-            );
-            assert_eq!(serial.precheck_rejection, pooled.precheck_rejection);
+            assert_eq!(serial.is_verified(), pooled.is_verified());
+            assert_eq!(serial.failure_detail(), pooled.failure_detail());
         }
     }
 
@@ -549,10 +624,12 @@ mod transaction_ingress_decode_tests {
         let decoded =
             decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
                 .expect("non-Ed25519 signed transaction decodes");
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64, None);
-        assert_eq!(prechecks.len(), 1);
-        assert!(!prechecks[0].single_ed25519_prechecked);
-        assert!(prechecks[0].precheck_rejection.is_none());
+        let verdicts = stateless_verdicts(&decoded, 64);
+        assert_eq!(verdicts.len(), 1);
+        assert!(matches!(
+            verdicts[0],
+            iroha_core::tx::Ed25519BatchVerdict::NotInBatch
+        ));
     }
     #[tokio::test]
     async fn transaction_authority_reservation_rejects_same_authority_atomically() {

@@ -475,7 +475,7 @@
         {
           "stage": "queue",
           "path": "crates/iroha_core/src/gossiper.rs",
-          "contains": "AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata( candidate.entrypoint, Arc::clone(&candidate.payload), candidate.entrypoint_hash, self.state.network_id_ref(), max_clock_drift, tx_limits, crypto_policy, candidate.prepared.as_ref(), candidate.ed25519_prechecked, )"
+          "contains": "AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata( candidate.entrypoint, Arc::clone(&candidate.payload), candidate.entrypoint_hash, self.state.network_id_ref(), max_clock_drift, tx_limits, crypto_policy, candidate.prepared.as_ref(), at, signature_check, )"
         },
         {
           "stage": "follower",
@@ -577,7 +577,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/tx.rs",
-          "contains": "Self::ensure_signature_limit(signature_count, &limits)?;"
+          "contains": "Self::ensure_signature_limit(tx.signature_count(), limits)?;"
         }
       ],
       "tests": [
@@ -965,20 +965,20 @@
     {
       "id": "transaction.max_signer_bytes",
       "group": "transaction",
-      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key and signature entry with their framing and length-prefix growth, for the largest supported signature algorithm (ML-DSA-87). The per-signer term of a maximal privacy action's required context.",
+      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key in the authority and again in the authority witness and its signature entry (member index and signature) with their framing and length-prefix growth, for the largest supported signature algorithm (ML-DSA-87). The per-signer term of a maximal privacy action's required context.",
       "unit": "bytes",
-      "value": 19666,
+      "value": 17085,
       "source": "constant",
       "class": "consensus",
       "owner": {
         "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
         "symbol": "MAX_TRANSACTION_SIGNER_BYTES",
         "kind": "const",
-        "expr": "19_666"
+        "expr": "17_085"
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest step between consecutive signer counts measured over every supported algorithm, at the four-byte outer length prefixes of a transaction within the protocol transport limit; it includes the three-byte prefix growth the steady ML-DSA-87 step (19,663) can add.",
+      "framing": "The largest step between consecutive signer counts measured over every supported algorithm, at the four-byte outer length prefixes of a transaction within the protocol transport limit; it includes the three-byte prefix growth the steady ML-DSA-87 step (17,082) can add.",
       "enforcement": [
         {
           "stage": "follower",
@@ -1005,18 +1005,18 @@
       "group": "transaction",
       "what": "Canonical bytes of a signed transaction carrying one privacy action beyond the action envelope and the per-signer bytes: the Submit and executable framing, security domain, creation time, lifetime and nonce, the authority fee intent with its Nexus and PipelineGas charge limits at their largest amounts and a gas bound, the tx_sequence and expires_at_height metadata that the governed require_sequence and require_height_ttl flags make mandatory (both at u64::MAX, so the bound holds whatever the flags say), no attachments, and the signature and authority framing.",
       "unit": "bytes",
-      "value": 9829,
+      "value": 9852,
       "source": "constant",
       "class": "consensus",
       "owner": {
         "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
         "symbol": "MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES",
         "kind": "const",
-        "expr": "9_829"
+        "expr": "9_852"
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest one-signer remainder beyond the envelope (29,495 bytes, ML-DSA-87, with both flag-required metadata entries) less the per-signer bytes, at the four-byte outer length prefixes of a transaction within the protocol transport limit.",
+      "framing": "The largest one-signer remainder beyond the envelope (26,937 bytes, ML-DSA-87, with both flag-required metadata entries) less the per-signer bytes, at the four-byte outer length prefixes of a transaction within the protocol transport limit.",
       "enforcement": [
         {
           "stage": "follower",
@@ -12831,7 +12831,7 @@
     {
       "id": "proof_ceiling_leaves_one_mib_of_context",
       "expr": "transaction.max_tx_bytes - x509.max_proof_bytes == 1048576",
-      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB, which holds the required context of a ceiling-proof transaction: up to the committed max_signatures signers of any supported algorithm with their authority, the whole statement with its encrypted outputs (at most 262,144 bytes), the 512-byte envelope allowance, the authority fee intent with its Nexus and PipelineGas charge limits, the lifetime and nonce, the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory, and the Submit and transaction framing. The largest measured case, the full statement with sixteen ML-DSA-87 signers, the largest admissible fee intent and both flag-required metadata entries, is 10,024,062 bytes, 461,698 below the cap; privacy_action_context_fits_transaction keeps this true for committed parameters. Larger multisig member sets and other metadata share the cap with no promise that a ceiling proof fits. These are transport sizes, not native proof catalog widths.",
+      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB, which holds the required context of a ceiling-proof transaction: up to the committed max_signatures signers of any supported algorithm with their authority, the whole statement with its encrypted outputs (at most 262,144 bytes), the 512-byte envelope allowance, the authority fee intent with its Nexus and PipelineGas charge limits, the lifetime and nonce, the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory, and the Submit and transaction framing. The largest measured case, the full statement with sixteen ML-DSA-87 signers, the largest admissible fee intent and both flag-required metadata entries, is 9,982,792 bytes, 502,968 below the cap; privacy_action_context_fits_transaction keeps this true for committed parameters. Larger multisig member sets and other metadata share the cap with no promise that a ceiling proof fits. These are transport sizes, not native proof catalog widths.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -12870,7 +12870,7 @@
     {
       "id": "privacy_action_context_fits_transaction",
       "expr": "proof.privacy_max_action_bytes + transaction.maximal_action_framing_bytes + transaction.max_signatures * transaction.max_signer_bytes <= transaction.max_tx_bytes",
-      "why": "One maximal privacy action and its required context fit the transaction cap: the action envelope (at most max_action_bytes, which holds the proof, the whole statement and the envelope allowance), the measured transaction framing with the admissible authority fee intent, lifetime and nonce and the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory (measured at u64::MAX, so the relation holds whatever the flags say), and the measured worst bytes of each permitted signer. Admitted signing algorithms are node-local, so the per-signer term is the largest algorithm's. Pure policy checks and the executed-genesis, governance and restore hooks check every successor height's privacy profile against the committed transaction and signature caps, with exact and one-over tests at each; a rejected candidate changes no parameter. At the defaults it needs 10,024,325 of the 10,485,760 bytes, and the largest signature cap the default transaction cap admits is 39.",
+      "why": "One maximal privacy action and its required context fit the transaction cap: the action envelope (at most max_action_bytes, which holds the proof, the whole statement and the envelope allowance), the measured transaction framing with the admissible authority fee intent, lifetime and nonce and the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory (measured at u64::MAX, so the relation holds whatever the flags say), and the measured worst bytes of each permitted signer. Admitted signing algorithms are node-local, so the per-signer term is the largest algorithm's. Pure policy checks and the executed-genesis, governance and restore hooks check every successor height's privacy profile against the committed transaction and signature caps, with exact and one-over tests at each; a rejected candidate changes no parameter. At the defaults it needs 9,983,052 of the 10,485,760 bytes, and the largest signature cap the default transaction cap admits is 45.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"

@@ -65,7 +65,12 @@ fn fallible_external_hash_is_exact_original_intent_under_inherited_scope() {
         norito::with_decode_limits_scope(limits, || signed.try_hash_as_entrypoint()).unwrap();
     assert_eq!(actual, expected);
     let prehash = HashOf::try_new(signed.payload()).unwrap();
-    let signatory = signed.authority_witness().single_public_key().unwrap();
+    let signatory = signed
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
     assert!(
         iroha_crypto::verify_signature_borrowed(
             &signed.signature().0,
@@ -112,9 +117,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -2485,6 +2496,11 @@ fn signed_transaction_versioned_decode_keeps_instruction_type_name_alias_opaque(
         .expect("an unknown wire ID keeps the transaction decodable");
     assert_ne!(decoded, signed_tx);
     assert_ne!(decoded.hash(), signed_tx.hash());
+    assert_eq!(
+        decoded.carried_authority_witness(),
+        signed_tx.carried_authority_witness(),
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = decoded.instructions() else {
         panic!("an instruction executable");
     };
@@ -2745,6 +2761,7 @@ fn transaction_entrypoint_versioned_roundtrip_matches_fixed_v1_wire() {
 fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_alias_opaque() {
     let signed_tx = sample_signed_transaction();
     let canonical_signed = signed_tx.encode_versioned();
+    let witness = signed_tx.carried_authority_witness().encode();
     let canonical = TransactionEntrypoint::from(signed_tx);
     let canonical_entrypoint = canonical.encode_versioned();
     assert_eq!(
@@ -2764,6 +2781,11 @@ fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_al
     let TransactionEntrypoint::External(transaction) = &decoded else {
         panic!("an external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = transaction.instructions() else {
         panic!("an instruction executable");
     };
@@ -2961,10 +2983,7 @@ fn canonical_identities_equal_their_independent_derivations() {
             .parse()
             .unwrap();
     let mut bundled = base.clone();
-    let member = MultisigSignature::new(
-        base.authority_witness().single_public_key().unwrap(),
-        base.signature().0.clone(),
-    );
+    let member = MultisigSignature::new(0, base.signature().0.clone());
     bundled.set_multisig_signatures(MultisigSignatures::new(vec![member]));
     let mut metadata = Metadata::default();
     metadata.insert(

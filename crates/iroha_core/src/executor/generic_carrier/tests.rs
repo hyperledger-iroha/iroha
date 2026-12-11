@@ -9,6 +9,17 @@ use iroha_data_model::{
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 
+fn limits() -> iroha_data_model::parameter::TransactionParameters {
+    iroha_data_model::parameter::TransactionParameters::default()
+}
+
+fn ed25519_policy() -> iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1 {
+    iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        iroha_crypto::Algorithm::Ed25519,
+    ])
+    .unwrap()
+}
+
 fn envelope() -> InstructionBox {
     OpaqueInstructionV1::new("test.carrier.fee.v1", vec![1, 2, 3])
         .unwrap()
@@ -39,7 +50,7 @@ fn carrier_world() -> World {
 #[test]
 fn source_signature_borrows_the_original_intent_and_refuses_substitution() {
     let original = signed(Executable::from(vec![envelope()]), Some(8_000_000));
-    verify_source_signature(&original).unwrap();
+    verify_source_signature(&original, &limits(), Some(&ed25519_policy())).unwrap();
     let mut forged = original.clone();
     forged.set_signature(iroha_data_model::transaction::TransactionSignature(
         iroha_crypto::SignatureOf::try_new(
@@ -49,7 +60,7 @@ fn source_signature_borrows_the_original_intent_and_refuses_substitution() {
         .unwrap(),
     ));
     assert!(matches!(
-        verify_source_signature(&forged),
+        verify_source_signature(&forged, &limits(), Some(&ed25519_policy())),
         Err(ExecutionAttemptError::Rejected(_))
     ));
 }
@@ -77,11 +88,58 @@ fn source_signature_requires_a_single_key_authority_and_witness() {
     .sign_multisig_with_policy(&policy, [member.private_key()]);
     multisig.verify_signature().unwrap();
     assert!(matches!(
-        multisig.authority_witness(),
+        multisig
+            .bound_authority_witness()
+            .expect("the policy binds its authority")
+            .view(),
         iroha_data_model::account::AuthorityWitnessRef::Multisig(_)
     ));
     assert!(matches!(
-        verify_source_signature(&multisig),
+        verify_source_signature(&multisig, &limits(), Some(&ed25519_policy())),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+}
+
+#[test]
+fn source_signature_refuses_a_forged_witness() {
+    let valid = signed(Executable::from(vec![envelope()]), Some(8_000_000));
+    verify_source_signature(&valid, &limits(), Some(&ed25519_policy()))
+        .expect("the authority's own witness and signature");
+    let attacker =
+        iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519).unwrap();
+    let forged = crate::unit_test_support::forged_witness_transaction(&valid, &attacker);
+    assert!(matches!(
+        verify_source_signature(&forged, &limits(), Some(&ed25519_policy())),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+}
+
+#[test]
+fn source_signature_admits_the_witness_algorithm_under_the_committed_policy() {
+    let valid = signed(Executable::from(vec![envelope()]), Some(8_000_000));
+    // Step A: a policy without the witness's algorithm refuses a binding witness and a valid
+    // signature, and a missing policy defers instead of defaulting.
+    let secp256k1_only =
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+            iroha_crypto::Algorithm::Secp256k1,
+        ])
+        .unwrap();
+    assert!(matches!(
+        verify_source_signature(&valid, &limits(), Some(&secp256k1_only)),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+    assert!(matches!(
+        verify_source_signature(&valid, &limits(), None),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    verify_source_signature(&valid, &limits(), Some(&ed25519_policy())).unwrap();
+    // Step L: an envelope above `max_tx_bytes` is refused before its witness or signature.
+    let tight = iroha_data_model::parameter::TransactionParameters {
+        max_tx_bytes: core::num::NonZeroU64::new(64).unwrap(),
+        ..limits()
+    };
+    assert!(matches!(
+        verify_source_signature(&valid, &tight, Some(&ed25519_policy())),
         Err(ExecutionAttemptError::Rejected(_))
     ));
 }
@@ -115,7 +173,7 @@ fn valid_signature_cannot_authorize_retired_fee_metadata() {
     )
     .unwrap();
     assert!(matches!(
-        verify_source_signature(&original),
+        verify_source_signature(&original, &limits(), Some(&ed25519_policy())),
         Err(ExecutionAttemptError::Rejected(_))
     ));
 }
@@ -166,6 +224,34 @@ fn selected_carrier_requires_a_signed_limit_while_native_no_limit_is_unchanged()
     );
 }
 
+/// Step L's length count under an encode-work budget that refuses it defers the carrier; it is
+/// neither a panic nor the carrier's completed refusal (review round 2, F7).
+#[test]
+fn source_signature_defers_when_the_encode_budget_refuses_the_length_count() {
+    let valid = signed(Executable::from(vec![envelope()]), Some(8_000_000));
+    let exhausted = norito::core::EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: usize::MAX,
+    };
+    let mut outcome = None;
+    let _ = norito::core::with_bounded_encode_work(exhausted, || {
+        outcome = Some(verify_source_signature(
+            &valid,
+            &limits(),
+            Some(&ed25519_policy()),
+        ));
+        Ok(())
+    });
+    assert!(matches!(
+        outcome.expect("the check ran"),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    verify_source_signature(&valid, &limits(), Some(&ed25519_policy()))
+        .expect("the same carrier outside the budget");
+}
+
 #[test]
 fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() {
     let world = carrier_world();
@@ -180,7 +266,11 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     // allocation allowance must not manufacture a resource refusal. Typed
     // original-refusal conversion is exercised by execution_attempt's adapters.
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-    norito::with_decode_limits_scope(limits, || verify_source_signature(&carrier)).unwrap();
+    let (policy, transaction_limits) = (ed25519_policy(), self::limits());
+    norito::with_decode_limits_scope(limits, || {
+        verify_source_signature(&carrier, &transaction_limits, Some(&policy))
+    })
+    .unwrap();
     let quote = norito::with_decode_limits_scope(limits, || {
         fee_bound(
             &world.view(),
@@ -190,7 +280,7 @@ fn original_signature_and_carrier_fee_quote_stream_without_payload_allocation() 
     });
     assert_eq!(quote.unwrap(), expected);
     // The nested scope does not change a later original attempt's result.
-    verify_source_signature(&carrier).unwrap();
+    verify_source_signature(&carrier, &transaction_limits, Some(&policy)).unwrap();
     assert_eq!(
         fee_bound(
             &world.view(),

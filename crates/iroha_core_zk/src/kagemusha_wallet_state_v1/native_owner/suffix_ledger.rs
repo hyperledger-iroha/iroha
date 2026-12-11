@@ -150,11 +150,11 @@ fn signed_stage(
 ) -> Result<SignedTransaction, Error> {
     let transaction =
         ledger_outcome::signed_original_bounded(bytes, SUFFIX_SIGNED_WIRE_MAX_BYTES_V1)?;
-    let iroha_data_model::account::AuthorityWitnessRef::Single { algorithm, key } =
-        transaction.authority_witness()
-    else {
-        return Err(Error::Invalid("suffix stage single account key"));
-    };
+    let (algorithm, key) = ledger_outcome::bound_single_key(
+        &transaction,
+        "suffix stage single account key",
+        "suffix stage signed transaction authority",
+    )?;
     if transaction
         .network_id()
         .map(iroha_data_model::NetworkId::as_bytes)

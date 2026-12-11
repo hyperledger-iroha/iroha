@@ -101,9 +101,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -1178,6 +1184,7 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     )])
     .sign(key_pair.private_key());
     let canonical_transaction = transaction.encode_versioned();
+    let witness = transaction.carried_authority_witness().encode();
     let alternate_transaction = signed_transaction_with_log_type_name_alias(&canonical_transaction);
     let canonical_entrypoint = TransactionEntrypoint::from(transaction.clone()).encode_versioned();
     let alternate_entrypoint = external_entrypoint_wire(&alternate_transaction);
@@ -1228,6 +1235,11 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     else {
         panic!("one external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let crate::transaction::Executable::Instructions(instructions) = transaction.instructions()
     else {
         panic!("an instruction executable");

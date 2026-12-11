@@ -10663,19 +10663,40 @@ impl TairaInrouCanaryPreparedOperationV1 {
 }
 
 /// The 32-byte Ed25519 key of a prepared Inrou transaction's single-key
-/// authority, read from the transaction's authority witness bound to it.
+/// authority, read from the transaction's authority witness once it is bound
+/// to the authority (`specs/account_id_commitment.md` section 5.3, steps W1
+/// to W4).
 fn prepared_inrou_authority_ed25519_key(transaction: &SignedTransaction) -> Result<[u8; 32]> {
-    use iroha::data_model::account::{AuthorityWitnessRef, SignerKeyError};
+    use iroha::data_model::{
+        account::{AccountClass, AuthorityWitnessRef},
+        transaction::signed::TransactionSignatureError,
+    };
+    // The authority's class comes first: a multisig or protocol authority has
+    // no single key, whatever witness the transaction carries.
+    if transaction.authority().class() != AccountClass::SingleKey {
+        return Err(eyre!("prepared Inrou authority must be single-signatory"));
+    }
     let (authority_algorithm, authority_bytes) = match transaction
-        .authority()
-        .bind_signer_witness(transaction.authority_witness())
+        .bound_authority_witness()
+        .map(|bound| bound.view())
     {
         Ok(AuthorityWitnessRef::Single { algorithm, key }) => (algorithm, key),
-        Ok(AuthorityWitnessRef::Multisig(_)) | Err(SignerKeyError::NotSingleKey(_)) => {
+        Ok(AuthorityWitnessRef::Multisig(_))
+        | Err(TransactionSignatureError::ProtocolAuthority) => {
             return Err(eyre!("prepared Inrou authority must be single-signatory"));
         }
-        Err(SignerKeyError::MalformedKey | SignerKeyError::KeyMismatch) => {
+        Err(TransactionSignatureError::AuthorityWitnessMismatch) => {
+            return Err(eyre!(
+                "prepared Inrou authority witness does not bind the authority"
+            ));
+        }
+        Err(TransactionSignatureError::MalformedAuthorityWitness(_)) => {
             return Err(eyre!("prepared Inrou authority public key is malformed"));
+        }
+        Err(error) => {
+            return Err(eyre!(
+                "prepared Inrou authority witness is refused: {error}"
+            ));
         }
     };
     if authority_algorithm != iroha_crypto::Algorithm::Ed25519 {

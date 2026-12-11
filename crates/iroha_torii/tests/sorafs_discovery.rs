@@ -2301,6 +2301,42 @@ fn encode_alias_proof_bytes(
 fn checked_signature(private_key: &PrivateKey, payload: &[u8]) -> Signature {
     Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
 }
+/// The forgery input of `specs/account_id_commitment.md` section 4 for `victim`: the
+/// victim's payload with `attacker`'s single-key witness and `attacker`'s signature over
+/// that final payload, which verifies under the carried key. No builder makes it, so it is
+/// decoded from the victim's JSON with the witness replaced.
+fn forged_witness_transaction(victim: &SignedTransaction, attacker: &KeyPair) -> SignedTransaction {
+    let own = TransactionBuilder::new(
+        *victim
+            .network_id()
+            .expect("an external transaction names its network"),
+        AccountId::new(attacker.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(attacker.private_key());
+    let witness = json::to_value(&own)
+        .expect("the attacker's transaction JSON")
+        .as_object()
+        .and_then(|fields| fields.get("authority_witness").cloned())
+        .expect("a signed transaction carries its witness");
+    let mut fields = json::to_value(victim).expect("the victim's transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert("authority_witness".to_owned(), witness);
+    let mut forged: SignedTransaction =
+        json::from_value(fields).expect("decoding does not check the binding");
+    forged.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(attacker.private_key(), forged.payload()),
+    ));
+    forged
+        .signature()
+        .0
+        .verify(attacker.public_key(), forged.payload())
+        .expect("the forgery's signature verifies under the carried witness key");
+    assert_eq!(forged.authority(), victim.authority());
+    forged
+}
 /// The authority signs pin-register transactions, so it is Ed25519: the fixture chain's signed
 /// genesis does not admit the ML-DSA default algorithm.
 fn checked_manifest_request_authority_fixture() -> KeyPair {
@@ -2362,6 +2398,43 @@ where
         manifest_payload,
         manifest_digest_hex,
     }
+}
+/// An ordinary admission refusal from the pin route: 400 whose details and
+/// `x-iroha-reject-code` header carry admission's reject code. The public envelope keeps a
+/// plain error code (`transaction_rejected`) and replaces a `PRTRY:` reject code with the
+/// generic `bad_request`.
+async fn assert_sorafs_pin_admission_refusal(
+    response: axum::response::Response,
+    expected_reject_code: &str,
+    expected_code: &str,
+) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-iroha-reject-code")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_reject_code)
+    );
+    let body = BodyExt::collect(response.into_body())
+        .await
+        .expect("collect admission refusal")
+        .to_bytes();
+    let envelope: json::Value =
+        json::from_slice(&body).expect("admission refusal must be canonical JSON");
+    assert_eq!(
+        envelope.get("code").and_then(json::Value::as_str),
+        Some(expected_code),
+        "{envelope:?}"
+    );
+    assert_eq!(
+        envelope
+            .get("details")
+            .and_then(|details| details.get("reject_code"))
+            .and_then(json::Value::as_str),
+        Some(expected_reject_code),
+        "{envelope:?}"
+    );
 }
 fn assert_sorafs_pin_error(body: &[u8], expected_code: &str, expected_message: &str) {
     let envelope: json::Value =
@@ -3335,30 +3408,28 @@ async fn sorafs_pin_register_rejects_wrong_shape_network_and_signature() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect network error")
-        .to_bytes();
-    assert_sorafs_pin_error(
-        &body,
-        "sorafs_pin_transaction_network_mismatch",
-        "signed transaction network does not match",
-    );
+    // Live admission runs before the route's own checks (review F5), so ordinary
+    // admission's envelope check refuses the foreign network, not the route's network code.
+    assert_sorafs_pin_admission_refusal(response, "transaction_rejected", "transaction_rejected")
+        .await;
     let fixture = manifest_request_fixture(harness.network_id, |_| {});
     let tamper_key = checked_manifest_request_authority_fixture();
-    let tampered = fixture
-        .transaction
-        .with_authority(dm::AccountId::new(tamper_key.public_key().clone()));
+    // Another key's signature over the same payload: the witness still binds the
+    // authority, so ordinary admission's checks pass and the route's signature check
+    // refuses it.
+    let mut resigned = fixture.transaction.clone();
+    resigned.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(tamper_key.private_key(), resigned.payload()),
+    ));
     assert!(
-        tampered.verify_signature().is_err(),
-        "changing the signed authority must create an effective signature mutant"
+        resigned.verify_signature().is_err(),
+        "another key's signature must create an effective signature mutant"
     );
     let response = harness
         .app
         .clone()
         .oneshot(pin_register_http_request(
-            pin_register_json_body(&tampered),
+            pin_register_json_body(&resigned),
             "application/json",
         ))
         .await
@@ -3373,10 +3444,30 @@ async fn sorafs_pin_register_rejects_wrong_shape_network_and_signature() {
         "sorafs_pin_transaction_signature_invalid",
         "signed transaction signature verification failed",
     );
+    // The forgery input of `specs/account_id_commitment.md` section 4: another key's
+    // witness with that key's valid signature over the final payload. Ordinary admission's
+    // checks refuse it at the binding (W4) before the route verifies any signature
+    // (section 5.3; review F6).
+    let tampered = forged_witness_transaction(&fixture.transaction, &tamper_key);
+    let response = harness
+        .app
+        .clone()
+        .oneshot(pin_register_http_request(
+            pin_register_json_body(&tampered),
+            "application/json",
+        ))
+        .await
+        .expect("router responds");
+    assert_sorafs_pin_admission_refusal(
+        response,
+        "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
+        "bad_request",
+    )
+    .await;
     let state_view = harness.state.view();
     assert!(
         harness.queue.all_transactions(&state_view).next().is_none(),
-        "shape, network and signature adversaries must never enter the queue"
+        "shape, network, signature and witness adversaries must never enter the queue"
     );
     drop(state_view);
     Box::pin(harness.shutdown()).await;

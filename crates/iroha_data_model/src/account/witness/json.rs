@@ -126,7 +126,12 @@ impl<'a> From<&'a AuthorityWitnessMember> for MemberJsonRef<'a> {
 // `controller/canonical_decode.rs`), minus key decoding and policy validation.
 
 #[derive(crate::DeriveJsonDeserialize)]
-#[norito(tag = "kind", content = "payload", no_fast_from_json)]
+#[norito(
+    tag = "kind",
+    content = "payload",
+    deny_unknown_fields,
+    no_fast_from_json
+)]
 enum WitnessJson {
     Single(OwnedKeyText),
     Multisig(AuthorityWitnessPolicy),

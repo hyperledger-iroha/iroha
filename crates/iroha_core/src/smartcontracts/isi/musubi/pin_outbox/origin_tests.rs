@@ -102,7 +102,7 @@ fn native_origin_rejects_nested_attachments_multisig_bad_signature_and_outer_sub
     let boxed: InstructionBox = instruction.into();
     let original = chain.sign(&key, [boxed.clone()], 1_001);
     let mut block = chain.state().block(header(&chain));
-    for case in 0..5 {
+    for case in 0..6 {
         let mut tx = block.transaction();
         let mut signed = original.clone();
         match case {
@@ -121,12 +121,19 @@ fn native_origin_rejects_nested_attachments_multisig_bad_signature_and_outer_sub
                     .expect("valid proof carriers")
                     .sign(key.private_key());
             }
+            // A bundle on the single-key authority: refused by step W2b of the bound view,
+            // not by reading the bundle's presence.
             2 => signed.set_multisig_signatures(MultisigSignatures::new(Vec::new())),
             3 => {
                 let wrong = KeyPair::from_seed(vec![0xa2; 32], Algorithm::Ed25519);
                 signed.set_signature(iroha_data_model::transaction::TransactionSignature(
                     iroha_crypto::SignatureOf::new(wrong.private_key(), original.payload()),
                 ));
+            }
+            // Another key's witness with that key's valid signature (steps W1 to W4).
+            5 => {
+                let attacker = KeyPair::from_seed(vec![0xa3; 32], Algorithm::Ed25519);
+                signed = crate::unit_test_support::forged_witness_transaction(&original, &attacker);
             }
             _ => {}
         }

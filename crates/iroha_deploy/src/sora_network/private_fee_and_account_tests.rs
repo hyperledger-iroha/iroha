@@ -35,7 +35,9 @@ fn private_profile_fee_policy_is_signed_and_absent_from_node_config() {
                 .external_transactions()
                 .next()
                 .unwrap()
-                .authority_witness()
+                .bound_authority_witness()
+                .unwrap()
+                .view()
                 .single_public_key()
                 .unwrap(),
         );

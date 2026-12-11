@@ -457,8 +457,9 @@ fn admission_witness(root: &Value, witness: &Value) -> AuthorityWitness {
     AuthorityWitness::single(algorithm(witness), hex_bytes(witness, "public_key_hex"))
 }
 
-/// A W2b vector's transaction: today's ID of its authority, a primary
-/// signature by an unrelated key, and the multisig bundle the vector names.
+/// A W2b vector's transaction: today's ID of its authority with the witness
+/// of its controller, a primary signature by an unrelated key, and the
+/// multisig bundle the vector names (its one entry names member 0).
 fn w2b_transaction(root: &Value, admission: &Value) -> SignedTransaction {
     let authority =
         controller_of(case(root, "positive", text(admission, "authority"))).account_id();
@@ -475,7 +476,7 @@ fn w2b_transaction(root: &Value, admission: &Value) -> SignedTransaction {
         "absent" => {}
         "one_entry" => {
             let entry = MultisigSignature::new(
-                unrelated.public_key().clone(),
+                0,
                 SignatureOf::from_signature(transaction.signature().payload().clone()),
             );
             transaction.set_multisig_signatures(MultisigSignatures::new(vec![entry]));
@@ -491,8 +492,10 @@ fn w2b_transaction(root: &Value, admission: &Value) -> SignedTransaction {
 ///
 /// TODO(account-id cutover): the other `expected_error` values
 /// (`MalformedAuthorityWitness`, `ProtocolAuthority`,
-/// `AuthorityWitnessMismatch`) are admission errors that `iroha_core`
-/// (`crates/iroha_core/src/tx.rs`) gains with the witness field, and the N18
+/// `AuthorityWitnessMismatch`) are raised by
+/// `SignedTransaction::verify_signature`, but their vectors' authorities are
+/// commitment IDs, which no transaction authority is until the flip; then
+/// they are asserted on a transaction here as W2b is. The N18
 /// `paths` other than the ordinary one (`single_ed25519_fast_path`,
 /// `batch_ed25519_precheck`) are `iroha_core` admission paths; that package
 /// asserts them, and steps A and S, from these vectors.

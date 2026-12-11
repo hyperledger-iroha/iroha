@@ -74,27 +74,35 @@ async fn handler_post_transactions_batch(
         permit,
         "transaction_batch_admission_worker_failed",
         move || {
-            let prechecks = precheck_transaction_batch_ed25519(
+            // One reading of the committed parameters and one instant serve the batch
+            // selection and the admission of every input, whatever the batch concluded about
+            // it, so each input is judged as one individual submission at that instant
+            // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks").
+            let admission = TransactionAdmissionContext::committed(
+                &worker_app.state,
+                iroha_core::tx::AdmissionTime::capture(),
+            );
+            let verdicts = precheck_transaction_batch_ed25519(
                 &transactions,
                 worker_app
                     .state
                     .installed_pipeline()
                     .signature_batch_max_ed25519,
+                admission.as_ref(),
                 Some(&worker_app.state),
             );
             let mut accepted = Vec::with_capacity(transactions.len());
             // Authenticate the entire batch before any route selection or mutation.
             // Every input retains its signature-bound original expiry and limits.
-            for (transaction, precheck) in transactions.into_iter().zip(prechecks) {
+            for (transaction, verdict) in transactions.into_iter().zip(verdicts) {
                 let hash = transaction.hash();
-                let transaction =
-                    routing::accept_decoded_signed_transaction_for_ingress_with_precheck(
-                        &(worker_app.state),
-                        transaction,
-                        &worker_app.telemetry,
-                        precheck.single_ed25519_prechecked,
-                        precheck.precheck_rejection,
-                    )?;
+                let transaction = routing::accept_decoded_signed_transaction_for_ingress_at(
+                    &(worker_app.state),
+                    transaction,
+                    &worker_app.telemetry,
+                    admission.as_ref(),
+                    verdict,
+                )?;
                 accepted.push((hash, transaction));
             }
             // Keep route/policy preflight before the first queue mutation. Ordinary

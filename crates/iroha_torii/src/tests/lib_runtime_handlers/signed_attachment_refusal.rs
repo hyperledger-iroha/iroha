@@ -122,10 +122,19 @@ mod signed_attachment_refusal {
             // The actual decode and Ed25519 batch check precede the narrow reader
             // scope. A supplied boolean never substitutes for signature checking.
             let decoded = DecodedVersionedSignedTransaction::decode_versioned(&wire).unwrap();
-            let mut prechecks =
-                precheck_transaction_batch_ed25519(std::slice::from_ref(&decoded), 8, None);
-            let precheck = prechecks.remove(0);
-            assert!(precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none());
+            let admission = crate::TransactionAdmissionContext::committed(
+                &app.state,
+                iroha_core::tx::AdmissionTime::capture(),
+            )
+            .expect("the ready fixture commits a crypto policy");
+            let verdict = precheck_transaction_batch_ed25519(
+                std::slice::from_ref(&decoded),
+                8,
+                Some(&admission),
+                None,
+            )
+            .remove(0);
+            assert!(verdict.is_verified());
             let input = tx.clone();
             let outer_pool = iroha_allocation::AllocationBudget::new(
                 DecodeBudgetContext::allocation_layout().size(),
@@ -153,12 +162,12 @@ mod signed_attachment_refusal {
                         decoded,
                         &app.telemetry,
                     ),
-                    _ => routing::accept_decoded_signed_transaction_for_ingress_with_precheck(
+                    _ => routing::accept_decoded_signed_transaction_for_ingress_at(
                         &app.state,
                         decoded,
                         &app.telemetry,
-                        precheck.single_ed25519_prechecked,
-                        precheck.precheck_rejection,
+                        Some(&admission),
+                        verdict,
                     ),
                 })
                 .expect_err("genuine signed-carrier reader refuses the enclosing budget");

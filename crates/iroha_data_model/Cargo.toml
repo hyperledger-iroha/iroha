@@ -257,6 +257,11 @@ path = "tests/fastpq_quantity_units_allocations.rs"
 name = "amx_prepare_streaming_allocations"
 path = "tests/amx_prepare_streaming_allocations.rs"
 
+# Observe the witness steps before step A and the counting lengths: no heap request.
+[[test]]
+name = "authority_witness_allocations"
+path = "tests/authority_witness_allocations.rs"
+
 [[bench]]
 name = "keyed_state"
 harness = false

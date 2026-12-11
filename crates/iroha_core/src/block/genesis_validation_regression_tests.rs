@@ -205,6 +205,72 @@ fn signed_genesis_validation_rejects_a_non_genesis_header() {
 /// account. Every single fault keeps its error. A genesis that is also badly signed reports its
 /// structural or authority error (`BadTransactionsAmount`, `UnexpectedAuthority`), which used to
 /// be `InvalidSignature`.
+/// The forgery input of `specs/account_id_commitment.md` section 4 in a genesis block: as the
+/// first transaction, whose witness would otherwise supply the block key, and as a later one.
+/// Each is refused as a transaction signature whichever key signs the block, including the
+/// genesis key, whose block signature verifies.
+#[test]
+fn genesis_refuses_a_forged_witness_in_its_first_and_later_transactions() {
+    use iroha_data_model::{block::BlockSignatures, prelude::*};
+    use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
+    let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    let genesis_key = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key();
+    let attacker = crate::block::checked_keypair_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+    let transaction = |label: &str| {
+        TransactionBuilder::new_genesis(
+            genesis_account.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, label.to_owned())])
+        .sign(genesis_key)
+    };
+    let forged =
+        crate::unit_test_support::forged_witness_transaction(&transaction("forged"), &attacker);
+    let signed_by = |mut block: SignedBlock, key: &iroha_crypto::PrivateKey| {
+        let hash = block.hash();
+        block
+            .replace_signatures(
+                BlockSignatures::try_from_iter([BlockSignature::new(
+                    0,
+                    checked_block_signature(key, hash),
+                )])
+                .expect("one block signature"),
+            )
+            .expect("replace the fixture block signature");
+        block
+    };
+    let refusal = |block: &SignedBlock| {
+        authenticate_genesis_block_intents(block, &genesis_account).unwrap_err()
+    };
+    let valid = SignedBlock::genesis(
+        vec![transaction("first"), transaction("second")],
+        genesis_key,
+        None,
+        None,
+    );
+    authenticate_genesis_block_intents(&valid, &genesis_account)
+        .expect("the honest genesis is authenticated");
+    let first = SignedBlock::genesis(
+        vec![forged.clone(), transaction("second")],
+        genesis_key,
+        None,
+        None,
+    );
+    assert_eq!(
+        refusal(&first),
+        InvalidGenesisError::InvalidTransactionSignature
+    );
+    assert_eq!(
+        refusal(&signed_by(first, attacker.private_key())),
+        InvalidGenesisError::InvalidTransactionSignature
+    );
+    let later = SignedBlock::genesis(vec![transaction("first"), forged], genesis_key, None, None);
+    assert_eq!(
+        refusal(&later),
+        InvalidGenesisError::InvalidTransactionSignature
+    );
+}
+
 #[test]
 fn genesis_signature_is_verified_under_the_first_witness_that_binds_the_genesis_account() {
     use iroha_data_model::{
@@ -264,7 +330,13 @@ fn genesis_signature_is_verified_under_the_first_witness_that_binds_the_genesis_
         None,
     );
     let first = foreign.external_transactions().next().unwrap();
-    assert!(!first.authority_witness().binds(&genesis_account));
+    assert!(
+        !first
+            .bound_authority_witness()
+            .expect("the first witness binds its own authority")
+            .view()
+            .binds(&genesis_account)
+    );
     assert_eq!(refusal(&foreign), InvalidGenesisError::UnexpectedAuthority);
     let self_signed = signed_by(foreign, other.private_key());
     assert_eq!(

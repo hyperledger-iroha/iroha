@@ -83,6 +83,13 @@ pub(super) fn custody_validation_error(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
             )
         }
+        // The witness diagnostic is not committed: the rejection reason carries fixed text.
+        CustodyError::Signature(TransactionSignatureError::MalformedAuthorityWitness(_)) => {
+            ValidationFail::NotPermitted(
+                "original signed attachment custody refused: malformed transaction authority witness"
+                    .into(),
+            )
+        }
         original => ValidationFail::NotPermitted(format!(
             "original signed attachment custody refused: {original}"
         )),
@@ -223,4 +230,40 @@ pub(super) fn apply_authorized_instruction(
         None => {}
     }
     crate::smartcontracts::isi::execute_borrowed_instruction(instruction, authority, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::block::BlockHeader;
+
+    /// Two real step W3 refusals with different diagnostics project one committed custody
+    /// refusal carrying fixed text, never the rule or decoder that failed (review round 3A,
+    /// A9).
+    #[test]
+    fn malformed_witness_refusals_project_one_custody_reason() {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(1.try_into().unwrap(), None, None, 0, 0));
+        let mut transaction = block.transaction();
+        let [first, second] = crate::unit_test_support::malformed_witness_errors();
+        assert_ne!(first.to_string(), second.to_string());
+        let [first, second] = [first, second].map(|error| {
+            custody_validation_error(&mut transaction, CustodyError::Signature(error))
+        });
+        let expected = ValidationFail::NotPermitted(
+            "original signed attachment custody refused: malformed transaction authority witness"
+                .into(),
+        );
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+    }
 }

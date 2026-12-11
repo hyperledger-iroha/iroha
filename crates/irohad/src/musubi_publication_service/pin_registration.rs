@@ -235,13 +235,13 @@ pub(super) fn validate_signed_pin_intent(
     {
         return Err(Invalid);
     }
-    // The transaction carries its authority's witness; a direct authority's
-    // witness is the key that binds it (`AccountId::new(key) == authority`).
+    // The transaction carries its authority's witness; `bound_authority_witness`
+    // yields it only once it binds the authority (section 5.3, W1 to W4), and a
+    // direct authority's witness is then its one key.
     let signer = transaction
-        .authority()
-        .bind_signer_witness(transaction.authority_witness())
+        .bound_authority_witness()
         .ok()
-        .and_then(|witness| witness.single_public_key().ok())
+        .and_then(|bound| bound.view().single_public_key().ok())
         .ok_or(Invalid)?;
     let hash = iroha_crypto::HashOf::try_new(transaction.payload())
         .map_err(|error| codec_refusal(&error))?;
@@ -623,7 +623,9 @@ mod tests {
         let foreign_key =
             KeyPair::try_from_seed(vec![0x38; 32], Algorithm::Ed25519).expect("foreign key");
         let foreign_authority = AccountId::new(foreign_key.public_key().clone());
-        let wrong_signature = transaction
+        // The carried witness still names the original key, which does not
+        // bind the foreign authority: refused before any signature check.
+        let foreign_witness = transaction
             .clone()
             .with_authority(foreign_authority.clone());
         assert!(matches!(
@@ -631,7 +633,7 @@ mod tests {
                 &network,
                 &foreign_authority,
                 &archive,
-                &wrong_signature,
+                &foreign_witness,
                 digest,
             ),
             Err(MusubiPublicationFinalizedPinRegistrationReadErrorV1::Invalid)

@@ -2,9 +2,12 @@
 //!
 //! A record binds one multisig-free, single-signature envelope to the metadata that block
 //! preparation derives from it and to a strict individual Ed25519 equation over its payload hash.
-//! `SignedTransaction` encodes exactly its signature, payload and optional multisig bundle, so the
-//! complete signature bytes, the absence of a bundle and the canonical intent hash of the payload
-//! identify the envelope. Records are bounded, keyed by the producing `State` allocation, its
+//! `SignedTransaction` encodes exactly its signature, payload, optional multisig bundle and
+//! authority witness. A record is found by the complete signature bytes and returned only when
+//! the candidate's complete envelope digest (`StatelessValidationCacheKey`, which covers all
+//! four fields) and intent hash equal the recorded ones, so a copy with another witness is a
+//! miss whatever its length. The length step L measures (`specs/account_id_commitment.md`
+//! section 5.3) is taken from the candidate itself, never from the record. Records are bounded, keyed by the producing `State` allocation, its
 //! `NetworkId` and the complete committed algorithm set, and never read or written by a caller
 //! with active Norito accounting. A miss prepares and verifies in full; no verdict depends on a
 //! record being present.
@@ -64,6 +67,7 @@ impl Shard {
         self.previous.clear();
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
@@ -112,14 +116,29 @@ impl<'state> Ed25519EvidenceContext<'state> {
         }
     }
 
-    /// Locate a multisig-free envelope by its complete signature, then authenticate its entire
-    /// payload against the stored canonical intent hash. With no multisig bundle these are all
-    /// three encoded fields of the envelope, so the stored metadata is the metadata this exact
-    /// envelope prepares to.
+    /// Locate a multisig-free envelope by its complete signature, then require the candidate's
+    /// own complete envelope digest and intent hash to equal the record's, from one payload
+    /// serialization of the candidate (as a miss prepares). The digest covers all four encoded
+    /// fields, so the stored metadata is the metadata this exact envelope prepares to. A copy
+    /// that carries another witness with the same payload and signature is a miss at any length:
+    /// it shares the intent hash but not the envelope, and its own admission refuses it at step
+    /// W4, or at step L first. The returned length is measured from the candidate.
     pub(crate) fn get_single(&self, signed: &SignedTransaction) -> Option<Record> {
         let signature = single_signature(signed)?;
         let record = self.find(&signature)?;
-        (record.0.entrypoint_hash == signed.hash_as_entrypoint()).then(|| (*record).clone())
+        let identities = signed.canonical_identities().ok()?;
+        if record.0.stateless_cache_key != StatelessValidationCacheKey(identities.envelope_hash)
+            || record.0.entrypoint_hash != identities.entrypoint.hash()
+        {
+            return None;
+        }
+        let encoded_len = AcceptedTransaction::framed_encoded_payload_len::<SignedTransaction>(
+            identities.envelope_len,
+        );
+        identities.entrypoint.install();
+        let mut hit = (*record).clone();
+        hit.0.encoded_len = encoded_len;
+        Some(hit)
     }
 
     fn key(&self, signature: [u8; 64]) -> LookupKey {
@@ -162,7 +181,8 @@ impl<'state> Ed25519EvidenceContext<'state> {
             return None;
         }
         let signature = single_signature(signed)?;
-        let key = prepared.single_ed25519_key?;
+        // Decoded by the caller's batch after the pre-signature checks; evidence never decodes.
+        let key = prepared.single_ed25519_key.decoded_key()?;
         let ctx = Ed25519EvidenceContext::new(state, policy);
         if let Some(existing) = ctx.find(&signature)
             && existing.0.entrypoint_hash == prepared.entrypoint_hash
@@ -187,7 +207,7 @@ impl<'state> Ed25519EvidenceContext<'state> {
             encoded_len: prepared.encoded_len,
             signed_bytes: None,
             entrypoint_bytes: None,
-            single_ed25519_key: Some(key),
+            single_ed25519_key: super::PreparedEd25519Key::decoded(key),
             metadata_depths: Ok(depths.clone()),
         };
         ctx.insert(state, signature, Arc::new((metadata, proof)));
@@ -210,42 +230,6 @@ impl DecodedVersionedSignedTransaction {
     }
 }
 
-impl AcceptedTransaction<'_> {
-    /// Establish an individual strict equation for an original gossip input from the metadata
-    /// prepared at its canonical decode, for example on an ingress verification worker.
-    ///
-    /// The metadata is accepted only when it belongs to exactly `signed`: its envelope digest
-    /// (which binds signature, payload and multisig bundle), its signing message, its canonical
-    /// intent hash and its framed length are each derived from `signed` and compared. Any
-    /// mismatch, a multisig bundle, a foreign network, a policy without Ed25519 or an active
-    /// Norito accounting scope issues nothing. A `None` has no rejection meaning. The
-    /// identities come from one payload serialization, and the intent memo is read if it is
-    /// initialized and otherwise left uninitialized.
-    pub(crate) fn record_verified_gossip_ed25519(
-        signed: &SignedTransaction,
-        prepared: &PreparedTransactionMetadata,
-        state: &Arc<State>,
-        policy: &CryptoAdmissionPolicyV1,
-    ) -> Option<Ed25519EquationEvidence> {
-        if accounting_active()
-            || signed.multisig_signatures().is_some()
-            || prepared.single_ed25519_key.is_none()
-        {
-            return None;
-        }
-        let identities = signed.canonical_identities().ok()?;
-        if prepared.entrypoint_hash != identities.entrypoint.hash()
-            || prepared.payload_hash != identities.payload_hash
-            || prepared.encoded_len
-                != Self::framed_encoded_payload_len::<SignedTransaction>(identities.envelope_len)
-            || prepared.stateless_cache_key != StatelessValidationCacheKey(identities.envelope_hash)
-        {
-            return None;
-        }
-        Ed25519EvidenceContext::record(state, policy, signed, prepared)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +238,7 @@ mod tests {
     use iroha_data_model::{
         account::AccountId,
         isi::Log,
-        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
+        transaction::{FeePaymentIntent, TransactionBuilder},
     };
     use iroha_logger::Level;
     use iroha_version::codec::EncodeVersioned;
@@ -265,6 +249,35 @@ mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         ))
+    }
+
+    /// Decode as Torii does: the key is decoded after the pre-signature checks on the
+    /// transaction's own network at its creation time. An input those checks refuse keeps no
+    /// decoded key and so issues no evidence.
+    fn decode_gated(signed: &SignedTransaction) -> DecodedVersionedSignedTransaction {
+        let decoded =
+            DecodedVersionedSignedTransaction::decode_versioned(&signed.encode_versioned())
+                .unwrap();
+        decode_key_after_checks(signed, &decoded.prepared);
+        decoded
+    }
+
+    /// Decode `prepared`'s key as a batch does: after the pre-signature checks of `signed`.
+    fn decode_key_after_checks(signed: &SignedTransaction, prepared: &PreparedTransactionMetadata) {
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let Some(network) = signed.network_id() else {
+            return;
+        };
+        let gate = crate::tx::BatchGate {
+            expected_network_id: network,
+            max_clock_drift: core::time::Duration::ZERO,
+            limits: iroha_data_model::parameter::TransactionParameters::default(),
+            admission_policy: Some(&policy),
+            now: signed.creation_time(),
+        };
+        if let Some(checked) = gate.check(signed, prepared) {
+            let _ = prepared.single_ed25519_key.get(&checked);
+        }
     }
 
     fn assert_same_metadata(
@@ -295,7 +308,7 @@ mod tests {
         bundled.set_multisig_signatures(
             iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
                 iroha_data_model::transaction::signed::MultisigSignature::new(
-                    signer.public_key().clone(),
+                    0,
                     bundled.signature().0.clone(),
                 ),
             ]),
@@ -351,9 +364,7 @@ mod tests {
             .sign(signer.private_key())
         };
         let build = |label: &str| build_for(*local.network_id_ref(), label);
-        let decode = |signed: &SignedTransaction| {
-            DecodedVersionedSignedTransaction::decode_versioned(&signed.encode_versioned()).unwrap()
-        };
+        let decode = decode_gated;
         let signed = build("equation fixture");
         let mut changed_signature = signed.clone();
         changed_signature.set_signature(build("other intent").signature().clone());
@@ -436,106 +447,171 @@ mod tests {
     }
 
     #[test]
-    fn gossip_issuer_accepts_only_metadata_of_the_exact_envelope() {
+    fn evidence_for_one_witness_does_not_cover_a_copy_with_another() {
         let state = make_state();
         let _cache = isolate_ed25519_evidence();
         let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
-        let signer = KeyPair::try_from_seed(vec![0x67; 32], Algorithm::Ed25519).unwrap();
-        let authority = AccountId::new(signer.public_key().clone());
-        let build = |label: &str| {
-            TransactionBuilder::new(
+        let signer = KeyPair::try_from_seed(vec![0x69; 32], Algorithm::Ed25519).unwrap();
+        let attacker = KeyPair::try_from_seed(vec![0x6a; 32], Algorithm::Ed25519).unwrap();
+        let decode = decode_gated;
+        let honest = decode(
+            &TransactionBuilder::new(
                 *state.network_id_ref(),
-                authority.clone(),
+                AccountId::new(signer.public_key().clone()),
                 FeePaymentIntent::authority(Vec::new(), None),
             )
-            .with_instructions([Log::new(Level::INFO, label.to_owned())])
-            .sign(signer.private_key())
-        };
-        let gossip = |signed: &SignedTransaction| {
-            let entrypoint = TransactionEntrypoint::External(signed.clone());
-            let bytes = Arc::new(norito::encode_canonical(&entrypoint).unwrap());
-            AcceptedTransaction::prepare_gossip_signed_metadata(signed, entrypoint.hash(), bytes)
-        };
-        let signed = build("gossip equation fixture");
-        let other = build("another gossip input");
-        let prepared = gossip(&signed);
+            .with_instructions([Log::new(Level::INFO, "witness fixture".to_owned())])
+            .sign(signer.private_key()),
+        );
+        let proof = honest
+            .record_verified_ed25519(&state, &policy)
+            .expect("the honest envelope issues evidence");
         let ctx = Ed25519EvidenceContext::new(&state, &policy);
+        assert_eq!(ctx.get_single(honest.signed()).unwrap().1, proof);
+        // The honest payload and signature with another key's witness: the intent hash and the
+        // signature bytes match the record, the envelope does not.
+        let mut copy =
+            crate::unit_test_support::forged_witness_transaction(honest.signed(), &attacker);
+        copy.set_signature(honest.signed().signature().clone());
+        assert_eq!(
+            copy.hash_as_entrypoint(),
+            honest.signed().hash_as_entrypoint()
+        );
+        assert_ne!(
+            StatelessValidationCacheKey::new(&copy),
+            StatelessValidationCacheKey::new(honest.signed())
+        );
+        assert!(ctx.get_single(&copy).is_none());
+        // A witness of another length (a secp256k1 key) also changes the envelope length that
+        // step L measures; the record must not lend it the honest length.
+        let longer = KeyPair::try_from_seed(vec![0x6b; 32], Algorithm::Secp256k1).unwrap();
+        let mut longer_copy =
+            crate::unit_test_support::forged_witness_transaction(honest.signed(), &longer);
+        longer_copy.set_signature(honest.signed().signature().clone());
+        assert_ne!(
+            AcceptedTransaction::signed_encoded_len(&longer_copy),
+            AcceptedTransaction::signed_encoded_len(honest.signed())
+        );
+        assert!(ctx.get_single(&longer_copy).is_none());
+        // The forgery input itself, with the attacker's own valid signature, prepares no key and
+        // issues no evidence.
+        let forged = decode(&crate::unit_test_support::forged_witness_transaction(
+            honest.signed(),
+            &attacker,
+        ));
+        assert!(forged.prepared.single_ed25519_key.decoded_key().is_none());
+        assert!(forged.record_verified_ed25519(&state, &policy).is_none());
+        assert!(ctx.get_single(forged.signed()).is_none());
+        assert_eq!(ctx.get_single(honest.signed()).unwrap().1, proof);
+    }
 
-        // Foreign metadata, a substituted identity or length, and a bundle issue nothing.
-        let foreign = gossip(&other);
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(&signed, &foreign, &state, &policy)
-                .is_none()
-        );
-        let mut wrong_identity = prepared.clone();
-        wrong_identity.entrypoint_hash = other.hash_as_entrypoint();
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(
-                &signed,
-                &wrong_identity,
-                &state,
-                &policy
-            )
-            .is_none()
-        );
-        let mut wrong_length = prepared.clone();
-        wrong_length.encoded_len += 1;
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(
-                &signed,
-                &wrong_length,
-                &state,
-                &policy
-            )
-            .is_none()
-        );
-        let mut wrong_message = prepared.clone();
-        wrong_message.payload_hash = HashOf::new(other.payload());
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(
-                &signed,
-                &wrong_message,
-                &state,
-                &policy
-            )
-            .is_none()
-        );
-        let mut wrong_envelope = prepared.clone();
-        wrong_envelope.stateless_cache_key = StatelessValidationCacheKey::new(&other);
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(
-                &signed,
-                &wrong_envelope,
-                &state,
-                &policy
-            )
-            .is_none()
-        );
-        let mut bundled = signed.clone();
-        bundled.set_multisig_signatures(
-            iroha_data_model::transaction::signed::MultisigSignatures::new(Vec::new()),
-        );
-        assert!(
-            AcceptedTransaction::record_verified_gossip_ed25519(
-                &bundled,
-                &gossip(&bundled),
-                &state,
-                &policy
-            )
-            .is_none()
-        );
-        assert!(ctx.get_single(&signed).is_none());
-
-        let proof = AcceptedTransaction::record_verified_gossip_ed25519(
-            &signed, &prepared, &state, &policy,
+    #[test]
+    fn evidence_lookup_gives_the_cold_first_refusal_and_the_candidates_own_length() {
+        // The honest payload and signature with another witness, once at the honest encoded
+        // length and once longer, across a `max_tx_bytes` that admits exactly the honest
+        // envelope: a block that prepares the copy from evidence refuses it as cold
+        // preparation does (step W4, and step L first), and measures its own length.
+        let state = make_state();
+        let _cache = isolate_ed25519_evidence();
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let signer = KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519).unwrap();
+        let honest = TransactionBuilder::new(
+            *state.network_id_ref(),
+            AccountId::new(signer.public_key().clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
-        .expect("original gossip metadata issues evidence");
-        let (retained, retained_proof) = ctx.get_single(&signed).unwrap();
-        assert_eq!(proof, retained_proof);
-        assert_same_metadata(
-            &retained,
-            &AcceptedTransaction::prepare_signed_metadata(&signed),
+        .with_instructions([Log::new(Level::INFO, "length fixture".to_owned())])
+        .sign(signer.private_key());
+        let defaults = iroha_data_model::parameter::TransactionParameters::default();
+        let decoded =
+            DecodedVersionedSignedTransaction::decode_versioned(&honest.encode_versioned())
+                .unwrap();
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(
+                    state.network_id_ref(),
+                    core::time::Duration::ZERO,
+                    defaults,
+                    &policy,
+                    &crate::tx::AdmissionTime::fixed_for_test(honest.creation_time()),
+                )
+                .is_some()
         );
+        decoded
+            .record_verified_ed25519(&state, &policy)
+            .expect("the honest envelope issues evidence");
+        let ctx = Ed25519EvidenceContext::new(&state, &policy);
+        let honest_len = AcceptedTransaction::prepare_signed_metadata(&honest).encoded_len;
+        let limits = iroha_data_model::parameter::TransactionParameters::with_max_signatures(
+            defaults.max_signatures(),
+            defaults.max_instructions(),
+            defaults.ivm_bytecode_size(),
+            core::num::NonZeroU64::new(u64::try_from(honest_len).unwrap()).unwrap(),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        );
+        let first_refusal = |tx: &SignedTransaction, prepared: &PreparedTransactionMetadata| {
+            AcceptedTransaction::validate_with_now_and_prepared_metadata(
+                tx,
+                state.network_id_ref(),
+                core::time::Duration::ZERO,
+                limits,
+                &policy,
+                tx.creation_time(),
+                prepared,
+            )
+        };
+        let hit = ctx.get_single(&honest).expect("the recorded envelope hits");
+        assert_eq!(hit.0.encoded_len, honest_len);
+        first_refusal(&honest, &hit.0).expect("the honest envelope fits exactly");
+        let copy_with = |keys: &KeyPair| {
+            let mut copy = crate::unit_test_support::forged_witness_transaction(&honest, keys);
+            copy.set_signature(honest.signature().clone());
+            copy
+        };
+        let same_length =
+            copy_with(&KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519).unwrap());
+        let longer =
+            copy_with(&KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Secp256k1).unwrap());
+        for (copy, step) in [(&same_length, "W4"), (&longer, "L")] {
+            let cold = AcceptedTransaction::prepare_signed_metadata(copy);
+            assert_eq!(cold.encoded_len == honest_len, step == "W4", "{step}");
+            assert!(
+                ctx.get_single(copy).is_none(),
+                "{step}: another witness is a miss"
+            );
+            // A block prepares from evidence on a hit and in full on a miss.
+            let warm = ctx.get_single(copy).map_or_else(
+                || AcceptedTransaction::prepare_signed_metadata(copy),
+                |hit| hit.0,
+            );
+            assert_eq!(warm.encoded_len, cold.encoded_len, "{step}");
+            let warm_refusal = first_refusal(copy, &warm).expect_err(step);
+            let cold_refusal = first_refusal(copy, &cold).expect_err(step);
+            assert_eq!(
+                format!("{warm_refusal:?}"),
+                format!("{cold_refusal:?}"),
+                "{step}"
+            );
+            match step {
+                "L" => assert!(
+                    matches!(
+                        warm_refusal,
+                        crate::tx::AcceptTransactionFail::TransactionLimit(_)
+                    ),
+                    "{warm_refusal:?}"
+                ),
+                _ => assert!(
+                    matches!(
+                        &warm_refusal,
+                        crate::tx::AcceptTransactionFail::SignatureVerification(failure)
+                            if failure.code()
+                                == crate::tx::SignatureRejectionCode::AuthorityWitnessMismatch
+                    ),
+                    "{warm_refusal:?}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -550,9 +626,11 @@ mod tests {
         )
         .with_instructions([Log::new(Level::INFO, "shard fixture".to_owned())])
         .sign(signer.private_key());
-        let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
+        let prepared = AcceptedTransaction::prepare_signed_metadata(&signed)
+            .with_decoded_key_for_test(&signed);
         let proof = prepared
             .single_ed25519_key
+            .decoded_key()
             .unwrap()
             .verify_equation_for_evidence(
                 prepared.payload_hash.as_ref(),

@@ -2150,11 +2150,18 @@ pub async fn handler_bundle_submit(
     accept: Option<crate::utils::extractors::ExtractAccept>,
     NoritoJson(request): NoritoJson<PrivateSettlementBundleSubmitRequestV1>,
 ) -> Result<Response, crate::Error> {
+    let transaction = request.transaction;
+    // Live admission's checks before step S come first (`specs/account_id_commitment.md`
+    // section 5.3; review round 3B, F5): a carrier whose witness does not bind its authority
+    // is `AuthorityWitnessMismatch`, and a foreign network is admission's envelope refusal,
+    // whatever this route's own carrier checks below would say. Those checks read the
+    // authority, the fee intent, the signature count and an encoded length, never a carried
+    // key, algorithm or member. Step S runs at submission.
+    crate::routing::submission_pre_signature_checks(&app.state, &transaction)?;
     let height = authoritative_height(&app).map_err(|_| crate::Error::AppServiceUnavailable {
         code: "private_settlement_height_unavailable",
         message: "private-settlement height is unavailable".to_owned(),
     })?;
-    let transaction = request.transaction;
     let carrier = exact_private_settlement_carrier(&transaction).map_err(|_| {
         crate::Error::AppQueryValidation {
             code: "private_settlement_invalid_carrier",
@@ -2438,6 +2445,82 @@ mod tests {
             .computed_bundle_id()
             .expect("fixture bundle hashes");
         manifest
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn bundle_submit_admits_the_carrier_before_its_own_checks() {
+        // Review round 3B, F5: the bundle route runs live admission's checks before step S
+        // ahead of its own carrier checks. A carrier that is route-invalid (its manifest names
+        // another network, and another account authenticated the request) and whose witness
+        // does not bind its sponsor authority is refused at W4 with the admission reject
+        // code, not as an invalid carrier. The same carrier with its own binding witness gets
+        // the route's refusal. Neither reaches the queue.
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
+        let manifest = abort_carrier_manifest_fixture();
+        assert_eq!(
+            manifest.sponsor,
+            AccountId::new(sponsor.public_key().clone())
+        );
+        assert_ne!(
+            manifest.network_id,
+            *app.state.network_id_ref(),
+            "the manifest names another network, so the carrier is route-invalid"
+        );
+        let carrier = iroha_data_model::transaction::TransactionBuilder::new(
+            *app.state.network_id_ref(),
+            manifest.sponsor.clone(),
+            manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            manifest,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        )])
+        .sign(sponsor.private_key());
+        let attacker = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
+        let forged = crate::forged_witness_transaction_for_test(&carrier, &attacker);
+        let submit = |transaction: SignedTransaction| {
+            handler_bundle_submit(
+                State(app.clone()),
+                Extension(VerifiedCanonicalRequest {
+                    account: AccountId::new(attacker.public_key().clone()),
+                    signer: attacker.public_key().clone(),
+                    verified_signers: vec![attacker.public_key().clone()],
+                    offchain_signing_key: false,
+                }),
+                HeaderMap::new(),
+                None,
+                NoritoJson(PrivateSettlementBundleSubmitRequestV1 { transaction }),
+            )
+        };
+        let reject_code = |response: &Response| {
+            response
+                .headers()
+                .get("x-iroha-reject-code")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let refusal = submit(forged)
+            .await
+            .expect_err("the carried witness does not bind the sponsor")
+            .into_response();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            reject_code(&refusal).as_deref(),
+            Some(iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str())
+        );
+        assert_eq!(app.queue.active_len(), 0);
+        let refusal = submit(carrier)
+            .await
+            .expect_err("the honest carrier is still route-invalid")
+            .into_response();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            reject_code(&refusal).as_deref(),
+            Some("private_settlement_invalid_carrier")
+        );
+        assert_eq!(app.queue.active_len(), 0);
     }
 
     #[test]

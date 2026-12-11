@@ -63,7 +63,9 @@ mod signed_transaction_fixture_tests {
         concrete_type_name: &str,
     ) -> Vec<u8> {
         assert_eq!(canonical.first(), Some(&1));
-        let mut signed = split_default_norito_fields(&canonical[1..], 3);
+        // Signature, payload, multisig bundle and authority witness
+        // (`specs/account_id_commitment.md` section 5.2).
+        let mut signed = split_default_norito_fields(&canonical[1..], 4);
         let mut payload = split_default_norito_fields(&signed[1], 9);
 
         assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());

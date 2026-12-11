@@ -517,7 +517,9 @@ pub(super) async fn run() -> Result<()> {
             );
             carrier.verify_signature()?;
             let keeper = carrier
-                .authority_witness()
+                .bound_authority_witness()
+                .map_err(|_| eyre!("native carrier witness does not bind its keeper"))?
+                .view()
                 .single_public_key()
                 .map_err(|_| eyre!("native carrier has no single keeper signatory"))?
                 .to_string();

@@ -399,6 +399,51 @@ committed root. The inventory anchors the metering semantics at their definition
 profiles are capabilities, not an execution-semantics change or a reason to
 reset history.
 
+Declared cutover, 2026-12-11 (account ID commitment,
+[`account_id_commitment.md`](account_id_commitment.md) section 9.1): surfaces
+`wire`, `state_layout`, `execution_root`, `genesis` and `execution_semantics`,
+cutover `fresh_genesis`; surface `abi`, cutover `contract_redeployment`;
+surface `proof`, cutover `fresh_genesis_when_stored`. `AccountId` becomes a
+fixed 50-byte commitment to its controller: a class header, a curve byte and a
+BLAKE2b-384 digest. It no longer embeds a key or a multisig policy.
+Transactions, signed queries and sealed commitments carry the controller as a
+witness bound to the ID, a multisig signature names its signer by an index into
+the witness policy's members, and a multisig policy has one stored source,
+`world.account_controllers`. Every layout that contains
+`AccountId` changes, and so do the World keys, order and root, signed genesis
+manifests and profile literals, the per-byte fee basis, the controller-record
+gas, the admission order, the pointer-ABI account payloads and with them the
+ABI V1 hash, the native bridge ABI (33 to 34), and the KAGEMUSHA and FASTPQ
+values that encode an account. The embedded layout (account headers `0x02` and
+`0x0A`) and every API that derives a controller from an ID are deleted, with no
+decoder, alias or version dispatch. The retired-layout decoder exists afterwards
+only inside Minamoto's one-time adoption import, which is deleted after the
+adoption.
+
+The cutover lands as a declared series of compiling commits that begins with
+this declaration (section 9.4 of that spec). The series carries and checks
+every witness while the ID still embeds its controller. One commit then flips
+the representation, and a final commit regenerates the artifacts that section
+9.1 lists, deletes the retired layout and records the regenerated pinned
+history's `history_sha256`. No series commit is deployable to Taira's current
+chain. Until the commit that changes them, the pinned history and
+`declared_abi_cutover` stay those of the previous build, and the guard checks
+them as before; the commit that changes the ABI hash regenerates every carrier
+the `abi` surface lists.
+
+Two networks take the cutover. Taira takes a fresh genesis and enters the
+live-upgrade foundation by genesis, the one exception to its no-reset rule
+(`live_runtime_upgrades.md` §13, `account_id_commitment.md` section 9.2). Its
+current history, adoption record and checkpoint become an obsolete history kept
+as evidence, never as input. Minamoto, which has not adopted the foundation,
+adopts it and this layout together at one governed checkpoint (section 9.3 of
+that spec). Its one-time adoption import re-keys its State, and its blocks up
+to the checkpoint stay predecessor history, verified only with the archived
+release. Contracts are recompiled and redeployed on both networks. No claim is
+made that a previous history replays in the new binary. The inventory records
+this declaration under `declared_cutovers`, which the guard does not check.
+This declaration changes no live network.
+
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the
 previous build.

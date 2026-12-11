@@ -234,6 +234,8 @@ use iroha_config::{
 #[cfg(test)]
 use iroha_core::alias::{AliasAttester, AliasService};
 use iroha_core::telemetry::{SorafsGatewayRequestMetricLabels, SorafsGatewayResponseMetricLabels};
+#[cfg(test)]
+use iroha_core::tx::SignatureRejectionCode;
 use iroha_core::{
     EventsSender,
     kiso::{Error as KisoError, KisoHandle},
@@ -258,10 +260,7 @@ use iroha_core::{
         ToriiReadFanoutMergeV1, ToriiReadFanoutProxyRequestV1, ToriiReadProxyRequestV1,
         ToriiRouteHintV1,
     },
-    tx::{
-        AcceptTransactionFail, DecodedVersionedSignedTransaction, SignatureRejectionCode,
-        SignatureVerificationFail,
-    },
+    tx::{AcceptTransactionFail, DecodedVersionedSignedTransaction},
 };
 use iroha_crypto::{ExposedPrivateKey, Hash, HashOf, KeyPair, PublicKey, blake2::digest::Digest};
 use iroha_data_model::NetworkId;
@@ -30508,111 +30507,180 @@ fn decode_transaction_batch_request(
     }
     decode_transaction_batch_payloads(payloads)
 }
-#[derive(Debug)]
-struct TransactionBatchPrecheck {
-    single_ed25519_prechecked: bool,
-    precheck_rejection: Option<AcceptTransactionFail>,
+/// The committed admission parameters, read once, and the one admission instant a Torii
+/// admission judges a transaction at (`specs/account_id_commitment.md` section 5.3, "Batch
+/// prechecks"). A batch captures one for its Ed25519 selection and for the admission of every
+/// input, whatever verdict the batch reached for it, so an input's verdict never depends on
+/// its neighbours' signatures; an individual submission captures its own.
+#[derive(Debug, Clone)]
+pub(crate) struct TransactionAdmissionContext {
+    network_id: iroha_data_model::NetworkId,
+    max_clock_drift: std::time::Duration,
+    limits: iroha_data_model::parameter::TransactionParameters,
+    policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    at: iroha_core::tx::AdmissionTime,
 }
-const ED25519_PRECHECK_SIGNATURE_LENGTH: usize = 64;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Ed25519PrecheckKey {
-    message: [u8; Hash::LENGTH],
-    signature: [u8; ED25519_PRECHECK_SIGNATURE_LENGTH],
-    public_key: [u8; 32],
-}
-impl Ed25519PrecheckKey {
-    fn new(
-        message: &[u8],
-        signature: &[u8],
-        public_key: iroha_crypto::Ed25519ParsedPublicKey,
-    ) -> Option<Self> {
+impl TransactionAdmissionContext {
+    /// The committed parameters of `state` at the instant `at`; `None` without a committed
+    /// crypto policy, under which admission defers every input and no batch forms.
+    fn committed(state: &CoreState, at: iroha_core::tx::AdmissionTime) -> Option<Self> {
+        let parameters = state.transaction_admission_parameters();
+        let policy = parameters.require_crypto_policy().ok()?.clone();
         Some(Self {
-            message: message.try_into().ok()?,
-            signature: signature.try_into().ok()?,
-            public_key: *public_key.as_bytes(),
+            network_id: *state.network_id_ref(),
+            max_clock_drift: parameters.sumeragi().max_clock_drift(),
+            limits: parameters.transaction(),
+            policy,
+            at,
         })
     }
+    /// The default limits and clock drift of `network_id` now, under a policy admitting
+    /// Ed25519 and Secp256k1, for batches checked without a node state.
+    #[cfg(test)]
+    fn for_test(network_id: iroha_data_model::NetworkId) -> Self {
+        Self {
+            network_id,
+            max_clock_drift: iroha_data_model::parameter::SumeragiParameters::default()
+                .max_clock_drift(),
+            limits: iroha_data_model::parameter::TransactionParameters::default(),
+            policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+                iroha_crypto::Algorithm::Secp256k1,
+            ])
+            .expect("explicit batch fixture policy"),
+            at: iroha_core::tx::AdmissionTime::capture(),
+        }
+    }
 }
+/// The forgery input of `specs/account_id_commitment.md` section 4 for `victim`: the
+/// victim's payload, so its authority, with `attacker`'s single-key witness and
+/// `attacker`'s signature over that final payload, which verifies under the carried key. No
+/// builder makes it, because every builder attaches a witness that binds; it reaches Torii
+/// decoded, so it is decoded here, from the victim's JSON with the witness replaced.
+#[cfg(test)]
+pub(crate) fn forged_witness_transaction_for_test(
+    victim: &SignedTransaction,
+    attacker: &KeyPair,
+) -> SignedTransaction {
+    let own = iroha_data_model::transaction::TransactionBuilder::new(
+        *victim
+            .network_id()
+            .expect("an external transaction names its network"),
+        AccountId::new(attacker.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(attacker.private_key());
+    let witness = norito::json::to_value(&own)
+        .expect("the attacker's transaction JSON")
+        .as_object()
+        .and_then(|fields| fields.get("authority_witness").cloned())
+        .expect("a signed transaction carries its witness");
+    let mut fields = norito::json::to_value(victim).expect("the victim's transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert("authority_witness".to_owned(), witness);
+    let mut forged: SignedTransaction =
+        norito::json::from_value(fields).expect("decoding does not check the binding");
+    forged.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::new(attacker.private_key(), forged.payload()),
+    ));
+    forged
+        .signature()
+        .0
+        .verify(attacker.public_key(), forged.payload())
+        .expect("the forgery's signature verifies under the carried witness key");
+    assert_eq!(forged.authority(), victim.authority());
+    forged
+}
+/// Test observation of the batch precheck's evidence writer (its `issue` callback): the
+/// `State` allocation and the signature bytes of every input it issued Ed25519 evidence for.
+/// Core's evidence cache is private to Core, so tests observe its only Torii writer.
+#[cfg(test)]
+static ED25519_EVIDENCE_ISSUED_FOR_TEST: std::sync::Mutex<Vec<(usize, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn ed25519_evidence_issue_key_for_test(
+    state: &CoreState,
+    signed: &SignedTransaction,
+) -> (usize, Vec<u8>) {
+    (
+        std::ptr::from_ref(state).addr(),
+        signed.signature().payload().payload().to_vec(),
+    )
+}
+#[cfg(test)]
+fn note_ed25519_evidence_issued_for_test(state: &CoreState, signed: &SignedTransaction) {
+    ED25519_EVIDENCE_ISSUED_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ed25519_evidence_issue_key_for_test(state, signed));
+}
+/// Whether the batch precheck issued Ed25519 evidence for `signed`'s signature on `state`.
+#[cfg(all(test, feature = "connect"))]
+pub(crate) fn ed25519_evidence_issued_for_test(
+    state: &CoreState,
+    signed: &SignedTransaction,
+) -> bool {
+    let key = ed25519_evidence_issue_key_for_test(state, signed);
+    ED25519_EVIDENCE_ISSUED_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&key)
+}
+/// One deterministic Ed25519 batch over the inputs of a Torii transaction batch under
+/// `admission`, and the verdict Core's batch reached for each input, which that input's
+/// admission consumes at the same `admission`
+/// (`routing::accept_decoded_signed_transaction_for_ingress_at`).
 fn precheck_transaction_batch_ed25519(
     transactions: &[DecodedVersionedSignedTransaction],
     batch_cap: usize,
+    admission: Option<&TransactionAdmissionContext>,
     state: Option<&Arc<CoreState>>,
-) -> Vec<TransactionBatchPrecheck> {
-    let mut prechecks = (0..transactions.len())
-        .map(|_| TransactionBatchPrecheck {
-            single_ed25519_prechecked: false,
-            precheck_rejection: None,
-        })
-        .collect::<Vec<_>>();
-    let Some(batch_cap) = NonZeroUsize::new(batch_cap) else {
-        return prechecks;
+) -> Vec<iroha_core::tx::Ed25519BatchVerdict> {
+    // Without a committed policy admission defers every input, so no batch forms.
+    let (Some(admission), Some(batch_cap)) = (admission, NonZeroUsize::new(batch_cap)) else {
+        return transactions
+            .iter()
+            .map(|_| iroha_core::tx::Ed25519BatchVerdict::NotInBatch)
+            .collect();
     };
-
-    // Each distinct tuple occupies one position in its original deterministic
-    // signature chunk. Repeated tuples before that chunk fills share its verdict.
-    let mut positions = Vec::with_capacity(transactions.len());
-    let mut unique_inputs = Vec::new();
-    let mut unique_positions = std::collections::HashMap::<Ed25519PrecheckKey, usize>::new();
-    let mut messages = Vec::new();
-    let mut signatures = Vec::new();
-    let mut public_keys = Vec::new();
-    for (input, tx) in transactions.iter().enumerate() {
-        let Some((message, signature, public_key)) = tx.single_ed25519_precheck_parts() else {
-            continue;
-        };
-        let Some(key) = Ed25519PrecheckKey::new(message, signature, public_key) else {
-            continue;
-        };
-        if let Some(&position) = unique_positions.get(&key) {
-            positions.push((input, position));
-            continue;
+    // Core runs every check ordinary admission runs before step S
+    // (`specs/account_id_commitment.md` section 5.3: the envelope, then L, W1 to W4 with the
+    // bundle checks, and A) on each input at the batch instant before it decodes a key
+    // ("Batch prechecks"). An input they refuse, or one without a single Ed25519 key, joins
+    // no batch; its admission refuses or verifies it itself at the same instant. Core places
+    // the equations in their deterministic chunks, sharing a position between equal ones.
+    let inputs = transactions
+        .iter()
+        .map(|tx| {
+            tx.single_ed25519_batch_parts(
+                &admission.network_id,
+                admission.max_clock_drift,
+                admission.limits,
+                &admission.policy,
+                &admission.at,
+            )
+        })
+        .collect();
+    // The committed policy the checks used also scopes optional local evidence, issued
+    // only for an input whose key the gated parts decoded.
+    let issue = |input: usize| {
+        let state = state?;
+        let evidence = transactions[input].record_verified_ed25519(state, &admission.policy);
+        #[cfg(test)]
+        if evidence.is_some() {
+            note_ed25519_evidence_issued_for_test(state, transactions[input].signed());
         }
-        let position = messages.len();
-        unique_inputs.push(input);
-        positions.push((input, position));
-        unique_positions.insert(key, position);
-        messages.push(message);
-        signatures.push(signature);
-        public_keys.push(public_key);
-        if unique_positions.len() == batch_cap.get() {
-            unique_positions.clear();
-        }
-    }
-
-    // Capture one narrow committed policy for optional local evidence. Ordinary
-    // ingress still reads and enforces its live policy for each input below.
-    let policy = state.and_then(|state| {
-        let parameters = state.transaction_admission_parameters();
-        parameters.require_crypto_policy().ok().cloned()
-    });
-    let issue = |position: usize| {
-        transactions[unique_inputs[position]].record_verified_ed25519(state?, policy.as_ref()?)
+        evidence
     };
     let issue: &(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync) = &issue;
-    let results = iroha_core::gossiper::verify_ingress_ed25519_batches(
+    iroha_core::tx::verify_ed25519_batch(
         state.map(Arc::as_ref),
-        &messages,
-        &signatures,
-        &public_keys,
+        inputs,
         batch_cap,
-        policy.as_ref().map(|_| issue),
-    );
-    for (input, position) in positions {
-        match &results[position / batch_cap.get()] {
-            Ok(()) => prechecks[input].single_ed25519_prechecked = true,
-            Err((first_bad, detail)) if position % batch_cap.get() == *first_bad => {
-                let failure = SignatureVerificationFail::new(
-                    transactions[input].signed().signature().clone(),
-                    SignatureRejectionCode::InvalidSignature,
-                    detail.clone(),
-                );
-                prechecks[input].precheck_rejection =
-                    Some(AcceptTransactionFail::SignatureVerification(failure));
-            }
-            Err(_) => {}
-        }
-    }
-    prechecks
+        state.map(|_| issue),
+    )
 }
 include!("lib_pipeline_handlers.rs");
 include!("lib_lifecycle_witness.rs");
@@ -45470,11 +45538,14 @@ impl Error {
         match self {
             Query(e) => Self::query_status_code(e),
             NativeEvidenceDecode(_) => StatusCode::TOO_MANY_REQUESTS,
+            // Local refusals (an unfinished codec or length count, an absent implementation)
+            // are retryable and never a verdict on the transaction.
             AcceptTransaction(error)
                 if error.local_refusal().is_some()
                     || matches!(
                         error,
                         AcceptTransactionFail::CryptoImplementationUnavailable(_)
+                            | AcceptTransactionFail::LengthUnmeasured(_)
                     ) =>
             {
                 StatusCode::SERVICE_UNAVAILABLE

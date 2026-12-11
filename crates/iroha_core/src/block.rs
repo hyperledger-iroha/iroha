@@ -405,7 +405,7 @@ use crate::{
         State, StatelessValidationContext, WorldReadOnly, compute_confidential_feature_digest,
     },
     sumeragi::network_topology::Topology,
-    tx::{AcceptTransactionFail, SignatureRejectionCode, SignatureVerificationFail},
+    tx::AcceptTransactionFail,
 };
 #[cfg(test)]
 use std::sync::Arc;
@@ -2399,16 +2399,18 @@ pub(crate) fn authenticate_genesis_block_intents(
     if genesis_account.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Err(InvalidGenesisError::GenesisAuthorityNotSingleKey);
     }
-    // The genesis key is the first transaction's single-key authority witness once that witness
-    // binds the configured genesis account (`specs/account_id_commitment.md` section 6.10). The
-    // account ID commits to its key, so this is the configured key. A block whose first witness
-    // does not bind it (an empty genesis, or a first transaction with another authority) cannot
-    // be authenticated, and the checks below refuse it with their own errors; the last check
-    // refuses anything that would remain.
+    // The genesis key is the first transaction's single-key authority witness, read through the
+    // checked accessor (steps W1 to W4 of section 5.3), once that witness binds the configured
+    // genesis account (`specs/account_id_commitment.md` section 6.10). The account ID commits to
+    // its key, so this is the configured key. A block whose first witness does not bind it (an
+    // empty genesis, a first transaction with another authority, or a witness that does not bind
+    // its own authority) cannot be authenticated, and the checks below refuse it with their own
+    // errors; the last check refuses anything that would remain.
     let genesis_key = block
         .external_transactions()
         .next()
-        .map(|transaction| transaction.authority_witness())
+        .and_then(|transaction| transaction.bound_authority_witness().ok())
+        .map(|bound| bound.view())
         .filter(|witness| witness.binds(genesis_account))
         .map(|witness| witness.single_public_key());
     let block_signature_verified = match genesis_key {
@@ -6280,6 +6282,7 @@ pub(crate) mod valid {
             >],
             metrics: MetricsRef<'_>,
             lane_id: LaneId,
+            gate: &crate::tx::BatchGate<'_>,
         ) {
             #[derive(Clone)]
             struct BlsItem {
@@ -6290,6 +6293,34 @@ pub(crate) mod valid {
                 msg: [u8; 32],
                 sig: Vec<u8>,
             }
+            // With batching disabled nothing is prepared: no gate, key decoding, proof of
+            // possession or row; every BLS input takes ordinary step S (review round 3A, A7).
+            if cap == 0 {
+                // The per-signature count is every input whose authority ID names a BLS
+                // algorithm, as it was before the gate. It reads the ID's own algorithm and
+                // no witness, so it needs no step W1 to W4 (review round 3B, L1).
+                #[cfg(feature = "telemetry")]
+                if let Some(metrics) = metrics {
+                    let individual = signed_txs
+                        .iter()
+                        .filter(|tx| {
+                            matches!(
+                                tx.authority().single_key_algorithm(),
+                                Ok(iroha_crypto::Algorithm::BlsNormal
+                                    | iroha_crypto::Algorithm::BlsSmall)
+                            )
+                        })
+                        .count();
+                    metrics.set_pipeline_sig_bls_counts(
+                        0,
+                        0,
+                        u64::try_from(individual).unwrap_or(u64::MAX),
+                    );
+                }
+                #[cfg(not(feature = "telemetry"))]
+                let _ = (metrics, lane_id);
+                return;
+            }
             static BLS_POP_KEY: LazyLock<iroha_model_base::name::Name> =
                 LazyLock::new(|| "bls_pop".parse().expect("valid metadata key"));
             static BLS_POP_SMALL_KEY: LazyLock<iroha_model_base::name::Name> =
@@ -6299,25 +6330,36 @@ pub(crate) mod valid {
             let mut items_normal: Vec<BlsItem> = Vec::new();
             let mut items_small: Vec<BlsItem> = Vec::new();
             for (idx, (tx, prepared)) in signed_txs.iter().zip(prepared_txs.iter()).enumerate() {
-                // The signer key is the authority's bound single-key witness
-                // (`specs/account_id_commitment.md` section 5.2). Only a BLS witness is
-                // decoded, which costs one key decode per BLS transaction that reading the
-                // key embedded in the authority did not; a key that does not decode leaves
-                // the transaction to ordinary verification, as a malformed key did.
-                let witness = tx.authority_witness();
-                let iroha_data_model::account::AuthorityWitnessRef::Single {
-                    algorithm,
-                    key: pk_bytes,
-                } = witness
-                else {
+                // Every check before step S first (`specs/account_id_commitment.md` section
+                // 5.3, "Batch prechecks"): a refused input is left to its own admission, and
+                // costs no key decoding, proof-of-possession check or signature work.
+                let Some(checked) = gate.check(tx, &prepared.metadata) else {
                     continue;
+                };
+                // The signer key is the authority's single key as those checks bound it
+                // (`specs/account_id_commitment.md` section 5.3, steps W1 to W4), so the
+                // witness is walked once. A witness that does not bind the authority never
+                // reaches this point, so no verdict is recorded for it, and ordinary admission
+                // refuses it. Only a BLS witness is decoded; a key that does not decode leaves
+                // the transaction to ordinary verification, as a malformed key did.
+                let (algorithm, pk_bytes) = match checked.keys() {
+                    iroha_data_model::transaction::AuthorizingKeys::Single { algorithm, key } => {
+                        (*algorithm, *key)
+                    }
+                    iroha_data_model::transaction::AuthorizingKeys::Multisig { .. } => continue,
                 };
                 let small = match algorithm {
                     iroha_crypto::Algorithm::BlsNormal => false,
                     iroha_crypto::Algorithm::BlsSmall => true,
                     _ => continue,
                 };
-                let Ok(signatory) = witness.single_public_key() else {
+                #[cfg(test)]
+                crate::tx::admission_work::note(tx, |work| work.bls_key_decodes += 1);
+                let Ok(signatory) = (iroha_data_model::account::AuthorityWitnessRef::Single {
+                    algorithm,
+                    key: pk_bytes,
+                })
+                .single_public_key() else {
                     continue;
                 };
                 let h = prepared.metadata.payload_hash;
@@ -6329,6 +6371,8 @@ pub(crate) mod valid {
                     if let Some(pop_bytes) =
                         bls_small_pop_from_metadata(tx.metadata(), &BLS_POP_SMALL_KEY)
                     {
+                        #[cfg(test)]
+                        crate::tx::admission_work::note(tx, |work| work.pop_checks += 1);
                         if iroha_crypto::bls_small_pop_verify(&signatory, &pop_bytes).is_ok() {
                             pop = Some(pop_bytes);
                         } else {
@@ -6338,6 +6382,8 @@ pub(crate) mod valid {
                         all_small_have_pop = false;
                     }
                 } else if let Some(pop_bytes) = bls_pop_from_metadata(tx.metadata(), &BLS_POP_KEY) {
+                    #[cfg(test)]
+                    crate::tx::admission_work::note(tx, |work| work.pop_checks += 1);
                     if iroha_crypto::bls_normal_pop_verify(&signatory, &pop_bytes).is_ok() {
                         pop = Some(pop_bytes);
                     } else {
@@ -6346,6 +6392,8 @@ pub(crate) mod valid {
                 } else {
                     all_normal_have_pop = false;
                 }
+                #[cfg(test)]
+                crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
                 let item = BlsItem {
                     idx,
                     pk: signatory,
@@ -6463,35 +6511,26 @@ pub(crate) mod valid {
                     }
                 }
             };
-            if cap > 0 {
-                if all_normal_have_pop {
-                    for chunk in items_normal.chunks(cap) {
-                        verify_set(chunk, false);
-                    }
-                } else {
-                    #[cfg(feature = "telemetry")]
-                    {
-                        deterministic = deterministic
-                            .saturating_add(u64::try_from(items_normal.len()).unwrap_or(u64::MAX));
-                    }
-                }
-                if all_small_have_pop {
-                    for chunk in items_small.chunks(cap) {
-                        verify_set(chunk, true);
-                    }
-                } else {
-                    #[cfg(feature = "telemetry")]
-                    {
-                        deterministic = deterministic
-                            .saturating_add(u64::try_from(items_small.len()).unwrap_or(u64::MAX));
-                    }
+            if all_normal_have_pop {
+                for chunk in items_normal.chunks(cap) {
+                    verify_set(chunk, false);
                 }
             } else {
                 #[cfg(feature = "telemetry")]
                 {
-                    let item_count = items_normal.len().saturating_add(items_small.len());
-                    deterministic =
-                        deterministic.saturating_add(u64::try_from(item_count).unwrap_or(u64::MAX));
+                    deterministic = deterministic
+                        .saturating_add(u64::try_from(items_normal.len()).unwrap_or(u64::MAX));
+                }
+            }
+            if all_small_have_pop {
+                for chunk in items_small.chunks(cap) {
+                    verify_set(chunk, true);
+                }
+            } else {
+                #[cfg(feature = "telemetry")]
+                {
+                    deterministic = deterministic
+                        .saturating_add(u64::try_from(items_small.len()).unwrap_or(u64::MAX));
                 }
             }
             #[cfg(feature = "telemetry")]
@@ -6571,6 +6610,18 @@ pub(crate) mod valid {
                     Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
                 >,
             > = vec![None; prepared_txs.len()];
+            // Every check before step S runs, at the block's creation time that each
+            // transaction's own validation below uses, before a transaction joins a batch
+            // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). Without a
+            // committed policy nothing is batched, and the per-transaction check below reports
+            // the missing policy.
+            let batch_gate = crate::tx::BatchGate {
+                expected_network_id: network_id,
+                max_clock_drift,
+                limits: tx_params,
+                admission_policy: static_data.crypto_policy,
+                now: block_creation_time,
+            };
             // Genesis authenticates the ordered transaction intents once through the
             // genesis-authority block signature. Per-transaction proof bytes are not
             // an additional admission boundary.
@@ -6583,6 +6634,7 @@ pub(crate) mod valid {
                     &mut prechecked_signature_results,
                     metrics,
                     static_data.aggregate_lane,
+                    &batch_gate,
                 );
             }
             let mut seen_hashes: BTreeSet<HashOf<SignedTransaction>> = BTreeSet::new();
@@ -6676,7 +6728,9 @@ pub(crate) mod valid {
                     prepared_txs,
                     ed25519_batch_cap,
                     static_data.pipeline_parallelism.pool().as_deref(),
-                )?
+                    &batch_gate,
+                    &mut prechecked_signature_results,
+                )
             } else {
                 vec![false; prepared_txs.len()]
             };
@@ -6808,16 +6862,16 @@ pub(crate) mod valid {
         /// established independently on the workers. A group whose every member then holds
         /// matching evidence skips the arithmetic its original batch necessarily accepts;
         /// every other group runs the original verifier, success cache and bisection.
-        #[expect(
-            clippy::result_large_err,
-            reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
-        )]
         fn verify_ed25519_groups(
             signed_txs: &[&SignedTransaction],
             prepared_txs: &[PreparedBlockTransaction],
             ed25519_batch_cap: usize,
             pool: Option<&rayon::ThreadPool>,
-        ) -> Result<Vec<bool>, BlockValidationError> {
+            gate: &crate::tx::BatchGate<'_>,
+            verdicts: &mut [Option<
+                Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
+            >],
+        ) -> Vec<bool> {
             use rayon::prelude::*;
             let mut ed25519_prechecked = vec![false; prepared_txs.len()];
             struct Ed25519BatchItem {
@@ -6835,13 +6889,21 @@ pub(crate) mod valid {
                 .zip(prepared_txs.iter())
                 .enumerate()
             {
-                let signature = tx.signature().payload().payload();
-                if signature.len() != crate::tx::ED25519_SIGNATURE_LENGTH {
-                    continue;
-                }
-                let Some(public_key) = prepared.metadata.single_ed25519_key else {
+                // Every check before step S first (`specs/account_id_commitment.md` section
+                // 5.3, "Batch prechecks"): a refused input is left to its own admission. The key
+                // is decoded only after them, and only for an input that joins the batch.
+                let Some(checked) = gate.check(tx, &prepared.metadata) else {
                     continue;
                 };
+                if !checked.is_single_ed25519() {
+                    continue;
+                }
+                let Some(public_key) = prepared.metadata.single_ed25519_key.get(&checked) else {
+                    continue;
+                };
+                let signature = tx.signature().payload().payload();
+                #[cfg(test)]
+                crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
                 items.push(Ed25519BatchItem { idx });
                 equations.push(prepared.equation);
                 messages.push(prepared.metadata.payload_hash.as_ref().as_slice());
@@ -6862,25 +6924,17 @@ pub(crate) mod valid {
                         .for_each(|(proof, item)| {
                             if proof.is_none() {
                                 let prepared = &prepared_txs[item.idx].metadata;
-                                *proof = prepared.single_ed25519_key.and_then(|key| {
-                                    key.verify_equation_for_evidence(
-                                        prepared.payload_hash.as_ref(),
-                                        signed_txs[item.idx].signature().payload().payload(),
-                                    )
-                                });
+                                *proof =
+                                    prepared.single_ed25519_key.decoded_key().and_then(|key| {
+                                        key.verify_equation_for_evidence(
+                                            prepared.payload_hash.as_ref(),
+                                            signed_txs[item.idx].signature().payload().payload(),
+                                        )
+                                    });
                             }
                         });
                 });
             }
-            let signature_error = |tx: &SignedTransaction, detail: String| {
-                BlockValidationError::TransactionAccept(
-                    AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
-                        tx.signature().clone(),
-                        SignatureRejectionCode::InvalidSignature,
-                        detail,
-                    )),
-                )
-            };
             for range_start in (0..items.len()).step_by(ed25519_batch_cap) {
                 let range_end = range_start
                     .saturating_add(ed25519_batch_cap)
@@ -6888,33 +6942,52 @@ pub(crate) mod valid {
                 let messages = &messages[range_start..range_end];
                 let signatures = &signatures[range_start..range_end];
                 let public_keys = &public_keys[range_start..range_end];
-                if let Err(err) = iroha_crypto::ed25519_verify_batch_with_equation_evidence(
+                let verified = iroha_crypto::ed25519_verify_batch_with_equation_evidence(
                     messages,
                     signatures,
                     public_keys,
                     &equations[range_start..range_end],
                     &mut scratch,
-                ) {
-                    if let Some((relative_idx, detail)) =
+                );
+                #[cfg(test)]
+                let verified = if crate::tx::admission_work::batch_refused(public_keys) {
+                    Err(iroha_crypto::Error::BadSignature)
+                } else {
+                    verified
+                };
+                if verified.is_err() {
+                    // The failed equation is that transaction's step S verdict. Its own
+                    // validation still runs every earlier check first, so an earlier refusal
+                    // (an expired transaction, an invalid fee intent) keeps precedence exactly
+                    // as in individual admission (`specs/account_id_commitment.md` section 5.3).
+                    // The rest of the range is verified individually. A batch that failed
+                    // without an established failing equation (a local refusal, such as a
+                    // scratch allocation) gives no member a verdict: each is verified on its
+                    // own at the header time (review round 3A, A1).
+                    let Some((relative_idx, detail)) =
                         iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
                             messages,
                             signatures,
                             public_keys,
                             &mut scratch,
                         )
-                    {
-                        let idx = items[range_start + relative_idx].idx;
-                        return Err(signature_error(signed_txs[idx], detail));
-                    }
-                    let idx = items.get(range_start).map_or(0, |item| item.idx);
-                    return Err(signature_error(signed_txs[idx], err.to_string()));
+                    else {
+                        continue;
+                    };
+                    let idx = items[range_start + relative_idx].idx;
+                    verdicts[idx] = Some(Err(
+                        iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(
+                            detail,
+                        ),
+                    ));
+                    continue;
                 }
                 for item in &items[range_start..range_end] {
                     ed25519_prechecked[item.idx] = true;
                 }
             }
 
-            Ok(ed25519_prechecked)
+            ed25519_prechecked
         }
 
         #[expect(
@@ -9849,7 +9922,8 @@ mod event {
                 return None;
             }
             BlockValidationError::TransactionAccept(fail) => match fail {
-                AcceptTransactionFail::CryptoImplementationUnavailable(_) => return None,
+                AcceptTransactionFail::CryptoImplementationUnavailable(_)
+                | AcceptTransactionFail::LengthUnmeasured(_) => return None,
                 AcceptTransactionFail::TransactionLimit(_)
                 | AcceptTransactionFail::SignedAttachments(_)
                 | AcceptTransactionFail::SignatureVerification(_)

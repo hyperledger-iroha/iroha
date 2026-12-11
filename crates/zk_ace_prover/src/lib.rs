@@ -508,6 +508,32 @@ fn validate_signing_authority_v1(
         .map(|_| ())
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch)
 }
+/// The constructor's failure for a refused signing of the exact payload.
+///
+/// An authority that this single-key constructor cannot sign for (multisig, a
+/// protocol account, or a multisig policy mismatch) is unsupported; a key or
+/// witness that does not bind the authority is a key mismatch
+/// (`specs/account_id_commitment.md` section 5.3, steps W1 to W4). A malformed
+/// witness and every backend failure stay a signing failure.
+/// [`validate_signing_authority_v1`] refuses the first two kinds before
+/// signing, so these arms are its second line.
+fn signing_error_v1(error: TransactionSignatureError) -> ZkAcePrivacyActionBuildErrorV1 {
+    match error {
+        TransactionSignatureError::UnsupportedMultisigAuthority
+        | TransactionSignatureError::ProtocolAuthority
+        | TransactionSignatureError::AuthorityPolicyMismatch => {
+            ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
+        }
+        TransactionSignatureError::AuthorityKeyMismatch
+        | TransactionSignatureError::AuthorityWitnessMismatch => {
+            ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
+        }
+        TransactionSignatureError::InvalidFeePaymentIntent(_) => {
+            ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
+        }
+        _ => ZkAcePrivacyActionBuildErrorV1::TransactionSigning,
+    }
+}
 fn transaction_payload_v1(
     context: &ZkAcePrivacyActionTransactionContextV1,
     envelope: PrivacyRuntimeProofEnvelopeV1,
@@ -753,18 +779,7 @@ pub fn sign_prepared_zk_ace_privacy_transfer_v1(
     let signed_transaction = TransactionBuilder::from_payload(prepared.payload)
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext)?
         .try_sign(private_key)
-        .map_err(|error| match error {
-            TransactionSignatureError::UnsupportedMultisigAuthority => {
-                ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
-            }
-            TransactionSignatureError::AuthorityKeyMismatch => {
-                ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
-            }
-            TransactionSignatureError::InvalidFeePaymentIntent(_) => {
-                ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
-            }
-            _ => ZkAcePrivacyActionBuildErrorV1::TransactionSigning,
-        })?;
+        .map_err(signing_error_v1)?;
     let signed_intent = signed_transaction
         .privacy_transaction_intent_digest_v1()
         .map_err(|_| ZkAcePrivacyActionBuildErrorV1::SignedIntentMismatch)?;
@@ -847,6 +862,43 @@ mod tests {
     fn key_pair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive deterministic ZK-ACE test key")
+    }
+    #[test]
+    fn signing_refusals_map_to_the_constructor_failure_kinds() {
+        for error in [
+            TransactionSignatureError::UnsupportedMultisigAuthority,
+            TransactionSignatureError::ProtocolAuthority,
+            TransactionSignatureError::AuthorityPolicyMismatch,
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::UnsupportedAuthority
+            ));
+        }
+        for error in [
+            TransactionSignatureError::AuthorityKeyMismatch,
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::AuthorityKeyMismatch
+            ));
+        }
+        assert!(matches!(
+            signing_error_v1(TransactionSignatureError::InvalidFeePaymentIntent(
+                "fee".to_owned()
+            )),
+            ZkAcePrivacyActionBuildErrorV1::InvalidTransactionContext
+        ));
+        for error in [
+            TransactionSignatureError::MalformedAuthorityWitness("key".to_owned()),
+            TransactionSignatureError::CryptoError("backend".to_owned()),
+        ] {
+            assert!(matches!(
+                signing_error_v1(error),
+                ZkAcePrivacyActionBuildErrorV1::TransactionSigning
+            ));
+        }
     }
     fn account(seed: u8) -> AccountId {
         AccountId::new(key_pair(seed).public_key().clone())

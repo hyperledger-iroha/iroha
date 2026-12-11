@@ -403,17 +403,19 @@ pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> 
     Ok(())
 }
 
-/// The signer key of a native signed transaction: its single-key authority witness, which must
-/// bind the authority (`specs/account_id_commitment.md` section 5.2). No key is read from the
-/// authority ID.
+/// The signer key of a native signed transaction: its single-key authority witness after steps
+/// W1 to W4 (`specs/account_id_commitment.md` sections 5.2 and 5.3). No key is read from the
+/// authority ID or from an unchecked witness.
 pub(crate) fn native_signer_key(
     signed: &SignedTransaction,
 ) -> Result<iroha_crypto::PublicKey, Error> {
-    let witness = signed.authority_witness();
-    if !witness.binds(signed.authority()) {
-        return Err(Error::Transaction);
-    }
-    witness.single_public_key().map_err(|_| Error::Transaction)
+    let bound = signed
+        .bound_authority_witness()
+        .map_err(|_| Error::Transaction)?;
+    bound
+        .view()
+        .single_public_key()
+        .map_err(|_| Error::Transaction)
 }
 
 /// Retain the exact native External frame without cloning the borrowed signed graph.
@@ -444,11 +446,26 @@ pub(crate) fn native_signed_transaction_frame_within_attempt_v1(
 fn validate_native_signed_profile_v1(
     signed: &SignedTransaction,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-    validate_native_signatory_v1(signed.authority())?;
+    // The signed profile's algorithm is the bound single key's (`specs/account_id_commitment.md`
+    // sections 5.2 and 5.3): steps W1 to W4 and W2b (no bundle on a single-key authority) run
+    // first, so neither the ID's algorithm nor the unsigned bundle's presence is read. An
+    // unsigned payload has no witness; `validate_native_signatory_v1` reads its ID instead.
+    // The borrowed referenced keys refuse a multisig without allocating its member list
+    // (review round 3A, A5).
+    if !matches!(
+        signed
+            .bound_authority_witness()
+            .and_then(|bound| bound.referenced_keys()),
+        Ok(iroha_data_model::transaction::ReferencedKeys::Single {
+            algorithm: Algorithm::Ed25519,
+            ..
+        })
+    ) {
+        return Err(Error::Transaction.into());
+    }
     if signed.network_id().is_none()
         || signed.time_to_live().is_none()
         || signed.attachments().is_some()
-        || signed.multisig_signatures().is_some()
         || signed.payload().validate_fee_payment_intent().is_err()
     {
         return Err(Error::Transaction.into());

@@ -587,13 +587,13 @@ impl Slot {
         );
         // Preserve original canonical hashing/resource refusal before classifying a completed
         // signature rejection. The ordinary facade formats this failure and is not used here.
-        // The transaction carries its authority's witness; a direct authority's
-        // witness is the key that binds it (`AccountId::new(key) == authority`).
-        let signatory = payload
-            .authority
-            .bind_signer_witness(signed.authority_witness())
+        // The transaction carries its authority's witness; `bound_authority_witness`
+        // yields it only once it binds the authority (section 5.3, W1 to W4), and
+        // a direct authority's witness is then its one key.
+        let signatory = signed
+            .bound_authority_witness()
             .ok()
-            .and_then(|witness| witness.single_public_key().ok())
+            .and_then(|bound| bound.view().single_public_key().ok())
             .ok_or_else(|| eyre::eyre!("native original authority is not direct"))?;
         let hash = iroha_crypto::HashOf::try_new(payload)?;
         iroha_crypto::verify_signature_borrowed(&signed.signature().0, &signatory, hash.as_ref())

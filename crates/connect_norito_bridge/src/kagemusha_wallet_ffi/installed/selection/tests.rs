@@ -337,7 +337,9 @@ impl BaseFixture {
             .external_transactions()
             .next()
             .unwrap()
-            .authority_witness()
+            .bound_authority_witness()
+            .expect("the genesis transaction's witness binds its authority")
+            .view()
             .single_public_key()
             .unwrap()
             .to_string();

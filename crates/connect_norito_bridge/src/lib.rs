@@ -6934,26 +6934,28 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_finaliz
         }?;
         // TODO(account-id cutover): the member key comes from the policy the
         // export then takes (see `account_read_permission_multisig_builder`).
-        let signer = builder
+        let policy = builder
             .payload()
             .authority
             .multisig_policy()
             .ok_or(BridgeError::Authority)?
-            .members()[0]
-            .public_key()
             .clone();
-        if signer.algorithm() != Algorithm::Ed25519 {
+        if policy.members()[0].public_key().algorithm() != Algorithm::Ed25519 {
             return Err(BridgeError::UnsupportedAlgorithm);
         }
         let signature_bytes = unsafe { slice::from_raw_parts(signature_ptr, 64) };
         let signature = Signature::from_bytes(signature_bytes);
+        // The entry names the signer by its index in the policy's canonical
+        // member list: member 0, the policy's only member. The policy is the
+        // witness the transaction carries (`specs/account_id_commitment.md`
+        // sections 5.2, 5.4 and 6.7).
         let multisig_signatures = MultisigSignatures::new(vec![MultisigSignature::new(
-            signer,
-            SignatureOf::from_signature(signature.clone()),
+            0,
+            SignatureOf::from_signature(signature),
         )]);
         let signed = builder
-            .with_multisig_signatures(multisig_signatures)
-            .build_with_signature(signature);
+            .try_build_with_multisig_signatures(&policy, multisig_signatures)
+            .map_err(|_| BridgeError::TransactionSign)?;
         signed
             .verify_signature()
             .map_err(|_| BridgeError::TransactionSign)?;
@@ -8265,6 +8267,23 @@ mod accel_tests {
                 unsafe { slice::from_raw_parts(external_ptr, external_len as usize) };
             assert_eq!(external_wire, expected_wire.as_slice());
             assert_eq!(external_hash, hash);
+            // The bundle names the signer as member 0 of the policy that the
+            // transaction carries as its witness
+            // (`specs/account_id_commitment.md` sections 5.2 and 5.4).
+            let external = SignedTransaction::decode_all_versioned(external_wire)
+                .expect("finalized multisig grant decodes");
+            let bundle = external
+                .multisig_signatures()
+                .expect("finalized multisig grant carries its bundle");
+            assert_eq!(bundle.signatures.len(), 1);
+            assert_eq!(bundle.signatures[0].member, 0);
+            assert!(matches!(
+                external.bound_authority_witness().map(|bound| bound.view()),
+                Ok(iroha_data_model::account::AuthorityWitnessRef::Multisig(_))
+            ));
+            external
+                .verify_signature()
+                .expect("finalized multisig grant verifies");
             connect_norito_free(external_ptr);
 
             let mut altered_signature = external_signature.payload().to_vec();

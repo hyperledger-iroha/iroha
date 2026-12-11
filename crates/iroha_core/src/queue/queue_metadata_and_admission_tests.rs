@@ -64,7 +64,8 @@ fn queue_reuses_gossip_payload_without_side_cache() {
         tx_limits,
         &admission_policy,
         None,
-        false,
+        crate::tx::AdmissionTime::capture(),
+        crate::tx::SignatureCheck::Verify,
     )
     .expect("accept gossip entrypoint with cached payload");
     let hash = tx.hash_as_entrypoint();

@@ -47,11 +47,23 @@ pub fn capture_pin_outbox_operation_origin(
         || instructions.first() != Some(instruction)
         || signed.network_id() != Some(state.network_id())
         || signed.payload().attachments.is_some()
-        || signed.multisig_signatures().is_some()
-        || signed.authority().single_key_algorithm() != Ok(Algorithm::Ed25519)
+        || signed.authority().class() != iroha_data_model::account::AccountClass::SingleKey
     {
         return Ok(None);
     }
+    // The profile's algorithm is the bound single key's (`specs/account_id_commitment.md`
+    // sections 5.2 and 5.3): steps W1 to W4 and W2b (no bundle on a single-key authority) run
+    // first, so neither the ID's algorithm nor the unsigned bundle's presence is read.
+    let Ok(bound) = signed.bound_authority_witness() else {
+        return Ok(None);
+    };
+    let Ok(iroha_data_model::transaction::AuthorizingKeys::Single {
+        algorithm: Algorithm::Ed25519,
+        ..
+    }) = bound.authorizing_keys()
+    else {
+        return Ok(None);
+    };
     // Bound the borrowed signed value before retaining its owned External representation.
     // Both size passes preserve the original inherited decoder/allocation refusal if present;
     // neither creates a fresh budget or an invented allocator release observation.
@@ -82,13 +94,9 @@ pub fn capture_pin_outbox_operation_origin(
         HashOf::try_new(signed.payload()).map_err(|error| origin_codec_error(state, error))?;
     // Reuse exactly the borrowed Ed25519 admission relation and original typed payload prehash.
     // The primitive retains only fixed semantic parser/signature errors, never resource failures.
-    // The signer key is the authority's bound single-key witness (`specs/account_id_commitment.md`
-    // section 5.2), decoded once here where the key embedded in the authority was borrowed.
-    let witness = signed.authority_witness();
-    if !witness.binds(signed.authority()) {
-        return Ok(None);
-    }
-    let Ok(signatory) = witness.single_public_key() else {
+    // The signer key is that bound single-key witness, decoded once here where the key
+    // embedded in the authority was borrowed.
+    let Ok(signatory) = bound.view().single_public_key() else {
         return Ok(None);
     };
     if iroha_crypto::verify_signature_borrowed(
