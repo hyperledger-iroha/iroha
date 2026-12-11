@@ -2428,15 +2428,28 @@ file instead stops both programs, and deleting `multisig_wire_v1.json` stops
 their retired-layout inputs.
 
 Pinned frames that fail from the series step that changes their layout until
-phase 4 regenerates them (section 9.4):
+phase 4 regenerates them (section 9.4). For step 1 the second column names the
+tests measured red at step 1 (the data-model, Core, Torii and client lanes'
+runs), then, after "Not run at step 1", readers that no lane ran then;
+more reds are expected there:
 
 | Artifact | Checked by | Fails from | Generator |
 | --- | --- | --- | --- |
-| `fixtures/norito_rpc/transaction_fixtures.manifest.json` | `iroha_data_model/tests/norito_chain_layout.rs`; `connect_norito_bridge/src/transaction_layout/tests.rs`; `iroha_data_model/src/transaction/dense_fixture_tests.rs` and `signed_norito_rpc_fixture_tests.rs` | series step 1 (the witness field and the `MultisigSignature` layout) | `norito_codegen_exporter` (`tools/norito_codegen_exporter/src/norito_rpc.rs`), run through `xtask/src/norito_rpc.rs` |
-| `fixtures/norito_rpc/iroha_compact_hash_vector.properties` (a signed `transfer_asset` transaction and its compact hash) | `iroha_data_model/src/transaction/signed_norito_rpc_fixture_tests.rs` `compact_external_entrypoint_golden_matches_native_hash_and_rejects_alias_encodings`; the six Torii tests in `mcp/transaction_artifacts.rs` that decode its transaction (`prepare_returns_exact_padded_external_signing_artifact`, `payload_inspection_roundtrips_without_an_authorization_proof`, `signed_inspection_verifies_fixture_and_returns_canonical_identities`, `signed_inspection_reports_invalid_signature_without_echoing_diagnostics`, `prepare_and_inspect_reject_wrong_network_and_noncanonical_tails`, `structural_summary_caps_wire_ids_and_omits_instruction_content`) | series step 1 | `norito_codegen_exporter`, as the row above |
-| `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; the history loop of `iroha_data_model/tests/norito_chain_layout.rs` | series step 1 | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
+| `fixtures/norito_rpc/transaction_fixtures.manifest.json` | `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_signed_rpc_frames`; `iroha_data_model/src/transaction/dense_fixture_tests.rs` `every_fixture_transaction_round_trips_in_the_dense_layout` and `signed_norito_rpc_fixture_tests.rs` `norito_rpc_fixture_manifest_roundtrips`; `connect_norito_bridge/src/transaction_layout/tests.rs`, with the dense file (next row). Not run at step 1: `iroha_js_host` and `iroha_python_rs` `transaction_codec/tests.rs`; the JS, Python, Kotlin, Java, Swift and C# SDK tests | series step 1 (the witness field and the `MultisigSignature` layout) | `norito_codegen_exporter` (`tools/norito_codegen_exporter/src/norito_rpc.rs`), run through `xtask/src/norito_rpc.rs` (section 11, item 10) |
+| `fixtures/norito_rpc/transaction_fixtures.dense.json` (`signed_base64`) | `connect_norito_bridge` `transaction_layout/tests.rs` `every_dense_fixture_decodes_typed_reencodes_hashes_and_signs` and `archives_refuse_truncation_suffixes_unknown_selectors_and_keep_the_caller_layout`. Not run at step 1: `iroha_js_host` and `iroha_python_rs` `transaction_codec/tests.rs`; the JS, Python, Kotlin, Swift and C# SDK tests | series step 1 | `norito_codegen_exporter`, which writes it with the manifest (section 11, item 10) |
+| `fixtures/norito_rpc/iroha_compact_hash_vector.properties` (a signed `transfer_asset` transaction and its compact hash) | `iroha_data_model/src/transaction/signed_norito_rpc_fixture_tests.rs` `compact_external_entrypoint_golden_matches_native_hash_and_rejects_alias_encodings`; the six Torii tests in `mcp/transaction_artifacts.rs` that decode its transaction (`prepare_returns_exact_padded_external_signing_artifact`, `payload_inspection_roundtrips_without_an_authorization_proof`, `signed_inspection_verifies_fixture_and_returns_canonical_identities`, `signed_inspection_reports_invalid_signature_without_echoing_diagnostics`, `prepare_and_inspect_reject_wrong_network_and_noncanonical_tails`, `structural_summary_caps_wire_ids_and_omits_instruction_content`) | series step 1 | `norito_codegen_exporter`, as the manifest row |
+| `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64` | `iroha_data_model` `privacy/tests/protocol_and_proofs.rs` `exact12_checked_in_fixture_bundle_is_canonical_and_current`; the ten `connect_norito_bridge` `zk_x509_transaction_ffi::tests` that load it through `fixture()`. Not run at step 1: `iroha_python_rs` `privacy_x509_transaction.rs`; the JS, Python, Kotlin (with its Java-source consumer), Swift and C# SDK tests | series step 1 | `privacy_exact12_fixtures` (`iroha_data_model/src/bin/privacy_exact12_fixtures.rs`), which writes it with the other four Exact12 files (section 11, item 10) |
+| `fixtures/prepared_transactions/prepared_transaction_signature_v1.json` (`signed_transaction_wire_hex`) | the seven `iroha` `client::tests` that verify a prepared onboarding or faucet operation; `iroha_torii` `routing.rs` `prepared_transaction_signature_fixture_is_current` (red in the Torii lane's later library run, green at base). Not run at step 1: `iroha_js_host` `settlement_lifecycle.rs`; `iroha_cli` `taira.rs` and `taira_public_reset_host.rs`; `iroha_wallet` `onboarding_tests.rs`; the Python, JS, Kotlin, Java, Swift and C# SDK tests | series step 1 | Torii's `print_prepared_transaction_signature_fixture`, in the same module (section 11, item 10) |
+| `fixtures/zk/signed_attachments_v1/vectors.json` | `iroha_data_model` `transaction/signed/ordered_intent_tests.rs` `tracked_signed_attachment_vectors_are_the_current_generator_output`. Not run at step 1: `iroha_js_host` `transaction_attachment_context/tests.rs`; the JS and Kotlin SDK tests | series step 1 | the ignored `capture_signed_attachment_vectors` in the same file, which writes to `IROHA_CAPTURE_SIGNED_ATTACHMENT_VECTORS_DIR` |
+| `fixtures/sumeragi/native-finality/genesis-checkpoint.nrt` and `height-2-checkpoint.nrt`, with the identity and artifact entries of `capture.json` | `iroha_data_model` `sumeragi_finality/test_fixtures.rs` `tracked_native_checkpoint_fixtures_are_the_current_exporter_output`. Not run at step 1: `sorafs_orchestrator` `tests/sorafs_cli.rs`; `integration_tests` `sccp_lanes` (compiled only) | series step 1 | the ignored `capture_native_checkpoint_fixtures` in the same file, which prints both frames as hex |
+| `fixtures/sumeragi/native-finality/c10-mixed/` (six `.nrt` files; its README names the wire identity `6dd75f60…`) | `iroha_data_model` `sumeragi_finality/compact/inclusion/tests.rs` `certified_c10_and_ordinary_payments_keep_independent_input_and_output_coordinates`. Not run at step 1: `iroha_python_rs` `ironwood_payment.rs` and `lib.rs` | series step 1 | none: the test computes each file's bytes and compares them, and no capture writes them |
+| `fixtures/kagemusha/ordinary_load_npos_schedule_v1.json`, `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json` | `iroha_data_model` `events/data/kagemusha/tests.rs` `npos_schedule_proof_bytes_match_independent_native_capture`, `canonical_receipt_and_event_proof_bytes_match_independent_native_capture` and `first_load_receipt_and_event_match_independent_native_capture`. Not run at step 1: `iroha_kagemusha_proof` `tests/common/ordinary_load_receipt.rs` and `a_relation/load_receipt/tests.rs`; the `iroha_core_zk` wallet state and preparation tests | series step 1 | the same three tests with `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1`, which rewrite the files |
+| `iroha_data_model/tests/fixtures/model_generic_identity_frames.json` and its SHA-256 in the fixture's `.md` | `generic_identity_tests.rs` `public_generic_identity_frames_match_capture` | series step 1 | the ignored `capture_current_generic_identity_frames` in the same file |
+| `iroha_data_model/tests/fixtures/query_generic_full_identity_frames.json` and its SHA-256 in `query_generic_identity_frames.md` | `query/generic_identity_tests.rs` `complete_query_frames_match_current_canonical_fixtures` | series step 1 | the ignored `capture_query_identity_frames_for_first_release_migration` in the same file |
+| `iroha_data_model/tests/fixtures/model_concrete_identity_frames.json` and `block_message_send_identity_frame.json`, with their SHA-256 in `model_concrete_identity_frames.md` | `concrete_identity_tests.rs` with `--features http`: `concrete_identity_frames_match_capture`, `concrete_stream_block_header_and_signature_match_capture` and `block_message_send_identity_projection_matches_capture` | series step 1 | the ignored `capture_current_concrete_identity_frames` (`--features http`), which prints both |
+| `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire`. Not run at step 1: `iroha_data_model/examples/block_archive.rs` `verifies_historical_records_and_rejects_gaps` (needs `--examples` and `norito/compression`) | series step 1 | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
 | The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase (section 9.4) and again in phase 4 |
-| `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; the history loop of `iroha_data_model/tests/norito_chain_layout.rs` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
+| `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1 | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` | `tests/manual_frame_identity/query_time.rs` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs` | series step 2 | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
@@ -4131,7 +4144,8 @@ list hold the evidence.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
-blocker 1) and 19 (the State inventory at `H`, adoption blocker 2).
+blocker 1) and 19 (the State inventory at `H`, adoption blocker 2). Item 35
+lists facts for the owner from outside the cutover.
 
 The open items in detail:
 
@@ -4145,6 +4159,27 @@ The open items in detail:
     of `PublicKey`, `AccountController` and `MultisigPolicy`.
     `AuthorityWitness` uses the JSON form of `AccountController`, and its
     decoder reads each key's algorithm and bytes without decoding the key.
+    Phase 4 also regenerates the Rust-produced transaction fixtures of
+    section 9.1 with these commands:
+    - `transaction_fixtures.manifest.json` and `transaction_fixtures.dense.json`:
+      `cargo run --locked -p xtask --features dev-tools --bin xtask --
+      norito-rpc-fixtures --output-root <absent absolute directory>`, run at
+      two independent roots whose trees must be byte-identical, then
+      `cargo run --locked -p xtask --features dev-tools --bin xtask --
+      norito-rpc-verify` (`fixtures/norito_rpc/README.md`);
+    - `exact12_typed_fixture_bundle_v1.norito.b64`: `cargo run --locked -p
+      iroha_data_model --features dev-tools,privacy-exact12-conformance --bin
+      privacy_exact12_fixtures -- --write --output-root <existing absolute
+      directory outside the workspace>`, which writes all five Exact12 files
+      there, then the same command with `--check --output-root <repository
+      root>`;
+    - `prepared_transaction_signature_v1.json`:
+      `IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE=1 cargo test -p
+      iroha_torii --lib --
+      routing::prepared_transaction_signature_fixture_tests::print_prepared_transaction_signature_fixture
+      --exact --nocapture`, which prints the file's JSON; its Rust readers
+      embed the file at compile time and must be rebuilt
+      (`fixtures/prepared_transactions/README.md`).
 13. The SORA 2 claim application (`https://minamoto.sora.org/claim`): its
     source is not in this repository or the sibling SORA, Polkaswap and Iroha
     checkouts. Still to establish: where consumed burns are recorded and
@@ -4678,6 +4713,23 @@ The open items in detail:
     retired layouts and their readers rather than keeping them. The test is
     not in the history inventory (`first_release_history_cutover.json`), so
     deleting it changes no guard entry. The alternative for the owner is (b).
+35. Runtime-validity census differences left unrefreshed (facts for the
+    owner, no ruling; outside the cutover, listed because Taira's
+    qualification touches them). The census commit 534afd3b6d left five
+    differences that `scripts/check_zk_runtime_validity.py` still reports.
+    Four come from 09fb4c9460, since which a recognised `NetworkBootstrap`
+    purpose counts as production
+    (`iroha_data_model/src/governance/anonymous_ballot/purpose.rs:192-198`,
+    `:225`, `:271`), while the census entry
+    `voting.anonymous_ballot_qualification` still has production purpose,
+    certification and enactment require `PARLIAMENT_BALLOT_QUALIFICATION_V1`,
+    which is `None`, and the census pytest
+    `test_parliament_purpose_validation_keeps_production_qualification_open`
+    fails. Taira's fresh-genesis qualification (section 9.2) therefore runs
+    under the compiled bootstrap authorization with no ballot qualification.
+    The fifth is the KAGEMUSHA predecessor-release count from 0c8b387b86:
+    `iroha_core_zk` `kagemusha_wallet_enrollment_v1/owner/prekey_owner.rs` has
+    seven `release` sites where the census records two.
 
 ## Appendix A. Reference algorithm
 
